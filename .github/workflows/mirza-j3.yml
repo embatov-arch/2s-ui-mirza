@@ -1,7 +1,7 @@
-name: Mirza J3 Native Network Quality Candidate
+name: Mirza J3 Native Transport Audit
 on:
   push:
-    branches: [integrate/networkquality-native]
+    branches: [integrate/networkquality-audit]
   workflow_dispatch:
 permissions:
   contents: read
@@ -184,6 +184,23 @@ jobs:
           set -Eeuo pipefail
           TAGS=with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
           CGO_ENABLED=0 go test -tags "$TAGS" -ldflags=-checklinkname=0 ./common/networkquality -run '^TestMirzaNativeNetworkQuality$' -count=1 -v -timeout=90s 2>&1 | tee "$GITHUB_WORKSPACE/native-networkquality-tests.log"
+      - name: Repeated native protocol interoperability
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
+        working-directory: .mirza-j3/sing-box
+        run: |
+          set -Eeuo pipefail
+          TAGS=with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
+          for attempt in 1 2 3; do
+            echo "AUDIT_ATTEMPT=$attempt"
+            CGO_ENABLED=0 go test -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 -count=1 -v -timeout=3m ./common/httpclient ./dns/transport/quic ./transport/v2rayquic ./transport/http ./common/networkquality -run '^TestMirza(NativeHTTP3RoundTrip|NativeDNSInterop|V2RayQUICInterop|NativeHTTPTunnelInterop|NativeNetworkQuality)$'
+          done 2>&1 | tee "$GITHUB_WORKSPACE/native-repeat-audit.log"
+      - name: Native protocol race detection
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
+        working-directory: .mirza-j3/sing-box
+        run: |
+          set -Eeuo pipefail
+          TAGS=with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
+          CGO_ENABLED=1 go test -race -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 -count=1 -v -timeout=5m ./common/httpclient ./dns/transport/quic ./transport/v2rayquic ./transport/http ./common/networkquality -run '^TestMirza(NativeHTTP3RoundTrip|NativeDNSInterop|V2RayQUICInterop|NativeHTTPTunnelInterop|NativeNetworkQuality)$' 2>&1 | tee "$GITHUB_WORKSPACE/native-race-audit.log"
       - name: Dependency audit
         if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
         run: |
@@ -215,4 +232,6 @@ jobs:
             native-http-tunnel-tests.log
             native-networkquality-tests.log
             j3-test-policy-diff.log
+            native-repeat-audit.log
+            native-race-audit.log
           if-no-files-found: warn

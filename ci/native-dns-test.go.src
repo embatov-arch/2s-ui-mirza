@@ -132,7 +132,7 @@ func TestMirzaNativeDNSInterop(t *testing.T) {
 					w.Header().Set("Content-Type", dnsTransport.MimeType)
 					_, _ = w.Write(b)
 				})}
-				defer server.Close()
+				defer func() { cancel(); _ = server.Close() }()
 				go func() {
 					for {
 						c, e := listener.Accept(life)
