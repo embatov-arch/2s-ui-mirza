@@ -1,0 +1,404 @@
+//go:build with_mirzaquic_purego && linux && (amd64 || arm64)
+
+package hysteria
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"net"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/sagernet/sing-box/common/mirzaquic"
+	hy "github.com/sagernet/sing-quic/hysteria"
+	"github.com/sagernet/sing/common/auth"
+	"github.com/sagernet/sing/common/canceler"
+	M "github.com/sagernet/sing/common/metadata"
+	"mirzaquic/purego/congestion"
+	"mirzaquic/purego/handshake"
+	"mirzaquic/purego/stream"
+	"mirzaquic/purego/transport"
+	mq "mirzaquic/purego/tuicbridge"
+)
+
+// NativeService uses the native QUIC loop directly. The original Hysteria
+// wire encoding and UDP fragment/reassembly code remain shared with the client.
+// This candidate is not a quic-go compatibility transport.
+type NativeService[U comparable] struct {
+	options hy.ServiceOptions
+	mu      sync.Mutex
+	users   map[string]U
+	active  map[*transport.SharedSession]nativeIdentity[U]
+	loop    *transport.Loop
+	done    chan struct{}
+	local   net.Addr
+}
+type nativeIdentity[U comparable] struct {
+	password string
+	user     U
+}
+
+func NewNativeService[U comparable](options hy.ServiceOptions) (*NativeService[U], error) {
+	if options.SendBPS == 0 || options.ReceiveBPS == 0 {
+		return nil, errors.New("Hysteria requires nonzero upload and download rates")
+	}
+	if options.TLSConfig == nil || options.Handler == nil {
+		return nil, errors.New("Hysteria requires TLS and a handler")
+	}
+	// Do not silently drop explicitly requested options until the native owner
+	// supports them. Zero is the already established no-implicit-keepalive default.
+	if options.QUICOptions.KeepAlivePeriod > 0 {
+		return nil, errors.New("native Hysteria candidate: explicit QUIC keep_alive_period is not implemented")
+	}
+	if n := options.QUICOptions.InitialPacketSize; n != 0 && n != 1200 {
+		return nil, errors.New("native Hysteria candidate: non-default initial_packet_size is not implemented")
+	}
+	if len(options.TLSConfig.NextProtos()) == 0 {
+		options.TLSConfig.SetNextProtos([]string{hy.DefaultALPN})
+	}
+	return &NativeService[U]{options: options, users: make(map[string]U), active: make(map[*transport.SharedSession]nativeIdentity[U])}, nil
+}
+func (s *NativeService[U]) UpdateUsers(users []U, passwords []string) {
+	next := make(map[string]U, len(users))
+	for i, u := range users {
+		next[passwords[i]] = u
+	}
+	s.mu.Lock()
+	s.users = next
+	var retire []*transport.SharedSession
+	for h, a := range s.active {
+		if u, ok := next[a.password]; !ok || u != a.user {
+			retire = append(retire, h)
+			delete(s.active, h)
+		}
+	}
+	s.mu.Unlock()
+	for _, h := range retire {
+		_ = h.Close()
+	}
+}
+func (s *NativeService[U]) KickUser(user U) int {
+	s.mu.Lock()
+	var retire []*transport.SharedSession
+	for h, a := range s.active {
+		if a.user == user {
+			retire = append(retire, h)
+			delete(s.active, h)
+		}
+	}
+	s.mu.Unlock()
+	n := 0
+	for _, h := range retire {
+		if h.Close() == nil {
+			n++
+		}
+	}
+	return n
+}
+func (s *NativeService[U]) authenticate(ctx context.Context, h *transport.SharedSession, password string) (U, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.users[password]
+	if ctx.Err() != nil {
+		return u, false
+	}
+	if ok {
+		s.active[h] = nativeIdentity[U]{password, u}
+	}
+	return u, ok
+}
+func (s *NativeService[U]) Start(conn net.PacketConn) error {
+	socket, ok := conn.(*net.UDPConn)
+	if !ok {
+		return errors.New("native Hysteria requires the original UDP listener")
+	}
+	tc, e := s.options.TLSConfig.STDConfig()
+	if e != nil {
+		return e
+	}
+	tc = tc.Clone()
+	tc.MinVersion = tls.VersionTLS13
+	q := s.options.QUICOptions
+	mtu := 1452
+	if s.options.XPlusPassword != "" {
+		mtu -= 16
+	}
+	if q.DisablePathMTUDiscovery {
+		mtu = 1200
+	}
+	idle := q.IdleTimeout
+	if idle <= 0 {
+		idle = hy.DefaultMaxIdleTimeout
+	}
+	sw := q.StreamReceiveWindow
+	if sw == 0 {
+		sw = hy.DefaultStreamReceiveWindow
+	}
+	cw := q.ConnectionReceiveWindow
+	if cw == 0 {
+		cw = hy.DefaultConnReceiveWindow
+	}
+	maxStreams := uint64(1 << 60)
+	if q.MaxConcurrentStreams > 0 {
+		maxStreams = uint64(q.MaxConcurrentStreams)
+	}
+	// Reuse the J3 admission/resource policy, not an additional protocol queue.
+	const budget = 384 * 1024 * 1024
+	cfg := transport.EstablishSettings{TLS: tc, Congestion: congestion.Settings{Algorithm: congestion.BBRAlgorithm, Payload: uint64(mtu), RTT: 100 * time.Millisecond, Random: rand.Uint32N}, InitialRTT: 100 * time.Millisecond, Timeout: hy.ProtocolTimeout, MTU: mtu, AckRanges: 128, CryptoWindow: 65536, CryptoBudget: stream.NewBudget(1 << 20), TXBudget: stream.NewBudget(budget), RXBudget: stream.NewBudget(budget), GSO: true, GRO: true}
+	dgram := uint64(65535)
+	if s.options.UDPDisabled {
+		dgram = 0
+	}
+	for _, kv := range [][2]uint64{{handshake.InitialMaxData, cw}, {handshake.InitialMaxStreamDataBidiLocal, sw}, {handshake.InitialMaxStreamDataBidiRemote, sw}, {handshake.InitialMaxStreamsBidi, maxStreams}, {handshake.InitialMaxStreamsUni, 0}, {handshake.MaxUDPPayloadSize, uint64(mtu)}, {handshake.MaxDatagramFrameSize, dgram}, {handshake.MaxAckDelay, 25}, {handshake.MaxIdleTimeout, uint64(max(time.Millisecond, idle) / time.Millisecond)}} {
+		v, err := handshake.UintParameter(kv[0], kv[1])
+		if err != nil {
+			return err
+		}
+		cfg.Parameters = append(cfg.Parameters, v)
+	}
+	s.local = socket.LocalAddr()
+	origin := time.Now()
+	l, e := transport.NewServerLoop(socket, transport.ServerSettings{Establish: cfg, MaxConnections: 256, Accepted: s.accept, XPlusKey: []byte(s.options.XPlusPassword)}, func() time.Duration { return time.Since(origin) })
+	if e != nil {
+		return e
+	}
+	s.loop = l
+	s.done = make(chan struct{})
+	s.options.Logger.Info("MIRZA_HYSTERIA_NATIVE_INBOUND")
+	go func() {
+		defer close(s.done)
+		if e := l.Run(s.options.Context, transport.LoopHooks{}); e != nil && !errors.Is(e, context.Canceled) && !errors.Is(e, transport.ErrLoopClosed) {
+			s.options.Logger.Error(e)
+		}
+	}()
+	return nil
+}
+func (s *NativeService[U]) Close() error {
+	if s.loop == nil {
+		return nil
+	}
+	e := s.loop.Close()
+	<-s.done
+	return e
+}
+
+type nativeSession[U comparable] struct {
+	service     *NativeService[U]
+	ctx         context.Context
+	cancel      context.CancelFunc
+	handle      *transport.SharedSession
+	port        *transport.StreamPort
+	writer      *mq.BatchWriter
+	writeMu     sync.Mutex
+	peer        M.Socksaddr
+	authDone    chan struct{}
+	authTimer   *time.Timer
+	user        U
+	udpMu       sync.RWMutex
+	udp         map[uint32]*hy.NativeUDPPacketConn
+	nextUDP     uint32
+	maxDatagram atomic.Int64
+}
+
+func (s *NativeService[U]) accept(info transport.HandshakeInfo, h *transport.SharedSession) (transport.SessionCallbacks, transport.LoopHooks, error) {
+	ctx, cancel := context.WithCancel(s.options.Context)
+	writer := mq.NewBatchWriter()
+	if e := writer.Bind(h.Wake); e != nil {
+		cancel()
+		return transport.SessionCallbacks{}, transport.LoopHooks{}, e
+	}
+	n := &nativeSession[U]{service: s, ctx: ctx, cancel: cancel, handle: h, port: transport.NewStreamPort(h.Wake), writer: writer, peer: M.SocksaddrFromNetIP(info.Peer), authDone: make(chan struct{}), udp: make(map[uint32]*hy.NativeUDPPacketConn)}
+	n.authTimer = time.AfterFunc(hy.ProtocolTimeout, func() { _ = h.Close() })
+	cb := transport.SessionCallbacks{PullStream: func(id uint64) bool { return id&3 == 0 }, Opened: func(id uint64) {
+		if id&3 == 0 {
+			go n.handleStream(id)
+		}
+	}, Datagram: n.receiveDatagram}
+	hooks := transport.LoopHooks{Work: func(q *transport.Session, _ time.Duration) error {
+		n.maxDatagram.Store(int64(q.MaxDatagramSize()))
+		return n.port.Service(q)
+	}, Datagrams: writer.Datagrams, Closed: func(e error) {
+		n.authTimer.Stop()
+		cancel()
+		n.port.Shutdown(e)
+		writer.Closed(e)
+		s.mu.Lock()
+		delete(s.active, h)
+		s.mu.Unlock()
+		n.udpMu.Lock()
+		packets := n.udp
+		n.udp = nil
+		n.udpMu.Unlock()
+		for _, p := range packets {
+			_ = p.Close()
+		}
+	}}
+	return cb, hooks, nil
+}
+func (n *nativeSession[U]) handleStream(id uint64) {
+	c := mirzaquic.NewStreamConn(n.ctx, n.port, int64(id), n.service.local, n.peer, nil)
+	if id == 0 {
+		n.authenticate(c)
+		return
+	}
+	select {
+	case <-n.authDone:
+	case <-n.ctx.Done():
+		_ = c.Close()
+		return
+	}
+	req, e := hy.ReadClientRequest(c)
+	if e != nil {
+		_ = c.Close()
+		return
+	}
+	dst := M.ParseSocksaddrHostPort(req.Host, req.Port).Unwrap()
+	if !dst.IsValid() || len(dst.Fqdn) > 255 {
+		_ = c.Close()
+		return
+	}
+	ctx := auth.ContextWithUser(n.ctx, n.user)
+	if !req.UDP {
+		n.service.options.Handler.NewConnectionEx(ctx, &nativeServerConn{Conn: c}, n.peer, dst, func(error) { _ = c.Close() })
+		return
+	}
+	if n.service.options.UDPDisabled {
+		_ = hy.WriteServerResponse(c, hy.ServerResponse{OK: false, Message: "UDP disabled by server"})
+		_ = c.Close()
+		return
+	}
+	if n.maxDatagram.Load() == 0 {
+		_ = hy.WriteServerResponse(c, hy.ServerResponse{OK: false, Message: "QUIC datagrams not negotiated"})
+		_ = c.Close()
+		return
+	}
+	n.udpMu.Lock()
+	if n.udp == nil {
+		n.udpMu.Unlock()
+		_ = c.Close()
+		return
+	}
+	n.nextUDP++
+	sid := n.nextUDP
+	// A live association must not be overwritten on wraparound.
+	if sid == 0 || n.udp[sid] != nil {
+		n.udpMu.Unlock()
+		_ = c.Close()
+		return
+	}
+	p := hy.NewNativeUDPPacketConn(ctx, n, sid, func() (int, error) { return int(n.maxDatagram.Load()), n.ctx.Err() }, func() { _ = c.Close(); n.udpMu.Lock(); delete(n.udp, sid); n.udpMu.Unlock() })
+	n.udp[sid] = p
+	n.udpMu.Unlock()
+	if e = hy.WriteServerResponse(c, hy.ServerResponse{OK: true, UDPSessionID: sid}); e != nil {
+		_ = p.Close()
+		return
+	}
+	packetCtx, packetConn := canceler.NewPacketConn(ctx, p, n.service.options.UDPTimeout)
+	go n.service.options.Handler.NewPacketConnectionEx(packetCtx, packetConn, n.peer, dst, func(error) { _ = p.Close() })
+	var hold [1024]byte
+	for {
+		if _, e = c.Read(hold[:]); e != nil {
+			break
+		}
+	}
+	_ = p.Close()
+}
+func (n *nativeSession[U]) authenticate(c *mirzaquic.StreamConn) {
+	_ = c.SetDeadline(time.Now().Add(hy.ProtocolTimeout))
+	hello, e := hy.ReadClientHello(c)
+	if e != nil {
+		_ = n.handle.Close()
+		return
+	}
+	user, ok := n.service.authenticate(n.ctx, n.handle, hello.Auth)
+	if !ok {
+		_ = hy.WriteServerHello(c, hy.ServerHello{OK: false, Message: "Wrong password"})
+		_ = n.handle.Close()
+		return
+	}
+	// Exactly one native controller. Keep the existing packet ledger and pacer.
+	// The Hysteria negotiated rate is a protocol setting, not a second limiter.
+	if e = n.port.UseBrutal(n.ctx, min(n.service.options.SendBPS, hello.RecvBPS)); e != nil {
+		_ = n.handle.Close()
+		return
+	}
+	if e = hy.WriteServerHello(c, hy.ServerHello{OK: true, SendBPS: n.service.options.SendBPS, RecvBPS: n.service.options.ReceiveBPS}); e != nil {
+		_ = n.handle.Close()
+		return
+	}
+	_ = c.SetDeadline(time.Time{})
+	n.user = user
+	n.authTimer.Stop()
+	close(n.authDone)
+}
+func (n *nativeSession[U]) receiveDatagram(data []byte) {
+	select {
+	case <-n.authDone:
+	default:
+		return
+	}
+	if len(data) < 4 {
+		return
+	}
+	sid := binary.BigEndian.Uint32(data[:4])
+	n.udpMu.RLock()
+	p := n.udp[sid]
+	n.udpMu.RUnlock()
+	if p != nil {
+		_ = p.InputNativePacket(data)
+	}
+}
+func (n *nativeSession[U]) LocalAddr() net.Addr { return n.service.local }
+func (n *nativeSession[U]) SendDatagram(data []byte) error {
+	// The existing J3 raw writer owns the borrowed request until it returns.
+	// Serialize access to its single active operation; no second data queue.
+	n.writeMu.Lock()
+	defer n.writeMu.Unlock()
+	if e := n.ctx.Err(); e != nil {
+		return e
+	}
+	if len(data) > int(n.maxDatagram.Load()) {
+		return syscall.EMSGSIZE
+	}
+	return n.writer.WriteRaw(n.ctx, data)
+}
+
+type nativeServerConn struct {
+	net.Conn
+	mu              sync.Mutex
+	responseWritten bool
+}
+
+func (c *nativeServerConn) respond(ok bool, message string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.responseWritten {
+		if !ok {
+			return errors.New("Hysteria response already sent")
+		}
+		return nil
+	}
+	c.responseWritten = true
+	return hy.WriteServerResponse(c.Conn, hy.ServerResponse{OK: ok, Message: message})
+}
+func (c *nativeServerConn) HandshakeFailure(e error) error { return c.respond(false, fmt.Sprint(e)) }
+func (c *nativeServerConn) HandshakeSuccess() error        { return c.respond(true, "") }
+func (c *nativeServerConn) Write(b []byte) (int, error) {
+	if e := c.HandshakeSuccess(); e != nil {
+		return 0, e
+	}
+	return c.Conn.Write(b)
+}
+
+func (c *nativeServerConn) CloseWrite() error {
+	if w, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return w.CloseWrite()
+	}
+	return c.Conn.Close()
+}
