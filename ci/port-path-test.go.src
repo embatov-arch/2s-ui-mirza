@@ -1,0 +1,194 @@
+//go:build linux && (amd64 || arm64)
+
+package transport
+
+import (
+	"bytes"
+	"errors"
+	"mirzaquic/purego/netbatch"
+	"mirzaquic/purego/recovery"
+	"net"
+	"net/netip"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// Local port-alias fixture. Two real server UDP sockets reach ONE established
+// QUIC session. Only this test fixture selects the outgoing socket; the client
+// must validate and switch its real destination itself. No simulated crypto,
+// fake ACK, mock clock, or recreated session.
+type portAliasFixture struct {
+	io            [2]IO
+	tx, wanted    int
+	allow         bool
+	rx            [2]int
+	dropAlternate bool
+	dropped       int
+}
+
+func (f *portAliasFixture) TrySend(p []netbatch.Packet) (int, error) {
+	if f.tx == 1 && f.dropAlternate && len(p) == 1 && len(p[0].Data) == 1200 {
+		f.dropAlternate = false
+		f.dropped++
+		return 1, nil // real UDP loss fixture, sender commits once
+	}
+	return f.io[f.tx].TrySend(p)
+}
+func (f *portAliasFixture) TryReceive(consume func(netbatch.Packet)) (int, error) {
+	total := 0
+	for i, b := range f.io {
+		n, e := b.TryReceive(func(p netbatch.Packet) {
+			f.rx[i]++
+			if f.allow && i == f.wanted {
+				f.tx = i
+			}
+			consume(p)
+		})
+		total += n
+		if e != nil && !errors.Is(e, syscall.EAGAIN) && !errors.Is(e, syscall.EWOULDBLOCK) {
+			return total, e
+		}
+	}
+	return total, nil
+}
+
+func TestMirzaPortPathSwitch(t *testing.T) {
+	var clientData, serverData, clientUDP, serverUDP []byte
+	c, s, now := makeSessionPair(t, SessionCallbacks{Data: func(_ uint64, b []byte) { clientData = append(clientData, b...) }, Datagram: func(b []byte) { clientUDP = append(clientUDP, b...) }}, SessionCallbacks{Data: func(_ uint64, b []byte) { serverData = append(serverData, b...) }, Datagram: func(b []byte) { serverUDP = append(serverUDP, b...) }}, 0)
+	alt, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { alt.Close() })
+	batch, _, e := netbatch.New(alt, false, false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	mux := &portAliasFixture{io: [2]IO{s.s.e.io, batch}}
+	s.s.e.io = mux
+	original := c.s.peer
+	alternate := alt.LocalAddr().(*net.UDPAddr).AddrPort()
+	dead, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { dead.Close() })
+	unavailable := dead.LocalAddr().(*net.UDPAddr).AddrPort() // bound, intentionally never read/replied
+	controller := c.s.e.rec.Controller()
+	driver := c.s.driver
+	firstPN, _ := c.s.e.NextNumber(recovery.Application)
+	id, e := c.q.Open(false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	var wantClient, wantServer []byte
+	exchange := func(label string) {
+		t.Helper()
+		a, b := []byte("c:"+label+";"), []byte("s:"+label+";")
+		wantServer = append(wantServer, a...)
+		wantClient = append(wantClient, b...)
+		if e := c.q.Write(id, a, false, nil); e != nil {
+			t.Fatal(e)
+		}
+		untilSession(t, c, s, now, func() bool { return bytes.Equal(serverData, wantServer) })
+		if e := s.q.Write(id, b, false, nil); e != nil {
+			t.Fatal(e)
+		}
+		untilSession(t, c, s, now, func() bool { return bytes.Equal(clientData, wantClient) })
+		if c.q.closed != nil || s.q.closed != nil || c.s.driver != driver || c.s.e.rec.Controller() != controller {
+			t.Fatal("session or controller replaced")
+		}
+	}
+	udp := func(label string) {
+		t.Helper()
+		a, b := []byte("udp-c:"+label), []byte("udp-s:"+label)
+		clientUDP, serverUDP = nil, nil
+		send := func(q *Session, data []byte) {
+			t.Helper()
+			untilSession(t, c, s, now, func() bool {
+				out, e := q.SendDatagrams(now(), [][]byte{data})
+				if e != nil && !wouldBlock(e) {
+					t.Fatal(e)
+				}
+				return out.Accepted == 1
+			})
+		}
+		send(c.q, a)
+		untilSession(t, c, s, now, func() bool { return bytes.Equal(serverUDP, a) })
+		send(s.q, b)
+		untilSession(t, c, s, now, func() bool { return bytes.Equal(clientUDP, b) })
+	}
+	wait := func(limit time.Duration, done func() bool) {
+		t.Helper()
+		end := time.Now().Add(limit)
+		for !done() && time.Now().Before(end) {
+			pumpSession(t, c, s, now)
+		}
+		if !done() {
+			t.Fatal("path transition timeout", c.s.peer, c.q.portPath.candidate)
+		}
+	}
+	exchange("before")
+	udp("before")
+	if e = c.q.BeginPortPath(netip.MustParseAddrPort("127.0.0.2:12345"), now()); e == nil {
+		t.Fatal("unexpected IP change accepted")
+	}
+	// A response from the OLD port is cryptographically genuine but must not
+	// validate the alternate. Keep fixture TX on the old port for first probe.
+	mux.wanted = 1
+	mux.allow = false
+	if e = c.q.BeginPortPath(alternate, now()); e != nil {
+		t.Fatal(e)
+	}
+	before := mux.rx[1]
+	wait(900*time.Millisecond, func() bool { return mux.rx[1] > before && c.q.portPath.wrongSource > 0 })
+	exchange("pending")
+	udp("pending")
+	if c.s.peer != original || !c.q.portPath.candidate.IsValid() {
+		t.Fatal("switched without valid path response")
+	}
+	mux.allow = true
+	mux.dropAlternate = true
+	wait(4*time.Second, func() bool { return c.s.peer == alternate })
+	if mux.dropped != 1 {
+		t.Fatal("loss fixture did not run")
+	}
+	exchange("alt")
+	udp("alt")
+	t.Log("MIRZA_PORT_PATH_WRONG_SOURCE=PASS")
+	// Repeated bidirectional hops preserve the original stream ID and session.
+	for i := 0; i < 3; i++ {
+		next, which := original, 0
+		if c.s.peer == original {
+			next, which = alternate, 1
+		}
+		mux.wanted = which
+		if e = c.q.BeginPortPath(next, now()); e != nil {
+			t.Fatal(e)
+		}
+		wait(4*time.Second, func() bool { return c.s.peer == next })
+		exchange("hop")
+		udp("hop")
+	}
+	t.Log("MIRZA_PORT_PATH_SWITCH=PASS hops=4")
+	// No listener responds on the third port. The old path must keep carrying
+	// TCP-like reliable streams AND DATAGRAMs while validation expires.
+	active := c.s.peer
+	if e = c.q.BeginPortPath(unavailable, now()); e != nil {
+		t.Fatal(e)
+	}
+	exchange("dead-pending")
+	udp("dead-pending")
+	wait(5*time.Second, func() bool { return !c.q.portPath.candidate.IsValid() })
+	if c.s.peer != active {
+		t.Fatal("unreachable candidate replaced working path")
+	}
+	exchange("fallback")
+	udp("fallback")
+	lastPN, _ := c.s.e.NextNumber(recovery.Application)
+	if lastPN <= firstPN || c.s.e.rec.Controller() != controller || c.s.driver != driver {
+		t.Fatal("session restarted")
+	}
+	t.Log("MIRZA_PORT_PATH_FALLBACK=PASS")
+}

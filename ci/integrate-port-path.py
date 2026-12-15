@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Experimental explicit same-IP QUIC port validation; no automatic hopping."""
+from pathlib import Path
+import subprocess as sp
+import sys
+T=Path(sys.argv[1]).resolve()/'modules/mirzaquic-purego/transport'
+ci=Path(__file__).resolve().parent
+F={}
+def get(p):return F[p] if p in F else p.read_text()
+def replace(p,a,b,n=1):
+ s=get(p);assert s.count(a)==n,(str(p),a,s.count(a),n);F[p]=s.replace(a,b)
+# Existing control-frame queue. A PATH_RESPONSE is sent once, on its exact
+# receive path; unlike MAX_DATA it is not retransmitted on ACK loss.
+p=T/'control_linux.go'
+replace(p,'import (\n','import (\n "net/netip"\n')
+replace(p,'type controlFrame struct {','type controlFrame struct {\n pathPeer netip.AddrPort')
+replace(p,'controlFrame{f, s.controlGen, true}','controlFrame{frame:f,generation:s.controlGen,pending:true}')
+replace(p,'func (s *Sender) flushControl(now time.Duration, key controlKey, c controlFrame, probe bool) (SendResult, error) {','''func (s *Sender) flushControl(now time.Duration, key controlKey, c controlFrame, probe bool) (SendResult, error) {
+ if c.frame.Type==wire.FramePathResponse {
+  out,e:=s.sendPortFrame(now,c.pathPeer,c.frame)
+  if out.Accepted==1{delete(s.controls,key)}
+  return out,e
+ }
+''')
+F[p]=get(p)+'''
+func(s *Sender) queuePortResponse(peer netip.AddrPort,token []byte)error{
+ if len(token)!=8||!peer.IsValid(){return wire.ErrInvalid}
+ if s.controlGen==wire.MaxVarint{return wire.ErrInvalid}
+ if s.controls==nil{s.controls=make(map[controlKey]controlFrame)}
+ s.controlGen++
+ // Only the eight-byte borrowed challenge must survive the receive slab.
+ // A unique key prevents a later challenge from overwriting an earlier one.
+ key:=controlKey{wire.FramePathResponse,s.controlGen}
+ s.controls[key]=controlFrame{pathPeer:peer,frame:wire.Frame{Type:wire.FramePathResponse,Data:append([]byte(nil),token...)},generation:s.controlGen,pending:true}
+ return nil
+}
+'''
+# No frame effects on a new path until AEAD authentication and matching path
+# response. Probe-only packets can be processed without moving the path.
+p=T/'receive_linux.go'
+a='func (r *Receiver) datagramECN(data []byte, ecn uint8, now time.Duration, confirmed, validated bool, notify recovery.Notify, handle FrameHandler) (int, error) {'
+replace(p,a,a+'''
+ return r.datagramECNPort(data,ecn,now,confirmed,validated,notify,handle,nil)
+}
+func (r *Receiver) datagramECNPort(data []byte, ecn uint8, now time.Duration, confirmed, validated bool, notify recovery.Notify, handle FrameHandler, token *[8]byte) (int,error) {''')
+replace(p,'\t\tif r.onAuthenticated != nil {','''  if token!=nil {
+   if sp!=recovery.Application{continue}
+   onlyProbe,matched,valid:=true,false,true
+   for p:=plain;len(p)>0;{
+    f,n,e:=wire.ParseFrame(p)
+    if e!=nil||n<=0||!r.legal(sp,f,n){valid=false;break}
+    switch f.Type{
+    case wire.FramePadding,wire.FrameAck,wire.FrameAckECN,wire.FramePathChallenge:
+    case wire.FramePathResponse:
+     if len(f.Data)==8&&[8]byte(f.Data)==*token{matched=true}
+    default:onlyProbe=false
+    }
+    p=p[n:]
+   }
+   if !valid||(!onlyProbe&&!matched){continue}
+  }
+\t\tif r.onAuthenticated != nil {''')
+# Preserve the old single-peer fast path, extend only when an explicit
+# candidate or a recently validated previous port exists.
+p=T/'session_linux.go'
+replace(p,'type Session struct {','type Session struct {\n portPath portPathState')
+replace(p,'case f.Type == wire.FrameNewToken && !q.server:','''case f.Type==wire.FramePathChallenge||f.Type==wire.FramePathResponse:
+  return q.handlePortFrame(q.s.peer,f,q.lastActivity)
+ case f.Type == wire.FrameNewToken && !q.server:''')
+replace(p,'\tn, e := q.s.r.Receive(now, true, true, func(p netbatch.Packet) bool { return p.Peer == q.s.peer }, q.s.Notify, q.Handle)',''' if q.portPath.candidate.IsValid()||q.portPath.previous.IsValid() {
+  total:=0;var fatal error
+  _,ioErr:=q.s.e.Receive(func(p netbatch.Packet){if fatal==nil{var n int;n,fatal=q.receivePacket(p,now);total+=n}})
+  if fatal!=nil{return total,fatal};return total,ioErr
+ }
+\tn, e := q.s.r.Receive(now, true, true, func(p netbatch.Packet) bool { return p.Peer == q.s.peer }, q.s.Notify, q.Handle)''')
+replace(p,'''\tif p.Peer != q.s.peer {
+\t\treturn 0, nil
+\t}
+\tn, e := q.s.r.datagramECN(p.Data, p.ECN, now, true, true, q.s.Notify, q.Handle)''',''' if !q.acceptPortPeer(p.Peer,now){return 0,nil}
+ var token *[8]byte
+ if q.portPath.sent&&p.Peer==q.portPath.candidate{token=&q.portPath.token}
+ n,e:=q.s.r.datagramECNPort(p.Data,p.ECN,now,true,true,q.s.Notify,func(sp recovery.Space,f wire.Frame)error{
+  if sp==recovery.Application&&(f.Type==wire.FramePathChallenge||f.Type==wire.FramePathResponse){return q.handlePortFrame(p.Peer,f,now)}
+  return q.Handle(sp,f)
+ },token)''')
+a='func (q *Session) Flush(now time.Duration) (SendResult, error) {'
+replace(p,a,a+'''
+ if q.portPath.candidate.IsValid()&&now>=q.portPath.expires{q.clearPortCandidate()}
+ if q.portPath.previous.IsValid()&&now>=q.portPath.previousUntil{q.portPath.previous=netip.AddrPort{}}
+''')
+# No additional timeout worker. Expiry/retry uses existing session deadline.
+replace(p,'import (\n','import (\n "net/netip"\n' if '"net/netip"' not in get(p) else 'import (\n')
+# Recovery timer stays first; path probing shares the normal flush path.
+replace(p,'\t\t// No extra packet queue: submit a discovery probe through the same Engine.','''  if q.portPath.candidate.IsValid()&&now>=q.portPath.next {
+   out,e=q.probePortPath(now)
+   if e!=nil||out.Accepted>0||out.Blocked!=NotBlocked{q.observeSend();return out,e}
+  }
+\t\t// No extra packet queue: submit a discovery probe through the same Engine.''')
+replace(p,'\tat := q.idleDeadline()',''' at:=q.idleDeadline()
+ if q.portPath.candidate.IsValid(){
+  at=min(at,q.portPath.expires)
+  if blocked!=SocketBackpressure&&blocked!=CongestionWindow&&q.s.e.rec.Controller().Available(q.s.e.Flight())>=basePayload{
+   next:=q.portPath.next
+   if pace,ok:=q.s.e.pacer.Deadline();ok{next=max(next,pace)}
+   at=min(at,next)
+  }
+ }
+''')
+# CID routing must admit only the explicitly selected or previous peer;
+# handshake and every other source check remain strict.
+p=T/'shared_loop_linux.go'
+replace(p,'if m != nil && m.peer() != p.Peer {','if m != nil && m.peer() != p.Peer && (m.q==nil||!m.q.acceptPortPeer(p.Peer,now)) {')
+for name,src in [('port_path_linux.go','port-path.go.src'),('port_path_test.go','port-path-test.go.src')]:
+ p=T/name;assert not p.exists(),p;F[p]=(ci/src).read_text()
+for p,s in F.items():p.write_text(s)
+sp.check_call(['gofmt','-w',*map(str,F)])
+print('MIRZA_PORT_PATH_EXPERIMENT=APPLIED',len(F),flush=True)

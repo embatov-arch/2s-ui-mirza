@@ -20,7 +20,10 @@ roots = {
 # owned ring, TUIC packetization, and existing StreamConn are NOT allowed.
 engine_changes = {
     'engine/transport/establish_linux.go': 'optional initial size and explicit keepalive',
-    'engine/transport/session_linux.go': 'optional keepalive on the existing owner deadline',
+    'engine/transport/session_linux.go': 'optional keepalive and explicit same-IP port validation on the existing owner deadline',
+    'engine/transport/control_linux.go': 'single-use PATH_RESPONSE in existing control queue',
+    'engine/transport/receive_linux.go': 'authenticated candidate path frame gate',
+    'engine/transport/shared_loop_linux.go': 'explicit candidate and previous port CID routing',
     'engine/transport/session_test.go': 'append-only explicit keepalive regression',
     'engine/transport/send_linux.go': 'append-only normal paced PING operation',
     'engine/recovery/controller.go': 'append-only negotiated Brutal selection',
@@ -32,6 +35,8 @@ engine_changes = {
     'engine/tuicbridge/writer_linux.go': 'raw borrowed DATAGRAM parts extension',
 }
 new_files = {
+    'engine/transport/port_path_linux.go',
+    'engine/transport/port_path_test.go',
     'engine/netbatch/fragment_codec_linux.go',
     'engine/netbatch/realm_interceptor_linux.go',
     'engine/netbatch/xplus_linux.go', 'engine/netbatch/xplus_test.go',

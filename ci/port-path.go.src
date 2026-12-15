@@ -1,0 +1,131 @@
+//go:build linux && (amd64 || arm64)
+
+package transport
+
+// Experimental owner-only validation of an explicitly selected alternate
+// UDP port on the SAME IP. No automatic peer learning, new socket owner,
+// packet queue, congestion controller or independent timer.
+import (
+	"crypto/rand"
+	"errors"
+	"mirzaquic/purego/recovery"
+	"mirzaquic/purego/wire"
+	"net/netip"
+	"syscall"
+	"time"
+)
+
+type portPathState struct {
+	candidate, previous                  netip.AddrPort
+	token                                [8]byte
+	sent                                 bool
+	wrongSource                          uint64
+	next, expires, period, previousUntil time.Duration
+}
+
+func (q *Session) clearPortCandidate() {
+	p := &q.portPath
+	p.candidate = netip.AddrPort{}
+	p.token = [8]byte{}
+	p.sent = false
+	p.next, p.expires, p.period = 0, 0, 0
+}
+
+// BeginPortPath is intentionally not called by any production configuration
+// yet. The caller must own the session and use unconnected UDP I/O capable of
+// sending to both ports. General local-address/CID migration is a later step.
+func (q *Session) BeginPortPath(peer netip.AddrPort, now time.Duration) error {
+	if e := q.check(now); e != nil {
+		return e
+	}
+	peer = netip.AddrPortFrom(peer.Addr().Unmap(), peer.Port())
+	current := q.s.peer
+	if q.server || !peer.IsValid() || peer.Port() == 0 || peer == current || peer.Addr() != current.Addr().Unmap() || q.portPath.candidate.IsValid() {
+		return recovery.ErrState
+	}
+	// Initial PTO on an unmeasured path is about one second (RFC 9002).
+	period := max(time.Second, q.s.e.rec.RTT.PTO(q.s.e.rec.MaxAckDelay))
+	p := &q.portPath
+	p.candidate, p.period, p.next = peer, period, now
+	p.expires = addTime(addTime(addTime(now, period), period), period)
+	return nil
+}
+
+func (q *Session) acceptPortPeer(peer netip.AddrPort, now time.Duration) bool {
+	if peer == q.s.peer {
+		return true
+	}
+	p := &q.portPath
+	return p.sent && peer == p.candidate && now < p.expires || p.previous.IsValid() && peer == p.previous && now < p.previousUntil
+}
+
+// PATH_* is encoded directly into the original ciphertext slab. The same
+// Engine commits packet numbers, bytes-in-flight and pacing. A 1200-byte
+// datagram verifies the minimum QUIC MTU on the candidate path.
+func (s *Sender) sendPortFrame(now time.Duration, peer netip.AddrPort, f wire.Frame) (SendResult, error) {
+	if s.mtu < basePayload {
+		return SendResult{}, wire.ErrInvalid
+	}
+	if blocked := s.batchBlocked(now, 0, basePayload); blocked != NotBlocked {
+		return SendResult{Blocked: blocked}, nil
+	}
+	pn, ok := s.e.NextNumber(recovery.Application)
+	if !ok {
+		return SendResult{}, wire.ErrInvalid
+	}
+	b, e := wire.AppendFrame(s.ackScratch[:0], f)
+	if e != nil {
+		return SendResult{}, e
+	}
+	d, e := s.packetAt(recovery.Application, pn, s.slab[:s.mtu:s.mtu], f, b, basePayload, true)
+	if e != nil {
+		return SendResult{}, e
+	}
+	d.UDP.Peer = peer
+	d.Meta.AckEliciting, d.Meta.InFlight = true, true
+	return s.e.Send(now, []Datagram{d})
+}
+
+func (q *Session) probePortPath(now time.Duration) (SendResult, error) {
+	p := &q.portPath
+	var token [8]byte
+	if _, e := rand.Read(token[:]); e != nil {
+		return SendResult{}, e
+	}
+	out, e := q.s.sendPortFrame(now, p.candidate, wire.Frame{Type: wire.FramePathChallenge, Data: token[:]})
+	if out.Accepted == 1 {
+		p.token, p.sent, p.next = token, true, addTime(now, p.period)
+	}
+	// An unreachable alternate must not close the working session.
+	if errors.Is(e, syscall.EHOSTUNREACH) || errors.Is(e, syscall.ENETUNREACH) || errors.Is(e, syscall.ECONNREFUSED) || errors.Is(e, syscall.EMSGSIZE) || errors.Is(e, syscall.EADDRNOTAVAIL) {
+		q.clearPortCandidate()
+		return SendResult{}, nil
+	}
+	return out, e
+}
+
+func (q *Session) handlePortFrame(peer netip.AddrPort, f wire.Frame, now time.Duration) error {
+	if len(f.Data) != 8 {
+		return ErrProtocol
+	}
+	switch f.Type {
+	case wire.FramePathChallenge:
+		return q.s.queuePortResponse(peer, f.Data)
+	case wire.FramePathResponse:
+		p := &q.portPath
+		if p.sent && now < p.expires && [8]byte(f.Data) == p.token {
+			if peer != p.candidate {
+				p.wrongSource++
+				return nil
+			}
+			// Only a matching authenticated response from the chosen port commits.
+			// Preserve the original recovery, packet numbers, streams and keys.
+			p.previous = q.s.peer
+			p.previousUntil = addTime(now, p.period)
+			q.s.peer = p.candidate
+			q.clearPortCandidate()
+		}
+		return nil
+	}
+	return ErrProtocol
+}
