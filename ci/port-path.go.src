@@ -16,6 +16,9 @@ import (
 )
 
 type portPathState struct {
+ rebindCredit uint64
+ rebindAddressVerified bool
+ rebindProbeSize int
 	candidate, previous                  netip.AddrPort
 	token                                [8]byte
 	sent                                 bool
@@ -25,7 +28,10 @@ type portPathState struct {
 
 func (q *Session) clearPortCandidate() {
 	p := &q.portPath
-	p.candidate = netip.AddrPort{}
+	p.rebindCredit=0
+ p.rebindAddressVerified=false
+ p.rebindProbeSize=0
+ p.candidate = netip.AddrPort{}
 	p.token = [8]byte{}
 	p.sent = false
 	p.probeNumber = 0
@@ -57,17 +63,20 @@ func (q *Session) acceptPortPeer(peer netip.AddrPort, now time.Duration) bool {
 		return true
 	}
 	p := &q.portPath
-	return p.sent && peer == p.candidate && now < p.expires || p.previous.IsValid() && peer == p.previous && now < p.previousUntil
+	return p.sent && peer == p.candidate && now < p.expires || p.previous.IsValid() && peer == p.previous && now < p.previousUntil || q.canConsiderRebind(peer,now)
 }
 
 // PATH_* is encoded directly into the original ciphertext slab. The same
 // Engine commits packet numbers, bytes-in-flight and pacing. A 1200-byte
 // datagram verifies the minimum QUIC MTU on the candidate path.
 func (s *Sender) sendPortFrame(now time.Duration, peer netip.AddrPort, f wire.Frame) (SendResult, error) {
+ return s.sendPortFrameAt(now,peer,f,basePayload)
+}
+func (s *Sender) sendPortFrameAt(now time.Duration, peer netip.AddrPort, f wire.Frame, size int) (SendResult,error){
 	if s.mtu < basePayload {
 		return SendResult{}, wire.ErrInvalid
 	}
-	if blocked := s.batchBlocked(now, 0, basePayload); blocked != NotBlocked {
+	if blocked := s.batchBlocked(now, 0, uint64(size)); blocked != NotBlocked {
 		return SendResult{Blocked: blocked}, nil
 	}
 	pn, ok := s.e.NextNumber(recovery.Application)
@@ -78,7 +87,7 @@ func (s *Sender) sendPortFrame(now time.Duration, peer netip.AddrPort, f wire.Fr
 	if e != nil {
 		return SendResult{}, e
 	}
-	d, e := s.packetAt(recovery.Application, pn, s.slab[:s.mtu:s.mtu], f, b, basePayload, true)
+	d, e := s.packetAt(recovery.Application, pn, s.slab[:s.mtu:s.mtu], f, b, size, true)
 	if e != nil {
 		return SendResult{}, e
 	}
@@ -95,10 +104,19 @@ func (q *Session) probePortPath(now time.Duration) (SendResult, error) {
 	}
 	pn, ok := q.s.e.NextNumber(recovery.Application)
  if !ok {return SendResult{},wire.ErrInvalid}
- out, e := q.s.sendPortFrame(now, p.candidate, wire.Frame{Type: wire.FramePathChallenge, Data: token[:]})
+ size:=basePayload
+ if q.serverPortRebind&&!p.rebindAddressVerified&&p.rebindCredit<uint64(size){
+  size=q.s.plannedSize(recovery.Application,9)
+  if p.rebindCredit<uint64(size){p.next=p.expires;return SendResult{},nil}
+ }
+ out,e:=q.s.sendPortFrameAt(now,p.candidate,wire.Frame{Type:wire.FramePathChallenge,Data:token[:]},size)
 	if out.Accepted == 1 {
 		p.token, p.sent, p.next = token, true, addTime(now, p.period)
 		p.probeNumber = pn
+  if q.serverPortRebind {
+   p.rebindProbeSize=size
+   if !p.rebindAddressVerified{p.rebindCredit-=uint64(size)}
+  }
 	}
 	// An unreachable alternate must not close the working session.
 	if errors.Is(e, syscall.EHOSTUNREACH) || errors.Is(e, syscall.ENETUNREACH) || errors.Is(e, syscall.ECONNREFUSED) || errors.Is(e, syscall.EMSGSIZE) || errors.Is(e, syscall.EADDRNOTAVAIL) {
@@ -124,8 +142,15 @@ func (q *Session) handlePortFrame(peer netip.AddrPort, f wire.Frame, now time.Du
 			}
 			// Only a matching authenticated response from the chosen port commits.
 			// Preserve the original recovery, packet numbers, streams and keys.
-			q.commitPortPath(now)
-		}
+			if q.serverPortRebind&&p.rebindProbeSize<basePayload {
+    // Address validated by an unpadded probe. Validate 1200-byte MTU before
+    // committing; the address is no longer subject to amplification limit.
+    p.rebindAddressVerified=true;p.sent=false;p.next=now
+    p.expires=addTime(addTime(addTime(now,p.period),p.period),p.period)
+    return nil
+   }
+   q.commitPortPath(now)
+  }
 		return nil
 	}
 	return ErrProtocol
@@ -147,4 +172,28 @@ func(q *Session) commitPortPath(now time.Duration){
  p.previousUntil=addTime(now,p.period)
  q.s.peer=p.candidate
  q.clearPortCandidate()
+}
+
+func(q *Session) canConsiderRebind(peer netip.AddrPort,now time.Duration)bool{
+ if !q.serverPortRebind||!q.server||!peer.IsValid()||peer.Port()==0||peer.Addr().Unmap()!=q.s.peer.Addr().Unmap(){return false}
+ p:=&q.portPath
+ if p.candidate.IsValid()&&now<p.expires{return peer==p.candidate}
+ return true
+}
+func(q *Session) observeRebind(peer netip.AddrPort,now time.Duration,n uint64,sp recovery.Space,pn uint64,largest int64)bool{
+ if sp!=recovery.Application||!q.canConsiderRebind(peer,now){return false}
+ p:=&q.portPath
+ if !p.candidate.IsValid(){
+  // Delayed or reordered authenticated packets cannot discover a new path.
+  if int64(pn)<=largest{return false}
+  period:=max(time.Second,q.s.e.rec.RTT.PTO(q.s.e.rec.MaxAckDelay))
+  p.candidate,p.period,p.next=peer,period,now
+  p.expires=addTime(addTime(addTime(now,period),period),period)
+ }
+ if p.candidate!=peer{return false}
+ // Count only authenticated datagrams. Until address verification, limit
+ // total candidate sends to three times received QUIC bytes.
+ p.rebindCredit+=min(3*n,^uint64(0)-p.rebindCredit)
+ if !p.sent&&p.next==p.expires{p.next=now}
+ return p.sent
 }

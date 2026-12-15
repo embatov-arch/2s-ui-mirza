@@ -40,10 +40,11 @@ func(s *Sender) queuePortResponse(peer netip.AddrPort,token []byte)error{
 p=T/'receive_linux.go'
 a='func (r *Receiver) datagramECN(data []byte, ecn uint8, now time.Duration, confirmed, validated bool, notify recovery.Notify, handle FrameHandler) (int, error) {'
 replace(p,a,a+'''
- return r.datagramECNPort(data,ecn,now,confirmed,validated,notify,handle,nil,nil)
+ return r.datagramECNPort(data,ecn,now,confirmed,validated,notify,handle,nil,nil,nil,false)
 }
-func (r *Receiver) datagramECNPort(data []byte, ecn uint8, now time.Duration, confirmed, validated bool, notify recovery.Notify, handle FrameHandler, token *[8]byte, aliasACK *portAliasACKProof) (int,error) {''')
-replace(p,'\t\tif r.onAuthenticated != nil {','''  if token!=nil {
+func (r *Receiver) datagramECNPort(data []byte, ecn uint8, now time.Duration, confirmed, validated bool, notify recovery.Notify, handle FrameHandler, token *[8]byte, aliasACK *portAliasACKProof, observe func(recovery.Space,uint64,int64)bool, strict bool) (int,error) {''')
+replace(p,'\t\tif r.onAuthenticated != nil {','''  if observe!=nil&&!observe(sp,pn,a.Largest()){continue}
+  if token!=nil {
    if sp!=recovery.Application{continue}
    onlyProbe,matched,valid:=true,false,true
    for p:=plain;len(p)>0;{
@@ -59,7 +60,7 @@ replace(p,'\t\tif r.onAuthenticated != nil {','''  if token!=nil {
     }
     p=p[n:]
    }
-   if !valid||(!onlyProbe&&!matched){continue}
+   if !valid||(strict&&!matched)||(!onlyProbe&&!matched){continue}
   }
 \t\tif r.onAuthenticated != nil {''')
 # Mark the ACK proof only AFTER the normal authenticated ACK/recovery check.
@@ -72,7 +73,7 @@ replace(p,'type Session struct {','type Session struct {\n portPath portPathStat
 replace(p,'case f.Type == wire.FrameNewToken && !q.server:','''case f.Type==wire.FramePathChallenge||f.Type==wire.FramePathResponse:
   return q.handlePortFrame(q.s.peer,f,q.lastActivity)
  case f.Type == wire.FrameNewToken && !q.server:''')
-replace(p,'\tn, e := q.s.r.Receive(now, true, true, func(p netbatch.Packet) bool { return p.Peer == q.s.peer }, q.s.Notify, q.Handle)',''' if q.portPath.candidate.IsValid()||q.portPath.previous.IsValid() {
+replace(p,'\tn, e := q.s.r.Receive(now, true, true, func(p netbatch.Packet) bool { return p.Peer == q.s.peer }, q.s.Notify, q.Handle)',''' if q.serverPortRebind||q.portPath.candidate.IsValid()||q.portPath.previous.IsValid() {
   total:=0;var fatal error
   _,ioErr:=q.s.e.Receive(func(p netbatch.Packet){if fatal==nil{var n int;n,fatal=q.receivePacket(p,now);total+=n}})
   if fatal!=nil{return total,fatal};return total,ioErr
@@ -83,6 +84,12 @@ replace(p,'''\tif p.Peer != q.s.peer {
 \t}
 \tn, e := q.s.r.datagramECN(p.Data, p.ECN, now, true, true, q.s.Notify, q.Handle)''',''' if !q.acceptPortPeer(p.Peer,now){return 0,nil}
  var token *[8]byte
+ var observe func(recovery.Space,uint64,int64)bool
+ strict:=false
+ if q.serverPortRebind&&p.Peer!=q.s.peer&&p.Peer!=q.portPath.previous{
+  strict=true
+  observe=func(sp recovery.Space,pn uint64,largest int64)bool{return q.observeRebind(p.Peer,now,uint64(len(p.Data)),sp,pn,largest)}
+ }
  var aliasACK *portAliasACKProof
  var proof portAliasACKProof
  if q.portPath.sent&&p.Peer==q.portPath.candidate{
@@ -94,7 +101,7 @@ replace(p,'''\tif p.Peer != q.s.peer {
  n,e:=q.s.r.datagramECNPort(p.Data,p.ECN,now,true,true,q.s.Notify,func(sp recovery.Space,f wire.Frame)error{
   if sp==recovery.Application&&(f.Type==wire.FramePathChallenge||f.Type==wire.FramePathResponse){return q.handlePortFrame(p.Peer,f,now)}
   return q.Handle(sp,f)
- },token,aliasACK)
+ },token,aliasACK,observe,strict)
  if e==nil&&n>0&&aliasACK!=nil&&aliasACK.matched&&q.portPath.sent&&q.portPath.candidate==p.Peer&&now<q.portPath.expires{q.commitPortPath(now)}''')
 a='func (q *Session) Flush(now time.Duration) (SendResult, error) {'
 replace(p,a,a+'''
@@ -123,6 +130,8 @@ replace(p,'\tat := q.idleDeadline()',''' at:=q.idleDeadline()
 # handshake and every other source check remain strict.
 p=T/'shared_loop_linux.go'
 replace(p,'if m != nil && m.peer() != p.Peer {','if m != nil && m.peer() != p.Peer && (m.q==nil||!m.q.acceptPortPeer(p.Peer,now)) {')
+replace(p,'\t\t\t\t\t\tn, e := m.q.receivePacket(p, now)','\t\t\t\t\t\tcreditBefore:=m.q.portPath.rebindCredit\n\t\t\t\t\t\tn, e := m.q.receivePacket(p, now)')
+replace(p,'\t\t\t\t\t\tif n > 0 {','\t\t\t\t\t\tif n > 0 || creditBefore!=m.q.portPath.rebindCredit {')
 for name,src in [('port_path_linux.go','port-path.go.src'),('port_path_test.go','port-path-test.go.src')]:
  p=T/name;assert not p.exists(),p;F[p]=(ci/src).read_text()
 for p,s in F.items():p.write_text(s)

@@ -11,9 +11,9 @@ def imp(p,name):
  if '"'+name+'"' not in get(p):replace(p,'import (\n','import (\n "'+name+'"\n')
 p=T/'auto_port_hop_linux.go';assert not p.exists();F[p]=(ci/'auto-port-hop.go.src').read_text()
 p=T/'establish_linux.go'
-replace(p,'type EstablishSettings struct {','type EstablishSettings struct {\n PortHopping *PortHopSettings')
-replace(p,'func (c EstablishSettings) validate(server bool) error {','func (c EstablishSettings) validate(server bool) error {\n if server && c.PortHopping!=nil{return wire.ErrInvalid}')
-replace(p,'\th.q = q','\tq.startPortHopping(h.cfg.PortHopping,now)\n\th.q = q')
+replace(p,'type EstablishSettings struct {','type EstablishSettings struct {\n PortHopping *PortHopSettings\n AllowPeerPortRebind bool')
+replace(p,'func (c EstablishSettings) validate(server bool) error {','func (c EstablishSettings) validate(server bool) error {\n if server && c.PortHopping!=nil||!server&&c.AllowPeerPortRebind{return wire.ErrInvalid}')
+replace(p,'\th.q = q','\tq.serverPortRebind=h.server&&h.cfg.AllowPeerPortRebind\n\tq.startPortHopping(h.cfg.PortHopping,now)\n\th.q = q')
 p=T/'client_linux.go'
 replace(p,'\tif fixed := sh.batch.ConnectedPeer(); fixed.IsValid() {',''' if cfg.PortHopping!=nil && (sh.batch.ConnectedPeer().IsValid() || !cfg.PortHopping.has(peer.Port())) {return nil,recovery.ErrState}
  \tif fixed := sh.batch.ConnectedPeer(); fixed.IsValid() {''')
@@ -21,7 +21,7 @@ p=T/'port_path_linux.go'
 replace(p,'func (q *Session) clearPortCandidate() {','func (q *Session) clearPortCandidate(now time.Duration) {\n q.reschedulePortHop(now)')
 replace(p,'q.clearPortCandidate()','q.clearPortCandidate(now)',2)
 p=T/'session_linux.go'
-replace(p,'type Session struct {','type Session struct {\n portHop automaticPortHop')
+replace(p,'type Session struct {','type Session struct {\n portHop automaticPortHop\n serverPortRebind bool')
 # Expire candidate even when the owner is waiting for socket writability.
 s=get(p);a=s.index('func (q *Session) Flush(now time.Duration) (SendResult, error) {');z=s.index('\tif e := q.check(now);',a)
 old=s[a:z];assert 'q.clearPortCandidate()' in old and 'previousUntil' in old,old
@@ -71,6 +71,7 @@ func(c *NativeClient) openPortHopSocket(ctx context.Context)(net.Conn,error){
  return mirzaquic.AdoptRealmSocket(raw,netip.AddrPortFrom(dst.Addr.Unmap(),dst.Port))
 }
 '''
+replace(p,'\tvar punch *realm.PunchPacketConn','\tcfg.AllowPeerPortRebind=s.realmServer==nil\n\tvar punch *realm.PunchPacketConn')
 for p,s in F.items():p.write_text(s)
 sp.check_call(['gofmt','-w',*map(str,F)])
 print('MIRZA_AUTO_PORT_HOP=APPLIED',len(F),flush=True)
