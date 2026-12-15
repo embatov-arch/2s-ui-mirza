@@ -24,6 +24,9 @@ func TestMirzaHysteria2BidirectionalInterop(t *testing.T){
 func TestMirzaHysteria2Realm(t *testing.T){
  testMirzaHysteria2Modes(t,[]string{"realm","realm-salamander"})
 }
+func TestMirzaHysteria2Gecko(t *testing.T){
+ testMirzaHysteria2Modes(t,[]string{"gecko","gecko-sized","realm-gecko"})
+}
 func testMirzaHysteria2Modes(t *testing.T,modes []string) {
 	target := echoServer(t)
 	cert, key := writeTestCert(t)
@@ -49,11 +52,12 @@ func testMirzaHysteria2Modes(t *testing.T,modes []string) {
 				t.Setenv("MQ_HYSTERIA2_CLIENT", pair[1])
 				var serverPort int
  var realmControl *mqRealmTestControl
- if mode=="realm"||mode=="realm-salamander"{realmControl=newMQRealmTestControl(t)}
+ if mode=="realm"||mode=="realm-salamander"||mode=="realm-gecko"{realmControl=newMQRealmTestControl(t)}
 				startTestCore(t, func() map[string]any {
 					serverPort = freeUDPPort(t)
 					in := map[string]any{"type": "hysteria2", "tag": "hy2-in", "listen": "127.0.0.1", "listen_port": serverPort, "users": []any{map[string]any{"name": "u", "password": "p"}}, "up_mbps": 100, "down_mbps": 100, "tls": map[string]any{"enabled": true, "alpn": []string{"h3"}, "certificate_path": cert, "key_path": key}}
 					if mode=="salamander"||mode=="realm-salamander"{in["obfs"]=map[string]any{"type":"salamander","password":"interop"}}
+ if mode=="gecko"||mode=="gecko-sized"||mode=="realm-gecko"{in["obfs"]=map[string]any{"type":"gecko","password":"interop"};if mode=="gecko-sized"{in["obfs"]=map[string]any{"type":"gecko","password":"interop","min_packet_size":600,"max_packet_size":1000}}}
  if realmControl!=nil{in["realm"]=realmControl.options();in["listen"]="0.0.0.0"}
 					return map[string]any{"log": map[string]any{"disabled": true}, "inbounds": []any{in}, "outbounds": []any{map[string]any{"type": "direct", "tag": "direct"}}}
 				})
@@ -63,6 +67,7 @@ func testMirzaHysteria2Modes(t *testing.T,modes []string) {
 					mixedPort = freeTCPPort(t)
 					out := map[string]any{"type": "hysteria2", "tag": "out", "disable_chrome_parrot": true, "server": "127.0.0.1", "server_port": serverPort, "password": "p", "up_mbps": 100, "down_mbps": 100, "tls": map[string]any{"enabled": true, "server_name": "t.example.com", "alpn": []string{"h3"}, "certificate_path": cert}}
 					if mode=="salamander"||mode=="realm-salamander"{out["obfs"]=map[string]any{"type":"salamander","password":"interop"}}
+ if mode=="gecko"||mode=="gecko-sized"||mode=="realm-gecko"{out["obfs"]=map[string]any{"type":"gecko","password":"interop"};if mode=="gecko-sized"{out["obfs"]=map[string]any{"type":"gecko","password":"interop","min_packet_size":600,"max_packet_size":1000}}}
  if realmControl!=nil{out["realm"]=realmControl.options();delete(out,"server");delete(out,"server_port")}
 					return map[string]any{"log": map[string]any{"disabled": true}, "inbounds": []any{map[string]any{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": mixedPort}}, "outbounds": []any{out}}
 				})

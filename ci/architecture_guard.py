@@ -32,6 +32,7 @@ engine_changes = {
     'engine/tuicbridge/writer_linux.go': 'raw borrowed DATAGRAM parts extension',
 }
 new_files = {
+    'engine/netbatch/fragment_codec_linux.go',
     'engine/netbatch/realm_interceptor_linux.go',
     'engine/netbatch/xplus_linux.go', 'engine/netbatch/xplus_test.go',
     'engine/netbatch/byte_counters_test.go',
