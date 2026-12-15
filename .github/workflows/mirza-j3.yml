@@ -280,7 +280,7 @@ jobs:
           test "$(grep -c 'MIRZA_HY2_MODE=PASS' gecko-tests.log)" = 9
           ! grep -Eq -- '--- SKIP: (TestMirzaGeckoWire|TestMirzaHysteria2Gecko)' gecko-tests.log
       - name: Shared sing-quic wire and transport-neutral options
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
@@ -290,13 +290,24 @@ jobs:
           done
           test "$(go list -deps github.com/sagernet/sing-quic/quiccommon | grep -c '^github.com/sagernet/quic-go' || true)" = 0
       - name: Hysteria2 shared framing interoperability
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
           CGO_ENABLED=1 go test -vet=off -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 ./core -run '^TestMirzaHysteria2BidirectionalInterop$/^native-server-[01]-native-client-[01]-plain$' -count=1 -v -timeout=90s 2>&1 | tee sing-quic-framing-tests.log
           test "$(grep -c 'MIRZA_HY2_MODE=PASS mode=plain' sing-quic-framing-tests.log)" = 3
           ! grep -Eq -- '--- SKIP: TestMirzaHysteria2BidirectionalInterop' sing-quic-framing-tests.log
+      - name: Native Hysteria2 inbound graceful shutdown
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
+        run: |
+          set -Eeuo pipefail
+          TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
+          MQ_HYSTERIA2_SERVER=1 CGO_ENABLED=1 go test -race -vet=off -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 ./core -run '^TestRemovingAQUICInboundTellsItsClients$/^hysteria2(_salamander|_gecko)?$' -count=1 -v -timeout=90s 2>&1 | tee native-quicgrace-tests.log
+          for name in hysteria2 hysteria2_salamander hysteria2_gecko; do
+            grep -F -- "--- PASS: TestRemovingAQUICInboundTellsItsClients/$name (" native-quicgrace-tests.log
+          done
+          if grep -Eq -- '--- SKIP: TestRemovingAQUICInboundTellsItsClients' native-quicgrace-tests.log; then exit 1; fi
+          echo MIRZA_NATIVE_QUICGRACE=PASS
       - name: Dependency audit
         if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
         run: |
@@ -337,6 +348,7 @@ jobs:
             gecko-tests.log
             sing-quic-common-tests.log
             sing-quic-framing-tests.log
+            native-quicgrace-tests.log
             realm-tests.log
             realm-race-tests.log
             cloudflared-race-tests.log
