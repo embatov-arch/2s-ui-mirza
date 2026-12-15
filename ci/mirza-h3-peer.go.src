@@ -1,0 +1,192 @@
+//go:build with_mirzaquic_purego && linux && (amd64 || arm64)
+
+package mirzaquic
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"mirzaquic/purego/transport"
+	mq "mirzaquic/purego/tuicbridge"
+)
+
+// NativePeer binds application operations to the existing transport owner.
+// It creates neither a QUIC compatibility API nor a second packet scheduler.
+// The borrowed DATAGRAM writer is the existing J3 one, also used by TUIC.
+type NativePeer struct {
+	Context       context.Context
+	cancel        context.CancelCauseFunc
+	Port          *transport.StreamPort
+	handle        *transport.SharedSession
+	writer        *mq.BatchWriter
+	local, remote net.Addr
+	maxDatagram   atomic.Int64
+	writeMu       sync.Mutex
+	closedOnce    sync.Once
+}
+
+func NewNativePeer(ctx context.Context, h *transport.SharedSession, local, remote net.Addr) (*NativePeer, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	w := mq.NewBatchWriter()
+	if e := w.Bind(h.Wake); e != nil {
+		cancel(e)
+		return nil, e
+	}
+	return &NativePeer{Context: ctx, cancel: cancel, Port: transport.NewStreamPort(h.Wake), handle: h, writer: w, local: local, remote: remote}, nil
+}
+func (p *NativePeer) work(q *transport.Session, _ time.Duration) error {
+	p.maxDatagram.Store(int64(q.MaxDatagramSize()))
+	return p.Port.Service(q)
+}
+func (p *NativePeer) shutdown(e error, onClosed func(error)) {
+	p.closedOnce.Do(func() {
+		if e == nil {
+			e = transport.ErrSessionClosed
+		}
+		p.cancel(e)
+		p.Port.Shutdown(e)
+		p.writer.Closed(e)
+		if onClosed != nil {
+			onClosed(e)
+		}
+	})
+}
+func (p *NativePeer) Hooks(onClosed func(error)) transport.LoopHooks {
+	return transport.LoopHooks{Work: p.work, Datagrams: p.writer.Datagrams, Closed: func(e error) { p.shutdown(e, onClosed) }}
+}
+func (p *NativePeer) Close() error              { return p.handle.Close() }
+func (p *NativePeer) LocalAddr() net.Addr       { return p.local }
+func (p *NativePeer) RemoteAddr() net.Addr      { return p.remote }
+func (p *NativePeer) MaxDatagram() (int, error) { return int(p.maxDatagram.Load()), p.Context.Err() }
+func (p *NativePeer) Stream(id uint64, onClose func()) *StreamConn {
+	return NewStreamConn(p.Context, p.Port, int64(id), p.local, p.remote, onClose)
+}
+func (p *NativePeer) Open(ctx context.Context, uni bool, onClose func()) (*StreamConn, error) {
+	id, e := p.Port.Open(ctx, uni)
+	if e != nil {
+		return nil, e
+	}
+	return p.Stream(uint64(id), onClose), nil
+}
+func (p *NativePeer) SendDatagram(data []byte) error {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	if e := p.Context.Err(); e != nil {
+		return e
+	}
+	if len(data) > int(p.maxDatagram.Load()) {
+		return syscall.EMSGSIZE
+	}
+	return p.writer.WriteRaw(p.Context, data)
+}
+
+// Reuse the dialer's original, connected socket. Detours that do not expose
+// a real UDP descriptor are explicitly rejected, not silently bypassed.
+func ConnectedUDPSocket(raw net.Conn) (*net.UDPConn, error) {
+	var v any = raw
+	for i := 0; i < 16 && v != nil; i++ {
+		if u, ok := v.(*net.UDPConn); ok {
+			if u.RemoteAddr() == nil {
+				return nil, mq.ErrConnectedSocket
+			}
+			return u, nil
+		}
+		switch x := v.(type) {
+		case interface{ Upstream() any }:
+			v = x.Upstream()
+		case interface{ UpstreamReader() io.Reader }:
+			v = x.UpstreamReader()
+		default:
+			return nil, fmt.Errorf("native QUIC UDP dialer wrapper %T is unsupported", v)
+		}
+	}
+	return nil, mq.ErrConnectedSocket
+}
+
+// DialNativePeer owns raw after entry, including failures. Before the loop
+// runs, init installs application callbacks on the same NativePeer.
+func DialNativePeer(setup, life context.Context, raw net.Conn, cfg transport.EstablishSettings, salamander []byte, init func(*NativePeer), opened func(uint64), datagram func([]byte), closed func(error)) (*NativePeer, error) {
+	socket, e := ConnectedUDPSocket(raw)
+	if e != nil {
+		_ = raw.Close()
+		return nil, e
+	}
+	remote, ok := socket.RemoteAddr().(*net.UDPAddr)
+	if !ok {
+		_ = raw.Close()
+		return nil, mq.ErrConnectedSocket
+	}
+	origin := time.Now()
+	l, e := transport.NewClientLoop(socket, transport.ClientSettings{MaxConnections: 1, GSO: cfg.GSO, GRO: cfg.GRO, PMTU: cfg.MTU > 1200, SalamanderKey: salamander}, func() time.Duration { return time.Since(origin) })
+	if e != nil {
+		_ = raw.Close()
+		return nil, e
+	}
+	var p *NativePeer
+	ready := make(chan struct{})
+	done := make(chan struct{})
+	var reason error
+	cfg.Callbacks = transport.SessionCallbacks{PullStreams: true, Opened: opened, Datagram: datagram}
+	hooks := transport.LoopHooks{Work: func(q *transport.Session, now time.Duration) error { return p.work(q, now) }, Datagrams: func(q *transport.Session, now time.Duration) (bool, transport.SendResult, error) {
+		return p.writer.Datagrams(q, now)
+	}, Closed: func(e error) {
+		reason = e
+		if p != nil {
+			p.shutdown(e, closed)
+		}
+		_ = l.Close()
+	}}
+	h, e := l.Dial(remote.AddrPort(), cfg, hooks, func(info transport.HandshakeInfo, _ *transport.SharedSession) error {
+		if info.TLS.NegotiatedProtocol != "h3" {
+			return errors.New("native HTTP/3 ALPN mismatch")
+		}
+		close(ready)
+		return nil
+	})
+	if e != nil {
+		_ = l.Close()
+		_ = raw.Close()
+		return nil, e
+	}
+	p, e = NewNativePeer(life, h, socket.LocalAddr(), remote)
+	if e != nil {
+		_ = l.Close()
+		_ = raw.Close()
+		return nil, e
+	}
+	init(p)
+	go func() {
+		e := l.Run(life, transport.LoopHooks{})
+		if reason == nil {
+			reason = e
+		}
+		if reason == nil {
+			reason = transport.ErrSessionClosed
+		}
+		p.shutdown(reason, closed)
+		_ = raw.Close()
+		close(done)
+	}()
+	select {
+	case <-ready:
+		select {
+		case <-done:
+			return nil, reason
+		default:
+		}
+		return p, nil
+	case <-done:
+		return nil, reason
+	case <-setup.Done():
+		_ = l.Close()
+		<-done
+		return nil, setup.Err()
+	}
+}

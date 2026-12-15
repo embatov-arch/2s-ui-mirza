@@ -1,0 +1,64 @@
+//go:build with_mirzaquic_purego && linux && (amd64 || arm64)
+
+package h3
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"testing"
+
+	"github.com/quic-go/qpack"
+)
+
+func TestMirzaH3AuthFieldSections(t *testing.T) {
+	var b bytes.Buffer
+	h := http.Header{"Hysteria-Auth": {"test-password"}, "Hysteria-Cc-Rx": {"1000000"}}
+	if e := WriteRequest(&b, "POST", "hysteria", "/auth", h); e != nil {
+		t.Fatal(e)
+	}
+	typ, e := ReadVarint(&b)
+	if e != nil {
+		t.Fatal(e)
+	}
+	r, e := ReadRequest(context.Background(), &b, typ)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if r.Method != "POST" || r.Host != "hysteria" || r.URL.Path != "/auth" || r.Header.Get("Hysteria-Auth") != "test-password" {
+		t.Fatal("auth request mismatch")
+	}
+	if e = WriteResponse(&b, 233, http.Header{"Hysteria-Udp": {"true"}, "Hysteria-Cc-Rx": {"auto"}}); e != nil {
+		t.Fatal(e)
+	}
+	status, h, e := ReadResponse(&b)
+	if e != nil || status != 233 || h.Get("Hysteria-Udp") != "true" || h.Get("Hysteria-Cc-Rx") != "auto" {
+		t.Fatal(status, h, e)
+	}
+	for _, p := range [][]byte{[]byte("first"), []byte("second")} {
+		if e = WriteFrame(&b, DataFrame, p); e != nil {
+			t.Fatal(e)
+		}
+	}
+	data, e := io.ReadAll(&BodyReader{R: &b})
+	if e != nil || string(data) != "firstsecond" {
+		t.Fatal(string(data), e)
+	}
+}
+func TestMirzaH3RejectDuplicatePseudoAndOversize(t *testing.T) {
+	var b bytes.Buffer
+	if e := WriteHeaders(&b, []qpack.HeaderField{{Name: ":status", Value: "200"}, {Name: ":status", Value: "233"}}); e != nil {
+		t.Fatal(e)
+	}
+	if _, _, e := ReadResponse(&b); e == nil {
+		t.Fatal("accepted duplicate pseudo-header")
+	}
+	b.Reset()
+	if e := WriteFrame(&b, HeadersFrame, make([]byte, maxFieldSection+1)); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := ReadHeaders(&b); e == nil {
+		t.Fatal("accepted oversize field section")
+	}
+}

@@ -1,0 +1,792 @@
+//go:build with_mirzaquic_purego && linux && (amd64 || arm64)
+
+package hysteria2
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net"
+	"net/http"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/sagernet/sing-box/common/mirzaquic"
+	"github.com/sagernet/sing-box/common/mirzaquic/h3"
+	qtls "github.com/sagernet/sing-quic"
+	hy "github.com/sagernet/sing-quic/hysteria"
+	hy2 "github.com/sagernet/sing-quic/hysteria2"
+	"github.com/sagernet/sing/common/auth"
+	"github.com/sagernet/sing/common/canceler"
+	M "github.com/sagernet/sing/common/metadata"
+	"mirzaquic/purego/congestion"
+	"mirzaquic/purego/handshake"
+	"mirzaquic/purego/stream"
+	"mirzaquic/purego/transport"
+)
+
+// The candidate is selected explicitly for both sides in CI. It has no
+// fallback to quic-go once selected. Unsupported features are refused, not
+// silently ignored. Keep the existing service available until all modes pass.
+type MirzaService[U comparable] interface {
+	Start(net.PacketConn) error
+	Close() error
+	Reset()
+	UpdateUsers([]U, []string)
+}
+type MirzaClient interface {
+	DialConn(context.Context, M.Socksaddr) (net.Conn, error)
+	ListenPacket(context.Context) (net.PacketConn, error)
+	CloseWithError(error) error
+	SetKeepIdleConnections(bool)
+	CloseIdleConnections()
+}
+
+func NewMirzaService[U comparable](o hy2.ServiceOptions) (MirzaService[U], error) {
+	if os.Getenv("MQ_HYSTERIA2_SERVER") == "1" {
+		return NewNativeService[U](o)
+	}
+	return hy2.NewService[U](o)
+}
+func NewMirzaClient(o hy2.ClientOptions) (MirzaClient, error) {
+	if os.Getenv("MQ_HYSTERIA2_CLIENT") == "1" {
+		return NewNativeClient(o)
+	}
+	return hy2.NewClient(o)
+}
+func checkNativeOptions(q qtls.QUICOptions, profile string) error {
+	if q.KeepAlivePeriod > 0 {
+		return errors.New("native Hysteria2: explicit keep_alive_period is not supported yet")
+	}
+	if q.InitialPacketSize != 0 && q.InitialPacketSize != 1200 {
+		return errors.New("native Hysteria2: non-default initial_packet_size is not supported yet")
+	}
+	if profile != "" && profile != "standard" {
+		return errors.New("native Hysteria2: non-standard BBR profile is not supported yet")
+	}
+	return nil
+}
+func nativeSettings(tc *tls.Config, q qtls.QUICOptions, timeout time.Duration, salamander, udpDisabled bool) (transport.EstablishSettings, error) {
+	tc = tc.Clone()
+	tc.MinVersion = tls.VersionTLS13
+	if len(tc.NextProtos) == 0 {
+		tc.NextProtos = []string{"h3"}
+	}
+	mtu := 1452
+	if salamander {
+		mtu -= 8
+	}
+	if q.DisablePathMTUDiscovery {
+		mtu = 1200
+	}
+	idle := q.IdleTimeout
+	if idle <= 0 {
+		idle = hy.DefaultMaxIdleTimeout
+	}
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	sw := q.StreamReceiveWindow
+	if sw == 0 {
+		sw = hy.DefaultStreamReceiveWindow
+	}
+	cw := q.ConnectionReceiveWindow
+	if cw == 0 {
+		cw = hy.DefaultConnReceiveWindow
+	}
+	maxStreams := uint64(1 << 60)
+	if q.MaxConcurrentStreams > 0 {
+		maxStreams = uint64(q.MaxConcurrentStreams)
+	}
+	const budget = 384 * 1024 * 1024 // inherit J3 memory policy; not a transfer rate.
+	cfg := transport.EstablishSettings{TLS: tc, Congestion: congestion.Settings{Algorithm: congestion.BBRAlgorithm, Payload: uint64(mtu), RTT: 100 * time.Millisecond, Random: rand.Uint32N}, InitialRTT: 100 * time.Millisecond, Timeout: timeout, MTU: mtu, AckRanges: 128, CryptoWindow: 65536, CryptoBudget: stream.NewBudget(1 << 20), TXBudget: stream.NewBudget(budget), RXBudget: stream.NewBudget(budget), GSO: true, GRO: true}
+	dgram := uint64(65535)
+	if udpDisabled {
+		dgram = 0
+	}
+	for _, kv := range [][2]uint64{{handshake.InitialMaxData, cw}, {handshake.InitialMaxStreamDataBidiLocal, sw}, {handshake.InitialMaxStreamDataBidiRemote, sw}, {handshake.InitialMaxStreamDataUni, 65536}, {handshake.InitialMaxStreamsBidi, maxStreams}, {handshake.InitialMaxStreamsUni, 256}, {handshake.MaxUDPPayloadSize, uint64(mtu)}, {handshake.MaxDatagramFrameSize, dgram}, {handshake.MaxAckDelay, 25}, {handshake.MaxIdleTimeout, uint64(max(time.Millisecond, idle) / time.Millisecond)}} {
+		v, e := handshake.UintParameter(kv[0], kv[1])
+		if e != nil {
+			return cfg, e
+		}
+		cfg.Parameters = append(cfg.Parameters, v)
+	}
+	return cfg, nil
+}
+
+type NativeService[U comparable] struct {
+	opts   hy2.ServiceOptions
+	mu     sync.Mutex
+	users  map[string]U
+	active map[*mirzaquic.NativePeer]nativeIdentity[U]
+	loop   *transport.Loop
+	done   chan struct{}
+	local  net.Addr
+}
+type nativeIdentity[U comparable] struct {
+	password string
+	user     U
+}
+
+func NewNativeService[U comparable](o hy2.ServiceOptions) (*NativeService[U], error) {
+	if o.TLSConfig == nil || o.Handler == nil {
+		return nil, errors.New("native Hysteria2 needs TLS and handler")
+	}
+	if o.GeckoPassword != "" || o.RealmOptions != nil || o.MasqueradeHandler != nil {
+		return nil, errors.New("native Hysteria2 candidate: Gecko, Realm and custom masquerade are not supported yet")
+	}
+	if e := checkNativeOptions(o.QUICOptions, o.BBRProfile); e != nil {
+		return nil, e
+	}
+	if len(o.TLSConfig.NextProtos()) == 0 {
+		o.TLSConfig.SetNextProtos([]string{"h3"})
+	}
+	return &NativeService[U]{opts: o, users: make(map[string]U), active: make(map[*mirzaquic.NativePeer]nativeIdentity[U])}, nil
+}
+func (s *NativeService[U]) UpdateUsers(users []U, passwords []string) {
+	next := make(map[string]U, len(users))
+	for i, u := range users {
+		next[passwords[i]] = u
+	}
+	s.mu.Lock()
+	s.users = next
+	var retire []*mirzaquic.NativePeer
+	for p, a := range s.active {
+		if u, ok := next[a.password]; !ok || u != a.user {
+			retire = append(retire, p)
+			delete(s.active, p)
+		}
+	}
+	s.mu.Unlock()
+	for _, p := range retire {
+		_ = p.Close()
+	}
+}
+func (s *NativeService[U]) KickUser(user U) int {
+	s.mu.Lock()
+	var retire []*mirzaquic.NativePeer
+	for p, a := range s.active {
+		if a.user == user {
+			retire = append(retire, p)
+			delete(s.active, p)
+		}
+	}
+	s.mu.Unlock()
+	n := 0
+	for _, p := range retire {
+		if p.Close() == nil {
+			n++
+		}
+	}
+	return n
+}
+func (s *NativeService[U]) Reset() {} // native candidate has no Realm.
+func (s *NativeService[U]) Start(conn net.PacketConn) error {
+	socket, ok := conn.(*net.UDPConn)
+	if !ok {
+		return errors.New("native Hysteria2 requires the original UDP socket")
+	}
+	tc, e := s.opts.TLSConfig.STDConfig()
+	if e != nil {
+		return e
+	}
+	cfg, e := nativeSettings(tc, s.opts.QUICOptions, s.opts.TLSConfig.HandshakeTimeout(), s.opts.SalamanderPassword != "", s.opts.UDPDisabled)
+	if e != nil {
+		return e
+	}
+	s.local = socket.LocalAddr()
+	origin := time.Now()
+	l, e := transport.NewServerLoop(socket, transport.ServerSettings{Establish: cfg, MaxConnections: 256, Accepted: s.accept, SalamanderKey: []byte(s.opts.SalamanderPassword)}, func() time.Duration { return time.Since(origin) })
+	if e != nil {
+		return e
+	}
+	s.loop = l
+	s.done = make(chan struct{})
+	s.opts.Logger.Info("MIRZA_HYSTERIA2_NATIVE_INBOUND")
+	go func() {
+		defer close(s.done)
+		if e := l.Run(s.opts.Context, transport.LoopHooks{}); e != nil && !errors.Is(e, context.Canceled) && !errors.Is(e, transport.ErrLoopClosed) {
+			s.opts.Logger.Error(e)
+		}
+	}()
+	return nil
+}
+func (s *NativeService[U]) Close() error {
+	if s.loop == nil {
+		return nil
+	}
+	e := s.loop.Close()
+	<-s.done
+	return e
+}
+
+type nativeServerSession[U comparable] struct {
+	service       *NativeService[U]
+	p             *mirzaquic.NativePeer
+	control       *h3.Control
+	peer          M.Socksaddr
+	authMu        sync.Mutex
+	authenticated atomic.Bool
+	user          U
+	response      hy2.NativeAuthResponse
+	udpMu         sync.Mutex
+	udp           map[uint32]*hy2.NativeUDPPacketConn
+}
+
+func (s *NativeService[U]) accept(info transport.HandshakeInfo, h *transport.SharedSession) (transport.SessionCallbacks, transport.LoopHooks, error) {
+	if info.TLS.NegotiatedProtocol != "h3" {
+		return transport.SessionCallbacks{}, transport.LoopHooks{}, errors.New("Hysteria2 requires h3 ALPN")
+	}
+	p, e := mirzaquic.NewNativePeer(s.opts.Context, h, s.local, net.UDPAddrFromAddrPort(info.Peer))
+	if e != nil {
+		return transport.SessionCallbacks{}, transport.LoopHooks{}, e
+	}
+	n := &nativeServerSession[U]{service: s, p: p, control: h3.NewControl(p), peer: M.SocksaddrFromNetIP(info.Peer), udp: make(map[uint32]*hy2.NativeUDPPacketConn)}
+	go func() {
+		ctx, cancel := context.WithTimeout(p.Context, 15*time.Second)
+		defer cancel()
+		if e := n.control.Start(ctx); e != nil {
+			_ = p.Close()
+		}
+	}()
+	cb := transport.SessionCallbacks{PullStreams: true, Opened: func(id uint64) {
+		if id&3 == 2 {
+			n.control.Incoming(id)
+		} else if id&3 == 0 {
+			go n.handle(id)
+		}
+	}, Datagram: n.receive}
+	return cb, p.Hooks(func(error) {
+		s.mu.Lock()
+		delete(s.active, p)
+		s.mu.Unlock()
+		n.udpMu.Lock()
+		packets := n.udp
+		n.udp = nil
+		n.udpMu.Unlock()
+		for _, c := range packets {
+			_ = c.Close()
+		}
+	}), nil
+}
+func (n *nativeServerSession[U]) handle(id uint64) {
+	c := n.p.Stream(id, nil)
+	_ = c.SetReadDeadline(time.Now().Add(15 * time.Second))
+	typ, e := h3.ReadVarint(c)
+	if e != nil {
+		_ = c.Close()
+		return
+	}
+	if typ == hy2.NativeFrameTCPRequest {
+		if !n.authenticated.Load() {
+			_ = c.Close()
+			return
+		}
+		dstString, e := hy2.NativeReadTCPRequest(c)
+		if e != nil {
+			_ = c.Close()
+			return
+		}
+		dst := M.ParseSocksaddr(dstString).Unwrap()
+		if !dst.IsValid() || len(dst.Fqdn) > 255 {
+			_ = c.Close()
+			return
+		}
+		_ = c.SetReadDeadline(time.Time{})
+		n.service.opts.Handler.NewConnectionEx(auth.ContextWithUser(n.p.Context, n.user), &nativeServerConn{Conn: c}, n.peer, dst, func(error) { _ = c.Close() })
+		return
+	}
+	defer c.Close()
+	req, e := h3.ReadRequest(n.p.Context, c, typ)
+	if e != nil {
+		return
+	}
+	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
+	if req.Method != http.MethodPost || req.Host != hy2.NativeURLHost || req.URL.Path != hy2.NativeURLPath {
+		_ = h3.WriteResponse(c, http.StatusNotFound, nil)
+		_ = c.CloseWrite()
+		return
+	}
+	n.authMu.Lock()
+	defer n.authMu.Unlock()
+	if !n.authenticated.Load() {
+		o := n.service.opts
+		reqAuth := hy2.NativeAuthRequestFromHeader(req.Header)
+		// Match upstream negotiation, but never mark a refused auth as accepted.
+		if o.ReceiveBPS > 0 && o.IgnoreClientBandwidth && reqAuth.Rx == 0 {
+			_ = h3.WriteResponse(c, http.StatusNotFound, nil)
+			_ = c.CloseWrite()
+			return
+		}
+		n.service.mu.Lock()
+		user, ok := n.service.users[reqAuth.Auth]
+		if ok && n.p.Context.Err() == nil {
+			n.service.active[n.p] = nativeIdentity[U]{reqAuth.Auth, user}
+		} else {
+			ok = false
+		}
+		n.service.mu.Unlock()
+		if !ok {
+			_ = h3.WriteResponse(c, http.StatusNotFound, nil)
+			_ = c.CloseWrite()
+			return
+		}
+		auto := true
+		if !(o.ReceiveBPS == 0 && o.IgnoreClientBandwidth) && reqAuth.Rx > 0 {
+			rate := reqAuth.Rx
+			if o.SendBPS > 0 {
+				rate = min(rate, o.SendBPS)
+			}
+			if e = n.p.Port.UseBrutal(n.p.Context, rate); e != nil {
+				_ = n.p.Close()
+				return
+			}
+			auto = false
+		}
+		n.user = user
+		n.response = hy2.NativeAuthResponse{UDPEnabled: !o.UDPDisabled, Rx: o.ReceiveBPS, RxAuto: auto}
+		n.authenticated.Store(true)
+	}
+	headers := make(http.Header)
+	hy2.NativeAuthResponseToHeader(headers, n.response)
+	if e = h3.WriteResponse(c, hy2.NativeStatusAuthOK, headers); e != nil {
+		_ = n.p.Close()
+		return
+	}
+	_ = c.CloseWrite()
+}
+func (n *nativeServerSession[U]) receive(data []byte) {
+	if !n.authenticated.Load() || n.service.opts.UDPDisabled {
+		return
+	}
+	m, e := hy2.DecodeNativeUDP(data)
+	if e != nil {
+		return
+	}
+	sid := m.NativeSessionID()
+	n.udpMu.Lock()
+	if n.udp == nil {
+		n.udpMu.Unlock()
+		m.ReleaseNative()
+		return
+	}
+	p := n.udp[sid]
+	if p == nil || p.NativeDone() {
+		var created *hy2.NativeUDPPacketConn
+		created = hy2.NewNativeUDPPacketConn(auth.ContextWithUser(n.p.Context, n.user), n.p, sid, n.p.MaxDatagram, func() {
+			n.udpMu.Lock()
+			if n.udp[sid] == created {
+				delete(n.udp, sid)
+			}
+			n.udpMu.Unlock()
+		})
+		p = created
+		n.udp[sid] = p
+		dst := m.NativeDestination()
+		ctx, packet := canceler.NewPacketConn(auth.ContextWithUser(n.p.Context, n.user), p, n.service.opts.UDPTimeout)
+		go n.service.opts.Handler.NewPacketConnectionEx(ctx, packet, n.peer, dst, func(error) { _ = created.Close() })
+	}
+	n.udpMu.Unlock()
+	p.InputNativeUDP(m)
+}
+
+type nativeServerConn struct {
+	net.Conn
+	mu        sync.Mutex
+	responded bool
+}
+
+func (c *nativeServerConn) respond(ok bool, msg string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.responded {
+		if !ok {
+			return os.ErrInvalid
+		}
+		return nil
+	}
+	b := hy2.NativeWriteTCPResponse(ok, msg, nil)
+	defer b.Release()
+	n, e := c.Conn.Write(b.Bytes())
+	if e == nil && n != b.Len() {
+		e = io.ErrShortWrite
+	}
+	if e == nil {
+		c.responded = true
+	}
+	return e
+}
+func (c *nativeServerConn) HandshakeFailure(e error) error { return c.respond(false, fmt.Sprint(e)) }
+func (c *nativeServerConn) HandshakeSuccess() error        { return c.respond(true, "") }
+func (c *nativeServerConn) Write(b []byte) (int, error) {
+	if e := c.HandshakeSuccess(); e != nil {
+		return 0, e
+	}
+	return c.Conn.Write(b)
+}
+func (c *nativeServerConn) CloseWrite() error {
+	if w, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return w.CloseWrite()
+	}
+	return c.Conn.Close()
+}
+
+// The outbound shares the native transport and HTTP/3 implementation. One
+// in-flight connection offer is shared by concurrent TCP and UDP requests.
+type NativeClient struct {
+	opts      hy2.ClientOptions
+	mu        sync.Mutex
+	current   *nativeClientSession
+	pending   *nativeOffer
+	closeIdle bool
+}
+type nativeOffer struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	err     error
+	session *nativeClientSession
+}
+type nativeClientSession struct {
+	owner   *NativeClient
+	p       *mirzaquic.NativePeer
+	control *h3.Control
+	udpOK   bool
+	refs    int
+	udpMu   sync.Mutex
+	udp     map[uint32]*hy2.NativeUDPPacketConn
+	nextUDP uint32
+}
+
+func NewNativeClient(o hy2.ClientOptions) (*NativeClient, error) {
+	if o.TLSConfig == nil || o.Dialer == nil {
+		return nil, errors.New("native Hysteria2 needs TLS and dialer")
+	}
+	if o.GeckoPassword != "" || o.RealmOptions != nil || len(o.ServerPorts) > 0 || o.ChromeParrot {
+		return nil, errors.New("native Hysteria2 candidate: Gecko, Realm, port hopping and Chrome parrot are not supported yet")
+	}
+	if e := checkNativeOptions(o.QUICOptions, o.BBRProfile); e != nil {
+		return nil, e
+	}
+	if len(o.TLSConfig.NextProtos()) == 0 {
+		o.TLSConfig.SetNextProtos([]string{"h3"})
+	}
+	return &NativeClient{opts: o}, nil
+}
+func (c *NativeClient) open(ctx context.Context) (*nativeClientSession, error) {
+	o := c.opts
+	timeout := o.TLSConfig.HandshakeTimeout()
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	tc, e := o.TLSConfig.STDConfig()
+	if e != nil {
+		return nil, e
+	}
+	if tc.InsecureSkipVerify {
+		return nil, errors.New("native Hysteria2 requires certificate verification")
+	}
+	cfg, e := nativeSettings(tc, o.QUICOptions, timeout, o.SalamanderPassword != "", o.UDPDisabled)
+	if e != nil {
+		return nil, e
+	}
+	raw, e := o.Dialer.DialContext(ctx, "udp", o.ServerAddress)
+	if e != nil {
+		return nil, e
+	}
+	s := &nativeClientSession{owner: c, udp: make(map[uint32]*hy2.NativeUDPPacketConn)}
+	p, e := mirzaquic.DialNativePeer(ctx, o.Context, raw, cfg, []byte(o.SalamanderPassword), func(p *mirzaquic.NativePeer) { s.p = p; s.control = h3.NewControl(p) }, func(id uint64) {
+		if id&3 == 3 {
+			s.control.Incoming(id)
+		} else {
+			_ = s.p.Close()
+		}
+	}, s.receive, func(error) {
+		s.udpMu.Lock()
+		packets := s.udp
+		s.udp = nil
+		s.udpMu.Unlock()
+		for _, p := range packets {
+			_ = p.Close()
+		}
+	})
+	if e != nil {
+		return nil, e
+	}
+	success := false
+	defer func() {
+		if !success {
+			_ = p.Close()
+		}
+	}()
+	if e = s.control.Start(ctx); e != nil {
+		return nil, e
+	}
+	if e = s.control.Wait(ctx); e != nil {
+		return nil, e
+	}
+	req, e := p.Open(ctx, false, nil)
+	if e != nil {
+		return nil, e
+	}
+	defer req.Close()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = req.SetDeadline(deadline)
+	}
+	headers := make(http.Header)
+	hy2.NativeAuthRequestToHeader(headers, hy2.NativeAuthRequest{Auth: o.Password, Rx: o.ReceiveBPS})
+	if e = h3.WriteRequest(req, http.MethodPost, hy2.NativeURLHost, hy2.NativeURLPath, headers); e != nil {
+		return nil, e
+	}
+	if e = req.CloseWrite(); e != nil {
+		return nil, e
+	}
+	status, h, e := h3.ReadResponse(req)
+	if e != nil {
+		return nil, e
+	}
+	if status != hy2.NativeStatusAuthOK {
+		return nil, fmt.Errorf("Hysteria2 authentication failed: HTTP %d", status)
+	}
+	response := hy2.NativeAuthResponseFromHeader(h)
+	tx := response.Rx
+	if tx == 0 || tx > o.SendBPS {
+		tx = o.SendBPS
+	}
+	if !response.RxAuto && tx > 0 {
+		if e = p.Port.UseBrutal(ctx, tx); e != nil {
+			return nil, e
+		}
+	}
+	s.udpOK = response.UDPEnabled && !o.UDPDisabled
+	success = true
+	return s, nil
+}
+func (c *NativeClient) acquire(ctx context.Context) (*nativeClientSession, error) {
+	for {
+		c.mu.Lock()
+		if s := c.current; s != nil && s.p.Context.Err() == nil {
+			s.refs++
+			c.mu.Unlock()
+			return s, nil
+		}
+		if pending := c.pending; pending != nil {
+			c.mu.Unlock()
+			select {
+			case <-pending.done:
+				if pending.err != nil {
+					return nil, pending.err
+				}
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		setup, cancel := context.WithCancel(ctx)
+		p := &nativeOffer{done: make(chan struct{}), cancel: cancel}
+		c.pending = p
+		c.mu.Unlock()
+		s, e := c.open(setup)
+		cancel()
+		c.mu.Lock()
+		if c.pending != p {
+			if s != nil {
+				_ = s.p.Close()
+			}
+			if e == nil {
+				e = net.ErrClosed
+			}
+		} else {
+			c.pending = nil
+			if e == nil {
+				c.current = s
+				s.refs++
+			}
+		}
+		p.err = e
+		p.session = s
+		close(p.done)
+		c.mu.Unlock()
+		if e != nil {
+			return nil, e
+		}
+		return s, nil
+	}
+}
+func (c *NativeClient) release(s *nativeClientSession) {
+	c.mu.Lock()
+	if s.refs > 0 {
+		s.refs--
+	}
+	closeNow := c.current == s && s.refs == 0 && c.closeIdle
+	if closeNow {
+		c.current = nil
+	}
+	c.mu.Unlock()
+	if closeNow {
+		_ = s.p.Close()
+	}
+}
+func (c *NativeClient) CloseWithError(error) error {
+	c.mu.Lock()
+	s := c.current
+	p := c.pending
+	c.current = nil
+	c.pending = nil
+	c.mu.Unlock()
+	if p != nil {
+		p.cancel()
+	}
+	if s != nil {
+		_ = s.p.Close()
+	}
+	return nil
+}
+func (c *NativeClient) SetKeepIdleConnections(keep bool) {
+	c.mu.Lock()
+	c.closeIdle = !keep
+	c.mu.Unlock()
+	if !keep {
+		c.CloseIdleConnections()
+	}
+}
+func (c *NativeClient) CloseIdleConnections() {
+	c.mu.Lock()
+	s := c.current
+	if s != nil && s.refs == 0 {
+		c.current = nil
+	} else {
+		s = nil
+	}
+	c.mu.Unlock()
+	if s != nil {
+		_ = s.p.Close()
+	}
+}
+func (c *NativeClient) DialConn(ctx context.Context, dst M.Socksaddr) (net.Conn, error) {
+	s, e := c.acquire(ctx)
+	if e != nil {
+		return nil, e
+	}
+	conn, e := s.p.Open(ctx, false, func() { c.release(s) })
+	if e != nil {
+		c.release(s)
+		return nil, e
+	}
+	conn.SetRemoteAddr(dst)
+	return &nativeClientConn{Conn: conn, dst: dst}, nil
+}
+
+type nativeClientConn struct {
+	net.Conn
+	dst               M.Socksaddr
+	writeMu, readMu   sync.Mutex
+	request, response bool
+}
+
+func (c *nativeClientConn) NeedHandshake() bool {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return !c.request
+}
+func (c *nativeClientConn) Write(p []byte) (int, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.request {
+		return c.Conn.Write(p)
+	}
+	b := hy2.NativeWriteTCPRequest(c.dst.String(), nil)
+	defer b.Release()
+	if v, ok := c.Conn.(interface{ WriteParts(...[]byte) (int, error) }); ok {
+		n, e := v.WriteParts(b.Bytes(), p)
+		if e == nil && n == b.Len()+len(p) {
+			c.request = true
+			return len(p), nil
+		}
+		if e == nil {
+			e = io.ErrShortWrite
+		}
+		return max(0, n-b.Len()), e
+	}
+	if _, e := c.Conn.Write(b.Bytes()); e != nil {
+		return 0, e
+	}
+	c.request = true
+	return c.Conn.Write(p)
+}
+func (c *nativeClientConn) Read(p []byte) (int, error) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	if !c.response {
+		ok, msg, e := hy2.NativeReadTCPResponse(c.Conn)
+		if e != nil {
+			return 0, e
+		}
+		if !ok {
+			return 0, fmt.Errorf("Hysteria2 remote error: %s", msg)
+		}
+		c.response = true
+	}
+	return c.Conn.Read(p)
+}
+func (c *nativeClientConn) CloseWrite() error {
+	if w, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return w.CloseWrite()
+	}
+	return c.Conn.Close()
+}
+func (c *NativeClient) ListenPacket(ctx context.Context) (net.PacketConn, error) {
+	s, e := c.acquire(ctx)
+	if e != nil {
+		return nil, e
+	}
+	if !s.udpOK {
+		c.release(s)
+		return nil, errors.New("Hysteria2 UDP disabled")
+	}
+	s.udpMu.Lock()
+	if s.udp == nil {
+		s.udpMu.Unlock()
+		c.release(s)
+		return nil, net.ErrClosed
+	}
+	sid := s.nextUDP
+	s.nextUDP++
+	if s.udp[sid] != nil {
+		s.udpMu.Unlock()
+		c.release(s)
+		return nil, errors.New("Hysteria2 UDP session ID exhausted")
+	}
+	var p *hy2.NativeUDPPacketConn
+	p = hy2.NewNativeUDPPacketConn(s.p.Context, s.p, sid, s.p.MaxDatagram, func() {
+		s.udpMu.Lock()
+		if s.udp[sid] == p {
+			delete(s.udp, sid)
+		}
+		s.udpMu.Unlock()
+		c.release(s)
+	})
+	s.udp[sid] = p
+	s.udpMu.Unlock()
+	return p, nil
+}
+func (s *nativeClientSession) receive(data []byte) {
+	m, e := hy2.DecodeNativeUDP(data)
+	if e != nil {
+		return
+	}
+	s.udpMu.Lock()
+	p := s.udp[m.NativeSessionID()]
+	s.udpMu.Unlock()
+	if p == nil || p.NativeDone() {
+		m.ReleaseNative()
+		return
+	}
+	p.InputNativeUDP(m)
+}

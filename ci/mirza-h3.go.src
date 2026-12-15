@@ -1,0 +1,449 @@
+//go:build with_mirzaquic_purego && linux && (amd64 || arm64)
+
+// Package h3 implements HTTP/3 field sections and stream framing on the
+// native Mirza stream port. It does not own UDP, pacing or QUIC recovery.
+package h3
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/quic-go/qpack"
+	"github.com/sagernet/sing-box/common/mirzaquic"
+	"mirzaquic/purego/wire"
+)
+
+const (
+	DataFrame       uint64 = 0
+	HeadersFrame    uint64 = 1
+	SettingsFrame   uint64 = 4
+	maxFieldSection uint64 = 65536 // HTTP field memory bound, not a transport batch limit.
+)
+
+func ReadVarint(r io.Reader) (uint64, error) {
+	var b [8]byte
+	if _, e := io.ReadFull(r, b[:1]); e != nil {
+		return 0, e
+	}
+	n := 1 << uint(b[0]>>6)
+	if _, e := io.ReadFull(r, b[1:n]); e != nil {
+		return 0, e
+	}
+	v, _, e := wire.ReadVarint(b[:n])
+	return v, e
+}
+func appendVarints(b []byte, values ...uint64) ([]byte, error) {
+	for _, v := range values {
+		var e error
+		b, e = wire.AppendVarint(b, v)
+		if e != nil {
+			return nil, e
+		}
+	}
+	return b, nil
+}
+func writeAll(w io.Writer, b []byte) error {
+	for len(b) > 0 {
+		n, e := w.Write(b)
+		if e != nil {
+			return e
+		}
+		if n <= 0 || n > len(b) {
+			return io.ErrShortWrite
+		}
+		b = b[n:]
+	}
+	return nil
+}
+func WriteFrame(w io.Writer, typ uint64, data []byte) error {
+	var prefix [16]byte
+	b, e := appendVarints(prefix[:0], typ, uint64(len(data)))
+	if e != nil {
+		return e
+	}
+	if v, ok := w.(interface{ WriteParts(...[]byte) (int, error) }); ok {
+		n, e := v.WriteParts(b, data)
+		if e == nil && n != len(b)+len(data) {
+			return io.ErrShortWrite
+		}
+		return e
+	}
+	if e = writeAll(w, b); e != nil {
+		return e
+	}
+	return writeAll(w, data)
+}
+func readFrameLength(r io.Reader) (uint64, error) { return ReadVarint(r) }
+func readFieldSection(r io.Reader, n uint64) ([]qpack.HeaderField, error) {
+	if n < 2 || n > maxFieldSection {
+		return nil, errors.New("HTTP/3 field section size")
+	}
+	b := make([]byte, int(n))
+	if _, e := io.ReadFull(r, b); e != nil {
+		return nil, e
+	}
+	next := qpack.NewDecoder().Decode(b)
+	var fields []qpack.HeaderField
+	var size uint64
+	for {
+		f, e := next()
+		if e == io.EOF {
+			break
+		}
+		if e != nil {
+			return nil, e
+		}
+		size += uint64(len(f.Name) + len(f.Value) + 32)
+		if size > maxFieldSection {
+			return nil, errors.New("HTTP/3 decoded field section too large")
+		}
+		fields = append(fields, f)
+	}
+	return fields, nil
+}
+func ReadHeaders(r io.Reader) ([]qpack.HeaderField, error) {
+	t, e := ReadVarint(r)
+	if e != nil {
+		return nil, e
+	}
+	return ReadHeadersAfterType(r, t)
+}
+func ReadHeadersAfterType(r io.Reader, t uint64) ([]qpack.HeaderField, error) {
+	for {
+		n, e := readFrameLength(r)
+		if e != nil {
+			return nil, e
+		}
+		switch t {
+		case HeadersFrame:
+			return readFieldSection(r, n)
+		case DataFrame, SettingsFrame, 3, 7, 0xd:
+			return nil, errors.New("unexpected HTTP/3 frame before headers")
+		default:
+			if n > wire.MaxVarint {
+				return nil, errors.New("HTTP/3 frame length")
+			}
+			if _, e = io.CopyN(io.Discard, r, int64(n)); e != nil {
+				return nil, e
+			}
+		}
+		t, e = ReadVarint(r)
+		if e != nil {
+			return nil, e
+		}
+	}
+}
+func WriteHeaders(w io.Writer, fields []qpack.HeaderField) error {
+	var b bytes.Buffer
+	enc := qpack.NewEncoder(&b)
+	var size uint64
+	for _, f := range fields {
+		size += uint64(len(f.Name) + len(f.Value) + 32)
+		if size > maxFieldSection {
+			return errors.New("HTTP/3 field section too large")
+		}
+		if e := enc.WriteField(f); e != nil {
+			return e
+		}
+	}
+	if e := enc.Close(); e != nil {
+		return e
+	}
+	if len(fields) == 0 {
+		b.Write([]byte{0, 0})
+	}
+	if uint64(b.Len()) > maxFieldSection {
+		return errors.New("HTTP/3 encoded fields too large")
+	}
+	return WriteFrame(w, HeadersFrame, b.Bytes())
+}
+func fieldsForHeader(h http.Header) []qpack.HeaderField {
+	var out []qpack.HeaderField
+	for name, values := range h {
+		name = strings.ToLower(name)
+		switch name {
+		case "connection", "proxy-connection", "keep-alive", "transfer-encoding", "upgrade", "host":
+			continue
+		}
+		for _, v := range values {
+			out = append(out, qpack.HeaderField{Name: name, Value: v})
+		}
+	}
+	return out
+}
+func parseFields(fields []qpack.HeaderField) (map[string]string, http.Header, error) {
+	pseudo := make(map[string]string)
+	h := make(http.Header)
+	regular := false
+	for _, f := range fields {
+		if f.Name == "" || f.Name != strings.ToLower(f.Name) || strings.ContainsAny(f.Value, "\r\n\x00") {
+			return nil, nil, errors.New("invalid HTTP/3 header")
+		}
+		if strings.HasPrefix(f.Name, ":") {
+			if regular {
+				return nil, nil, errors.New("pseudo-header follows regular header")
+			}
+			if _, ok := pseudo[f.Name]; ok {
+				return nil, nil, errors.New("duplicate pseudo-header")
+			}
+			pseudo[f.Name] = f.Value
+			continue
+		}
+		regular = true
+		switch f.Name {
+		case "connection", "proxy-connection", "keep-alive", "transfer-encoding", "upgrade":
+			return nil, nil, errors.New("connection-specific HTTP/3 header")
+		case "te":
+			if f.Value != "trailers" {
+				return nil, nil, errors.New("invalid TE header")
+			}
+		}
+		h.Add(f.Name, f.Value)
+	}
+	return pseudo, h, nil
+}
+func WriteRequest(w io.Writer, method, authority, path string, h http.Header) error {
+	f := []qpack.HeaderField{{Name: ":method", Value: method}, {Name: ":scheme", Value: "https"}, {Name: ":authority", Value: authority}, {Name: ":path", Value: path}}
+	return WriteHeaders(w, append(f, fieldsForHeader(h)...))
+}
+func ReadRequest(ctx context.Context, r io.Reader, first uint64) (*http.Request, error) {
+	f, e := ReadHeadersAfterType(r, first)
+	if e != nil {
+		return nil, e
+	}
+	p, h, e := parseFields(f)
+	if e != nil {
+		return nil, e
+	}
+	for k := range p {
+		switch k {
+		case ":method", ":scheme", ":authority", ":path":
+		default:
+			return nil, errors.New("unsupported request pseudo-header")
+		}
+	}
+	if p[":method"] == "" || p[":scheme"] != "https" || p[":authority"] == "" || p[":path"] == "" {
+		return nil, errors.New("incomplete HTTP/3 request")
+	}
+	u, e := url.ParseRequestURI(p[":path"])
+	if e != nil {
+		return nil, e
+	}
+	u.Scheme = "https"
+	u.Host = p[":authority"]
+	req := &http.Request{Method: p[":method"], URL: u, Host: p[":authority"], Header: h, Proto: "HTTP/3.0", ProtoMajor: 3, RequestURI: p[":path"], Body: io.NopCloser(&BodyReader{R: r}), ContentLength: -1}
+	if value := h.Get("Content-Length"); value != "" {
+		n, e := strconv.ParseInt(value, 10, 64)
+		if e != nil || n < 0 {
+			return nil, errors.New("invalid Content-Length")
+		}
+		req.ContentLength = n
+	}
+	return req.WithContext(ctx), nil
+}
+func WriteResponse(w io.Writer, status int, h http.Header) error {
+	f := []qpack.HeaderField{{Name: ":status", Value: strconv.Itoa(status)}}
+	return WriteHeaders(w, append(f, fieldsForHeader(h)...))
+}
+func ReadResponse(r io.Reader) (int, http.Header, error) {
+	f, e := ReadHeaders(r)
+	if e != nil {
+		return 0, nil, e
+	}
+	p, h, e := parseFields(f)
+	if e != nil {
+		return 0, nil, e
+	}
+	status, e := strconv.Atoi(p[":status"])
+	if e != nil || status < 100 || status > 599 || len(p) != 1 {
+		return 0, nil, errors.New("invalid HTTP/3 response status")
+	}
+	return status, h, nil
+}
+
+// BodyReader streams DATA using the existing reliable stream credit. It never
+// allocates an entire DATA frame or adds another payload queue.
+type BodyReader struct {
+	R        io.Reader
+	left     uint64
+	trailers bool
+}
+
+func (r *BodyReader) Read(b []byte) (int, error) {
+	if len(b) == 0 {
+		return 0, nil
+	}
+	for r.left == 0 {
+		t, e := ReadVarint(r.R)
+		if e != nil {
+			return 0, e
+		}
+		n, e := ReadVarint(r.R)
+		if e != nil {
+			return 0, e
+		}
+		switch t {
+		case DataFrame:
+			if r.trailers {
+				return 0, errors.New("DATA after trailers")
+			}
+			r.left = n
+		case HeadersFrame:
+			if r.trailers {
+				return 0, errors.New("duplicate trailers")
+			}
+			if _, e = readFieldSection(r.R, n); e != nil {
+				return 0, e
+			}
+			r.trailers = true
+		case SettingsFrame, 3, 7, 0xd:
+			return 0, errors.New("unexpected HTTP/3 body frame")
+		default:
+			if _, e = io.CopyN(io.Discard, r.R, int64(n)); e != nil {
+				return 0, e
+			}
+		}
+	}
+	n, e := r.R.Read(b[:int(min(uint64(len(b)), r.left))])
+	r.left -= uint64(n)
+	if e == io.EOF && r.left != 0 {
+		e = io.ErrUnexpectedEOF
+	}
+	return n, e
+}
+
+// Control streams are protocol state only; all IO is on the original peer.
+// Static QPACK is explicitly advertised: no dynamic table or encoder queue.
+type Control struct {
+	Peer  *mirzaquic.NativePeer
+	mu    sync.Mutex
+	seen  map[uint64]bool
+	ready chan struct{}
+}
+
+func NewControl(p *mirzaquic.NativePeer) *Control {
+	return &Control{Peer: p, seen: make(map[uint64]bool), ready: make(chan struct{})}
+}
+func (c *Control) Start(ctx context.Context) error {
+	// A single control stream is mandatory. QPACK streams may be omitted when
+	// no dynamic table instructions are used (RFC 9204 section 4.2).
+	id, e := c.Peer.Port.Open(ctx, true)
+	if e != nil {
+		return e
+	}
+	payload, e := appendVarints(nil, 1, 0, 7, 0, 6, maxFieldSection)
+	if e != nil {
+		return e
+	}
+	b, e := appendVarints(nil, 0, SettingsFrame, uint64(len(payload)))
+	if e != nil {
+		return e
+	}
+	b = append(b, payload...)
+	n, e := c.Peer.Port.Write(ctx, id, b)
+	if e == nil && n != len(b) {
+		e = io.ErrShortWrite
+	}
+	return e
+}
+func (c *Control) Incoming(id uint64) { go c.readUni(id) }
+func (c *Control) readUni(id uint64) {
+	s := c.Peer.Stream(id, nil)
+	t, e := ReadVarint(s)
+	if e != nil {
+		_ = c.Peer.Close()
+		return
+	}
+	if t != 0 && t != 2 && t != 3 {
+		_, _ = io.Copy(io.Discard, s)
+		_ = c.Peer.Port.Release(c.Peer.Context, int64(id))
+		return
+	}
+	c.mu.Lock()
+	duplicate := c.seen[t]
+	c.seen[t] = true
+	c.mu.Unlock()
+	if duplicate {
+		_ = c.Peer.Close()
+		return
+	}
+	defer func() {
+		if c.Peer.Context.Err() == nil {
+			_ = c.Peer.Close()
+		}
+	}()
+	if t != 0 { // with zero dynamic capacity, peer QPACK encoder may signal capacity zero.
+		var b [1]byte
+		for {
+			if _, e = io.ReadFull(s, b[:]); e != nil {
+				return
+			}
+			if t != 2 || b[0] != 0x20 {
+				return
+			}
+		}
+	}
+	typ, e := ReadVarint(s)
+	if e != nil || typ != SettingsFrame {
+		return
+	}
+	n, e := ReadVarint(s)
+	if e != nil || n > maxFieldSection {
+		return
+	}
+	settings := make([]byte, int(n))
+	if _, e = io.ReadFull(s, settings); e != nil {
+		return
+	}
+	r := bytes.NewReader(settings)
+	seen := map[uint64]bool{}
+	for r.Len() > 0 {
+		k, e := ReadVarint(r)
+		if e != nil || seen[k] || k == 2 || k == 3 || k == 4 || k == 5 {
+			return
+		}
+		seen[k] = true
+		if _, e = ReadVarint(r); e != nil {
+			return
+		}
+	}
+	close(c.ready)
+	for {
+		typ, e = ReadVarint(s)
+		if e != nil {
+			return
+		}
+		n, e = ReadVarint(s)
+		if e != nil {
+			return
+		}
+		switch typ {
+		case SettingsFrame, DataFrame, HeadersFrame, 3, 0xd:
+			return
+		case 7:
+			return
+		default:
+			if _, e = io.CopyN(io.Discard, s, int64(n)); e != nil {
+				return
+			}
+		}
+	}
+}
+func (c *Control) Wait(ctx context.Context) error {
+	select {
+	case <-c.ready:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.Peer.Context.Done():
+		return fmt.Errorf("HTTP/3 peer closed: %w", context.Cause(c.Peer.Context))
+	}
+}
