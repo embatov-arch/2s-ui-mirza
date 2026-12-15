@@ -1,0 +1,75 @@
+package handshake
+
+import (
+    "bytes"
+    "context"
+    "crypto/tls"
+    "crypto/x509"
+    "mirzaquic/purego/wire"
+    "testing"
+    "time"
+)
+
+// Two actual TLS engines, the production CRYPTO reassembler and application
+// keys. The fixture retains emitted bytes only to deliver them out of order.
+func TestMirzaChromeTLS(t *testing.T) {
+    for _,mode:=range []string{"verified","bad-root","wrong-cid","verification-callback"} {
+        t.Run(mode,func(t *testing.T){
+            cc,sc:=tlsConfigs(t)
+            cc.NextProtos=[]string{"h3"};sc.NextProtos=[]string{"h3"}
+            if mode=="bad-root" {cc.RootCAs=x509.NewCertPool()}
+            if mode=="verification-callback" {cc.VerifyConnection=func(tls.ConnectionState)error{return nil}}
+            var toClient,toServer []flight
+            queue:=func(q *[]flight)EmitCrypto{return func(l tls.QUICEncryptionLevel,o uint64,b []byte)error{*q=append(*q,flight{l,o,bytes.Clone(b)});return nil}}
+            cid,sid,od:=[]byte{},[]byte("server"),[]byte("original")
+            expect:=sid;if mode=="wrong-cid" {expect=[]byte("wrong")}
+            c,e:=NewChromeDriver(cc,Parameters{{InitialSourceCID,cid},mustParam(t,MaxDatagramFrameSize,1400)},PeerIDs{InitialSource:expect,OriginalDestination:od},65536,queue(&toServer))
+            if mode=="verification-callback" {
+                if e==nil {c.Close();t.Fatal("unsupported verification callback silently dropped")}
+                t.Log("MIRZA_CHROME_TLS=PASS mode="+mode);return
+            }
+            if e!=nil {t.Fatal(e)};defer c.Close()
+            s,e:=NewDriver(sc,true,Parameters{{InitialSourceCID,sid},{OriginalDestinationCID,od},mustParam(t,MaxDatagramFrameSize,1300)},PeerIDs{InitialSource:cid},65536,queue(&toClient))
+            if e!=nil {t.Fatal(e)};defer s.Close()
+            ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second);defer cancel()
+            if e=s.Start(ctx);e!=nil {t.Fatal(e)}
+            if e=c.Start(ctx);e!=nil {t.Fatal(e)}
+            helloLen:=0
+            for _,f:=range toServer {if f.level==tls.QUICEncryptionLevelInitial {helloLen+=len(f.data)}}
+            if helloLen<=1250 {t.Fatalf("unexpected short QUIC Chrome ClientHello: %d",helloLen)}
+            deliver:=func(q *[]flight,d *Driver)error{
+                fs:=*q;*q=nil
+                for _,f:=range fs {
+                    n:=len(f.data)/2
+                    if e:=d.Receive(f.level,f.offset+uint64(n),f.data[n:]);e!=nil{return e}
+                    if e:=d.Receive(f.level,f.offset,f.data[:n]);e!=nil{return e}
+                    if e:=d.Receive(f.level,f.offset,f.data);e!=nil{return e}
+                };return nil
+            }
+            for i:=0;i<20&&! (c.Done()&&s.Done());i++ {
+                if e=deliver(&toServer,s);e!=nil {break}
+                if e=deliver(&toClient,c);e!=nil {break}
+                if len(toClient)+len(toServer)==0 {break}
+            }
+            if mode!="verified" {
+                if e==nil||c.Done(){t.Fatal("invalid peer accepted or handshake stalled",e)}
+                t.Log("MIRZA_CHROME_TLS=PASS mode="+mode);return
+            }
+            if e!=nil||!c.Done()||!s.Done(){t.Fatal("TLS handshake failed",e)}
+            state:=c.ConnectionState()
+            if state.NegotiatedProtocol!="h3"||!state.HandshakeComplete||len(state.VerifiedChains)==0||state.DidResume {t.Fatal("invalid verified TLS state",state.NegotiatedProtocol)}
+            if v,_:=s.PeerParameters().Numeric(MaxDatagramFrameSize);v!=1400 {t.Fatal("client transport parameters not propagated",v)}
+            if v,_:=c.PeerParameters().Numeric(MaxDatagramFrameSize);v!=1300 {t.Fatal("server transport parameters not propagated",v)}
+            level:=tls.QUICEncryptionLevelApplication
+            for _,pair:=range [][2]*Driver{{c,s},{s,c}} {
+                w,r:=pair[0].WriteKeys(level),pair[1].ReadKeys(level)
+                if w==nil||r==nil {t.Fatal("missing application keys")}
+                data:=[]byte("native TLS application data")
+                b,off,e:=wire.AppendHeader(make([]byte,0,256),wire.Short,[]byte("cid"),nil,nil,1,2,len(data));if e!=nil {t.Fatal(e)}
+                b=append(b,data...);b,e=w.Seal(b,off,1);if e!=nil {t.Fatal(e)}
+                plain,pn,e:=r.Open(b,off,-1);if e!=nil||pn!=1||!bytes.Equal(plain,data){t.Fatal("key mismatch",pn,e)}
+            }
+            t.Logf("MIRZA_CHROME_TLS=PASS mode=%s hello_bytes=%d",mode,helloLen)
+        })
+    }
+}

@@ -19,6 +19,8 @@ roots = {
 # Changes to BBR, pacing, ACK/loss, stream storage, direct grants, the TUIC
 # owned ring, TUIC packetization, and existing StreamConn are NOT allowed.
 engine_changes = {
+    'engine/handshake/tls.go': 'optional TLS event adapter for upstream Chrome QUIC ClientHello; existing default Go TLS',
+    'engine/go.mod': 'pin upstream Chrome TLS library only',
     'engine/transport/establish_linux.go': 'optional initial size, explicit keepalive, destination hopping and opt-in source rebinding',
     'engine/transport/session_linux.go': 'optional keepalive and port validation/hopping/rebinding on the existing owner deadline',
     'engine/transport/control_linux.go': 'single-use PATH_RESPONSE in existing control queue',
@@ -36,6 +38,9 @@ engine_changes = {
     'engine/tuicbridge/writer_linux.go': 'raw borrowed DATAGRAM parts extension',
 }
 new_files = {
+    'engine/handshake/chrome_client_hello.go',
+    'engine/handshake/tls_conn_utls.go',
+    'engine/handshake/chrome_tls_test.go',
     'engine/transport/auto_port_hop_linux.go',
     'engine/transport/hop_socket_linux.go',
     'engine/netbatch/hop_binding_linux.go',
