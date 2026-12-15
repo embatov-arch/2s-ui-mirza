@@ -1,0 +1,338 @@
+//go:build linux && (amd64 || arm64)
+
+package transport
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"mirzaquic/purego/recovery"
+	"mirzaquic/purego/stream"
+	"mirzaquic/purego/wire"
+	"net"
+	"net/netip"
+	"testing"
+	"time"
+)
+
+func TestMirzaChromeInitialAccounting(t *testing.T) {
+	// The first special packet commits exactly two ranges. Socket backpressure
+	// must not advance the number or the fresh cursor. Loss queues both ranges.
+	f := &fakeIO{limit: 0}
+	cfg := settings()
+	cfg.Payload = 1250
+	e, err := New(f, 20*time.Millisecond, 0, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = e.rec.InitChromeInitial(); err != nil {
+		t.Fatal(err)
+	}
+	if pn, ok := e.NextNumber(recovery.Initial); !ok || pn != 1 {
+		t.Fatal(pn, ok)
+	}
+	if pn, _ := e.NextNumber(recovery.Application); pn != 0 {
+		t.Fatal("ordinary application numbering changed")
+	}
+	if _, err = e.rec.Ack(recovery.Initial, wire.AckFrame{Largest: 0}, 0, 0, false, false, nil); err == nil {
+		t.Fatal("ACK of unsent zero accepted")
+	}
+	if e.rec.ChromeInitialPNWidth(1250*63, 1250) != 1 || e.rec.ChromeInitialPNWidth(1250*64, 1250) != 2 || e.rec.ChromeInitialPNWidth(1250*16384, 1250) != 4 {
+		t.Fatal("packet number width boundary")
+	}
+	r, err := NewReceiver(e, ReceiveSettings{LocalCID: nil, InitialCID: []byte("original"), AckRanges: 128, AckDelay: time.Millisecond, PeerAckExponent: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := stream.NewBudget(65536)
+	s, err := NewSender(e, r, SendSettings{RemoteCID: []byte("original"), Peer: netip.MustParseAddrPort("127.0.0.1:443"), MTU: 1250, CryptoBudget: budget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.chromeInitial = true
+	cs, _ := wire.InitialSecrets([]byte("original"))
+	keys, err := wire.NewKeys(wire.AES128GCM, cs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetInitialKeys(keys)
+	input := bytes.Repeat([]byte("0123456789"), 186)
+	if err = s.EmitCrypto(tls.QUICEncryptionLevelInitial, 0, input); err != nil {
+		t.Fatal(err)
+	}
+	src := s.crypto[recovery.Initial]
+	handled, out, err := s.flushChromeFirst(0, src, 1)
+	if err != nil || !handled || out.Accepted != 0 || out.Blocked != SocketBackpressure || src.fresh != 0 || s.chromeHelloEnd != 0 || e.Flight() != 0 {
+		t.Fatal(handled, out, err, src.fresh)
+	}
+	f.limit = 1
+	handled, out, err = s.flushChromeFirst(0, src, 1)
+	if err != nil || !handled || out.Accepted != 1 || src.fresh < 55 || src.fresh > 86 || s.chromeTailStart <= src.fresh || s.chromeHelloEnd != uint64(len(input)) {
+		t.Fatal(handled, out, err, src.fresh, s.chromeTailStart, s.chromeHelloEnd)
+	}
+	p, ok := e.rec.ProbeCandidate(recovery.Initial)
+	if !ok || p.Frame.Kind != refChromeCrypto {
+		t.Fatal("split packet not tracked")
+	}
+	if _, err = e.rec.Ack(recovery.Initial, wire.AckFrame{Largest: 1, FirstRange: 1}, time.Millisecond, 0, false, false, nil); err == nil {
+		t.Fatal("ACK range included unsent PN zero")
+	}
+	// The two ranges are kept in the same recovery entry; no early ACK of gap.
+	s.Notify(recovery.Event{Kind: recovery.Lost, Space: recovery.Initial, Packet: p})
+	if len(src.retry) != 2 || src.retry[0].start != 0 || src.retry[0].end != src.fresh || src.retry[1].start != s.chromeTailStart || src.retry[1].end != s.chromeHelloEnd {
+		t.Fatal("lost disjoint ranges", src.retry)
+	}
+	s.Notify(recovery.Event{Kind: recovery.Acked, Space: recovery.Initial, Packet: p})
+	if s.failed != nil || src.tx.Acked() != src.fresh {
+		t.Fatal("ACK incorrectly included middle", s.failed, src.tx.Acked(), src.fresh)
+	}
+	if _, b, err := src.tx.Unacked(s.chromeTailStart, s.chromeHelloEnd); err != nil || len(b) != 0 {
+		t.Fatal("tail not acknowledged", err, len(b))
+	}
+	if off, b, err := src.tx.Unacked(src.fresh, s.chromeTailStart); err != nil || off != src.fresh || len(b) != int(s.chromeTailStart-src.fresh) {
+		t.Fatal("middle not retained", off, len(b), err)
+	}
+	if err = src.tx.Ack(src.fresh, s.chromeTailStart-src.fresh, false); err != nil || budget.Used() != 0 {
+		t.Fatal("CRYPTO not released", err, budget.Used())
+	}
+	t.Log("MIRZA_CHROME_INITIAL_ACCOUNTING=PASS")
+}
+
+type chromeWireInitial struct {
+	pn          uint64
+	width, size int
+	frames      []wire.Frame
+	pings       int
+}
+
+func checkChromeFirstFlight(t *testing.T, first, second chromeWireInitial, wantSize int) {
+	t.Helper()
+	if first.pn != 1 || first.width != 1 || first.size != wantSize || second.pn <= first.pn || second.size != wantSize {
+		t.Fatalf("Initial header first=%d/%d/%d second=%d/%d", first.pn, first.width, first.size, second.pn, second.size)
+	}
+	if len(first.frames) < 3 || first.pings < 2 || first.pings > 10 {
+		t.Fatal("first packet chaos missing", len(first.frames), first.pings)
+	}
+	var coverage [65536]bool
+	var hello [65536]byte
+	mark := func(frames []wire.Frame) {
+		for _, f := range frames {
+			for i, b := range f.Data {
+				at := int(f.Offset) + i
+				if at >= len(coverage) || coverage[at] {
+					t.Fatalf("overlap or overflow at %d", at)
+				}
+				coverage[at] = true
+				hello[at] = b
+			}
+		}
+	}
+	mark(first.frames)
+	if !coverage[0] || !coverage[1] || !coverage[2] || !coverage[3] || hello[0] != 1 {
+		t.Fatal("ClientHello head missing")
+	}
+	// Explicit parentheses keep TLS's uint24 length unambiguous.
+	end := 4 + (int(hello[1]) << 16) + (int(hello[2]) << 8) + int(hello[3])
+	if end <= wantSize || end > len(coverage) {
+		t.Fatal("unexpected ClientHello length", end)
+	}
+	head := 0
+	for head < end && coverage[head] {
+		head++
+	}
+	tail := end
+	for tail > 0 && coverage[tail-1] {
+		tail--
+	}
+	if head < 55 || head > 86 || tail <= head || tail >= end {
+		t.Fatal("not a head/tail layout", head, tail, end)
+	}
+	for i := head; i < tail; i++ {
+		if coverage[i] {
+			t.Fatal("middle unexpectedly present in first packet", i)
+		}
+	}
+	mark(second.frames)
+	for i := 0; i < end; i++ {
+		if !coverage[i] {
+			t.Fatal("missing ClientHello byte", i)
+		}
+	}
+	for i := end; i < len(coverage); i++ {
+		if coverage[i] {
+			t.Fatal("beyond ClientHello", i)
+		}
+	}
+}
+
+func TestMirzaChromeInitialWire(t *testing.T) {
+	for _, tc := range []struct {
+		name, family string
+		drop         int
+	}{{"ipv4", "udp4", 0}, {"ipv6", "udp6", 0}, {"lose-first", "udp4", 1}, {"lose-second", "udp4", 2}, {"lose-both", "udp4", 3}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ip := net.IPv4(127, 0, 0, 1)
+			size := 1250
+			if tc.family == "udp6" {
+				ip = net.IPv6loopback
+				size = 1230
+			}
+			listen := func() *net.UDPConn {
+				c, e := net.ListenUDP(tc.family, &net.UDPAddr{IP: ip})
+				if e != nil {
+					t.Fatal(e)
+				}
+				t.Cleanup(func() { _ = c.Close() })
+				return c
+			}
+			client, server, relay := listen(), listen(), listen()
+			cc, sc := certConfigs(t)
+			cfgC, cfgS := establishConfig(cc), establishConfig(sc)
+			cfgC.ChromeParrot = true
+			cfgC.MTU = 1452
+			cfgC.Congestion.Payload = 1452
+			cfgC.Timeout = 5 * time.Second
+			cfgS.Timeout = 5 * time.Second
+			start := time.Now()
+			now := func() time.Duration { return time.Since(start) }
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			captures := make(chan chromeWireInitial, 2)
+			relayError := make(chan error, 1)
+			go func() {
+				b := make([]byte, 65536)
+				var keys *wire.Keys
+				largest := int64(-1)
+				seen := 0
+				for {
+					n, from, e := relay.ReadFromUDPAddrPort(b)
+					if e != nil {
+						return
+					}
+					var dst netip.AddrPort
+					drop := false
+					if from == addrOf(client) {
+						dst = addrOf(server)
+						if seen < 2 {
+							raw := bytes.Clone(b[:n])
+							h, e := wire.ParseHeader(raw, 0)
+							if e == nil && h.Kind == wire.Initial {
+								if keys == nil {
+									cs, _ := wire.InitialSecrets(h.DCID)
+									keys, e = wire.NewKeys(wire.AES128GCM, cs)
+									if e != nil {
+										relayError <- e
+										return
+									}
+								}
+								plain, pn, e := keys.Open(raw[:h.End], h.PNOffset, largest)
+								if e != nil {
+									relayError <- e
+									return
+								}
+								largest = max(largest, int64(pn))
+								v := chromeWireInitial{pn: pn, width: int(raw[0]&3) + 1, size: n}
+								for len(plain) > 0 {
+									f, nn, e := wire.ParseFrame(plain)
+									if e != nil || nn <= 0 {
+										if e == nil {
+											e = wire.ErrInvalid
+										}
+										relayError <- e
+										return
+									}
+									if f.Type == wire.FrameCrypto {
+										v.frames = append(v.frames, f)
+									} else if f.Type == wire.FramePing {
+										v.pings++
+									}
+									plain = plain[nn:]
+								}
+								if len(v.frames) > 0 {
+									captures <- v
+									drop = tc.drop&(1<<seen) != 0
+									seen++
+								}
+							}
+						}
+					} else if from == addrOf(server) {
+						dst = addrOf(client)
+					} else {
+						continue
+					}
+					if !drop {
+						if _, e = relay.WriteToUDPAddrPort(b[:n], dst); e != nil {
+							return
+						}
+					}
+				}
+			}()
+			received := make(chan string, 1)
+			sl, e := NewServerLoop(server, ServerSettings{Establish: cfgS, MaxConnections: 2, Accepted: func(info HandshakeInfo, _ *SharedSession) (SessionCallbacks, LoopHooks, error) {
+				return SessionCallbacks{Datagram: func(b []byte) { received <- string(b) }}, LoopHooks{}, nil
+			}}, now)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer sl.Close()
+			cl, e := NewClientLoop(client, ClientSettings{MaxConnections: 1, ChromeParrot: true, PMTU: true, GSO: true, GRO: true}, now)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer cl.Close()
+			connected := make(chan HandshakeInfo, 1)
+			closed := make(chan error, 1)
+			suffix := [][]byte{[]byte("chrome-initial-ok")}
+			_, e = cl.Dial(addrOf(relay), cfgC, LoopHooks{Closed: func(e error) { closed <- e }, Datagrams: func(q *Session, at time.Duration) (bool, SendResult, error) {
+				if len(suffix) == 0 {
+					return false, SendResult{}, nil
+				}
+				out, e := q.SendDatagrams(at, suffix)
+				suffix = suffix[out.Accepted:]
+				return len(suffix) > 0, out, e
+			}}, func(info HandshakeInfo, _ *SharedSession) error { connected <- info; return nil })
+			if e != nil {
+				t.Fatal(e)
+			}
+			sd, cd := make(chan error, 1), make(chan error, 1)
+			go func() { sd <- sl.Run(ctx, LoopHooks{}) }()
+			go func() { cd <- cl.Run(ctx, LoopHooks{}) }()
+			defer func() { cancel(); <-sd; <-cd }()
+			get := func() chromeWireInitial {
+				t.Helper()
+				select {
+				case v := <-captures:
+					return v
+				case e := <-relayError:
+					t.Fatal(e)
+				case e := <-closed:
+					t.Fatal("client closed", e)
+				case <-ctx.Done():
+					t.Fatal("Initial capture timeout")
+				}
+				return chromeWireInitial{}
+			}
+			first, second := get(), get()
+			checkChromeFirstFlight(t, first, second, size)
+			select {
+			case info := <-connected:
+				if len(info.TLS.VerifiedChains) == 0 || !info.TLS.HandshakeComplete {
+					t.Fatal("TLS verification missing")
+				}
+			case e := <-closed:
+				t.Fatal("client closed", e)
+			case <-ctx.Done():
+				t.Fatal("handshake timeout")
+			}
+			select {
+			case v := <-received:
+				if v != "chrome-initial-ok" {
+					t.Fatal(v)
+				}
+			case <-ctx.Done():
+				t.Fatal("DATAGRAM recovery timeout")
+			}
+			t.Logf("MIRZA_CHROME_INITIAL_WIRE=PASS mode=%s first_pn=%d width=%d frames=%d pings=%d", tc.name, first.pn, first.width, len(first.frames), first.pings)
+		})
+	}
+}

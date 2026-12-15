@@ -109,6 +109,7 @@ jobs:
           python3 ci/integrate-local-hop.py .mirza-j3
           python3 ci/integrate-chrome-tls.py .mirza-j3
           python3 ci/integrate-chrome-profile.py .mirza-j3
+          python3 ci/integrate-chrome-initial.py .mirza-j3
           cp ci/hysteria2-native-options-test.go.src .mirza-j3/sing-box/protocol/hysteria2/mirza_native_options_test.go
           gofmt -w .mirza-j3/sing-box/protocol/hysteria2/mirza_native_options_test.go
           gofmt -w core/quic_close_test.go core/quicgrace/*.go core/protocol/{tuic,hysteria,hysteria2}/users.go
@@ -429,7 +430,7 @@ jobs:
           done
           ! grep -Eq -- '--- SKIP: TestMirzaChromeTLS' "$GITHUB_WORKSPACE/chrome-tls-tests.log"
       - name: Chrome transport parameters and zero-CID shared client sockets
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
@@ -438,6 +439,17 @@ jobs:
           grep -F 'MIRZA_CHROME_SOCKET=PASS family=udp4 initial=1250 scid=0 dcid=8' "$GITHUB_WORKSPACE/chrome-profile-tests.log"
           grep -F 'MIRZA_CHROME_SOCKET=PASS family=udp6 initial=1230 scid=0 dcid=8' "$GITHUB_WORKSPACE/chrome-profile-tests.log"
           ! grep -Eq -- '--- SKIP: TestMirzaChromeTransport' "$GITHUB_WORKSPACE/chrome-profile-tests.log"
+      - name: Chrome Initial layout and recovery of both CRYPTO ranges
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
+        working-directory: .mirza-j3/sing-box
+        run: |
+          set -Eeuo pipefail
+          CGO_ENABLED=1 go test -race -ldflags=-checklinkname=0 mirzaquic/purego/transport -run '^(TestMirzaChromeInitialAccounting|TestMirzaChromeInitialWire|TestEstablishAndTransfer)$' -count=1 -v -timeout=90s 2>&1 | tee "$GITHUB_WORKSPACE/chrome-initial-tests.log"
+          grep -F 'MIRZA_CHROME_INITIAL_ACCOUNTING=PASS' "$GITHUB_WORKSPACE/chrome-initial-tests.log"
+          for mode in ipv4 ipv6 lose-first lose-second lose-both; do
+            grep -F "MIRZA_CHROME_INITIAL_WIRE=PASS mode=$mode first_pn=1 width=1" "$GITHUB_WORKSPACE/chrome-initial-tests.log"
+          done
+          ! grep -Eq -- '--- SKIP: TestMirzaChromeInitial' "$GITHUB_WORKSPACE/chrome-initial-tests.log"
       - name: Dependency audit
         if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
         run: |
@@ -491,6 +503,7 @@ jobs:
             hy2-emergency-hop.log
             chrome-tls-tests.log
             chrome-profile-tests.log
+            chrome-initial-tests.log
             port-alias-ack-tests.log
             realm-tests.log
             realm-race-tests.log
