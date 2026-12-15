@@ -191,7 +191,7 @@ func (s *Sender) flushChromeFirst(now time.Duration, t *source, pn uint64) (bool
 	if blocked := s.batchBlocked(now, 0, size); blocked != NotBlocked {
 		return true, SendResult{Blocked: blocked}, nil
 	}
-	d, e := s.packetAtParts(recovery.Initial, pn, s.slab[:s.mtu:s.mtu], head, nil, nil, s.mtu, true, tail)
+	d, e := s.packetAtRange(recovery.Initial, pn, s.slab[:s.mtu:s.mtu], head, nil, nil, s.mtu, true, nil, 0, tail)
 	if e != nil {
 		return true, SendResult{}, e
 	}

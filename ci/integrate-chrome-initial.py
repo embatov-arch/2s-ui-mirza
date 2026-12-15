@@ -55,17 +55,18 @@ replace(p,'\ts.pmtu.event(s.mtu, ev)\n\tf := ev.Packet.Frame','''\ts.pmtu.event(
 replace(p,'wire.AppendHeader(buf[:0], kind, s.remote, scid, nil, 0, 4, mtu)','wire.AppendHeader(buf[:0], kind, s.remote, scid, nil, 0, s.initialPNWidth(sp), mtu)')
 replace(p,'wire.AppendHeader(buf[:0], kind, s.remote, scid, nil, 0, 4, n)','wire.AppendHeader(buf[:0], kind, s.remote, scid, nil, 0, s.initialPNWidth(sp), n)')
 replace(p,'wire.AppendHeader(buf[:0], kind, s.remote, scid, nil, 0, 4, plain)','wire.AppendHeader(buf[:0], kind, s.remote, scid, nil, 0, s.initialPNWidth(sp), plain)')
-replace(p,'func (s *Sender) packetAtParts(sp recovery.Space, pn uint64, b []byte, frame wire.Frame, ack, prefix []byte, mtu int, pad bool) (Datagram, error) {','func (s *Sender) packetAtParts(sp recovery.Space, pn uint64, b []byte, frame wire.Frame, ack, prefix []byte, mtu int, pad bool, tailFrames ...wire.Frame) (Datagram, error) {')
+replace(p,'func (s *Sender) packetAtRange(sp recovery.Space, pn uint64, b []byte, frame wire.Frame, ack, prefix []byte, mtu int, pad bool, tx *stream.TX, length int) (Datagram, error) {','func (s *Sender) packetAtRange(sp recovery.Space, pn uint64, b []byte, frame wire.Frame, ack, prefix []byte, mtu int, pad bool, tx *stream.TX, length int, tailFrames ...wire.Frame) (Datagram, error) {')
 replace(p,'\tplain := n\n\tif pad {',''' var tail wire.Frame
  if len(tailFrames)!=0{
-  if len(tailFrames)!=1||!s.chromeInitial||sp!=recovery.Initial||frame.Type!=wire.FrameCrypto||tailFrames[0].Type!=wire.FrameCrypto||len(ack)!=0||len(prefix)!=0||!pad{return d,wire.ErrInvalid}
+  if tx!=nil||len(tailFrames)!=1||!s.chromeInitial||sp!=recovery.Initial||frame.Type!=wire.FrameCrypto||tailFrames[0].Type!=wire.FrameCrypto||len(ack)!=0||len(prefix)!=0||!pad{return d,wire.ErrInvalid}
   tail=tailFrames[0];n+=framePlainLen(tail)
  }
 \tplain := n
 \tif pad {''')
 replace(p,'wire.AppendHeader(b[:0], kind, s.remote, scid, nil, pn, 4, plain)','wire.AppendHeader(b[:0], kind, s.remote, scid, nil, pn, s.initialPNWidth(sp), plain)')
-replace(p,'\tif len(ack) > 0 {\n\t\tb = append(b, ack...)',''' chaos:=sp==recovery.Initial&&s.chromeInitial&&frame.Type==wire.FrameCrypto&&len(ack)==0&&len(prefix)==0&&(plain>n||len(tailFrames)>0)
- if chaos{
+replace(p,'\tb, off, err := wire.AppendHeader(b[:0], kind, s.remote, scid, nil, pn, s.initialPNWidth(sp), plain)',''' chaos:=tx==nil&&sp==recovery.Initial&&s.chromeInitial&&frame.Type==wire.FrameCrypto&&len(ack)==0&&len(prefix)==0&&(plain>n||len(tailFrames)>0)
+\tb, off, err := wire.AppendHeader(b[:0], kind, s.remote, scid, nil, pn, s.initialPNWidth(sp), plain)''')
+replace(p,'\t} else if len(ack) > 0 {\n\t\tb = append(b, ack...)',''' }else if chaos{
   b,err=appendChromeChaos(b,frame,tail,plain-n)
   if err!=nil{return d,err}
  }else if len(ack)>0{
@@ -78,13 +79,12 @@ replace(p,a,''' if sp==recovery.Initial&&kind==refCrypto&&s.chromeInitial{
   s.skipChromeTail(sp,t)
  }
 '''+a)
-replace(p,'\t\tstart, end, fin = r.start, r.end, r.fin && t.tx.FINPending()\n\t}\n\tn := 0','''\t\tstart, end, fin = r.start, r.end, r.fin && t.tx.FINPending()
+replace(p,'\t\tstart, end, fin = r.start, r.end, r.fin && t.tx.FINPending()\n\t}','''\t\tstart, end, fin = r.start, r.end, r.fin && t.tx.FINPending()
  }else if sp==recovery.Initial&&s.chromeHelloEnd!=0&&start<s.chromeTailStart{
   end=min(end,s.chromeTailStart)
- }
-\tn := 0''')
-replace(p,'\t\t\tt.fresh = end\n\t\t}\n\t\treturn SendResult{}, nil','\t\t\tt.fresh = end\n s.skipChromeTail(sp,t)\n\t\t}\n\t\treturn SendResult{}, nil')
-replace(p,'\t\t\tt.fresh = next\n\t\t\tif f.FIN {','\t\t\tt.fresh = next\n s.skipChromeTail(sp,t)\n\t\t\tif f.FIN {')
+ }''')
+replace(p,'\t\t\ts.advanceFresh(t, end, kind)\n\t\t}\n\t\treturn SendResult{}, nil','\t\t\ts.advanceFresh(t, end, kind)\n s.skipChromeTail(sp,t)\n\t\t}\n\t\treturn SendResult{}, nil')
+replace(p,'\t\t\ts.advanceFresh(t, next, kind)\n\t\t\tif f.FIN {','\t\t\ts.advanceFresh(t, next, kind)\n s.skipChromeTail(sp,t)\n\t\t\tif f.FIN {')
 replace(p,'\t\tr := p.Frame\n\t\tif r.Kind == refControl {','''\t\tr := p.Frame
  if sp==recovery.Initial&&r.Kind==refChromeCrypto{
   var err error;r,err=s.chromeProbeRef(r);if err!=nil{return SendResult{},err}
