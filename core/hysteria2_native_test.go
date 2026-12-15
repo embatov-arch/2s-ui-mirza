@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+ "os"
 	"strconv"
 	"testing"
 	"time"
@@ -36,7 +37,11 @@ func testMirzaHysteria2Modes(t *testing.T,modes []string) {
 func TestMirzaHysteria2ChromeParrot(t *testing.T){
  testMirzaHysteria2ModesProfile(t,[]string{"plain","salamander","gecko","gecko-sized","realm","realm-salamander","realm-gecko"},true)
 }
-func testMirzaHysteria2ModesProfile(t *testing.T,modes []string,chrome bool) {
+func TestMirzaHysteria2Default(t *testing.T){
+ testMirzaHysteria2ModesProfile(t,[]string{"plain"},true,true)
+}
+func testMirzaHysteria2ModesProfile(t *testing.T,modes []string,chrome bool,defaults ...bool) {
+ useDefaults:=len(defaults)>0&&defaults[0]
 	target := echoServer(t)
 	cert, key := writeTestCert(t)
 	udpEcho, e := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -57,9 +62,14 @@ func testMirzaHysteria2ModesProfile(t *testing.T,modes []string,chrome bool) {
 	for _, mode := range modes {
 		for _, pair := range [][2]string{{"1", "1"}, {"1", "0"}, {"0", "1"}} {
  if chrome&&pair[1]!="1"{continue}
+ if useDefaults&&(pair[0]!="1"||pair[1]!="1"){continue}
 			t.Run(fmt.Sprintf("native-server-%s-native-client-%s-%s", pair[0], pair[1], mode), func(t *testing.T) {
 				t.Setenv("MQ_HYSTERIA2_SERVER", pair[0])
 				t.Setenv("MQ_HYSTERIA2_CLIENT", pair[1])
+ if useDefaults{
+  if e:=os.Unsetenv("MQ_HYSTERIA2_SERVER");e!=nil{t.Fatal(e)}
+  if e:=os.Unsetenv("MQ_HYSTERIA2_CLIENT");e!=nil{t.Fatal(e)}
+ }
 				var serverPort int
  var realmControl *mqRealmTestControl
  if mode=="realm"||mode=="realm-salamander"||mode=="realm-gecko"{realmControl=newMQRealmTestControl(t)}
@@ -109,6 +119,7 @@ func testMirzaHysteria2ModesProfile(t *testing.T,modes []string,chrome bool) {
                     if _,e=io.ReadFull(conn,got);e!=nil||!bytes.Equal(got,payload){t.Fatalf("after idle echo: %v",e)}
                 }
 				mirzaHysteria2SOCKSUDP(t, address, udpEcho.LocalAddr().(*net.UDPAddr))
+ if useDefaults{t.Log("MIRZA_HY2_DEFAULT_TCP_UDP=PASS")}
  if chrome{t.Logf("MIRZA_HY2_CHROME=PASS mode=%s server=%s client=%s",mode,pair[0],pair[1])}
  t.Logf("MIRZA_HY2_MODE=PASS mode=%s server=%s client=%s",mode,pair[0],pair[1])
 			})
