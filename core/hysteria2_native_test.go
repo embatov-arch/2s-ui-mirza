@@ -18,7 +18,13 @@ import (
 // Exercise the real panel inbound and the registered sing-box outbound in all
 // three directions. The original implementation is an independent wire peer,
 // not an alternate engine inside the selected native path.
-func TestMirzaHysteria2BidirectionalInterop(t *testing.T) {
+func TestMirzaHysteria2BidirectionalInterop(t *testing.T){
+ testMirzaHysteria2Modes(t,[]string{"plain","salamander"})
+}
+func TestMirzaHysteria2Realm(t *testing.T){
+ testMirzaHysteria2Modes(t,[]string{"realm","realm-salamander"})
+}
+func testMirzaHysteria2Modes(t *testing.T,modes []string) {
 	target := echoServer(t)
 	cert, key := writeTestCert(t)
 	udpEcho, e := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -36,27 +42,28 @@ func TestMirzaHysteria2BidirectionalInterop(t *testing.T) {
 			_, _ = udpEcho.WriteToUDP(b[:n], a)
 		}
 	}()
-	for _, obfs := range []bool{false, true} {
+	for _, mode := range modes {
 		for _, pair := range [][2]string{{"1", "1"}, {"1", "0"}, {"0", "1"}} {
-			t.Run(fmt.Sprintf("native-server-%s-native-client-%s-salamander-%t", pair[0], pair[1], obfs), func(t *testing.T) {
+			t.Run(fmt.Sprintf("native-server-%s-native-client-%s-%s", pair[0], pair[1], mode), func(t *testing.T) {
 				t.Setenv("MQ_HYSTERIA2_SERVER", pair[0])
 				t.Setenv("MQ_HYSTERIA2_CLIENT", pair[1])
 				var serverPort int
+ var realmControl *mqRealmTestControl
+ if mode=="realm"||mode=="realm-salamander"{realmControl=newMQRealmTestControl(t)}
 				startTestCore(t, func() map[string]any {
 					serverPort = freeUDPPort(t)
 					in := map[string]any{"type": "hysteria2", "tag": "hy2-in", "listen": "127.0.0.1", "listen_port": serverPort, "users": []any{map[string]any{"name": "u", "password": "p"}}, "up_mbps": 100, "down_mbps": 100, "tls": map[string]any{"enabled": true, "alpn": []string{"h3"}, "certificate_path": cert, "key_path": key}}
-					if obfs {
-						in["obfs"] = map[string]any{"type": "salamander", "password": "interop"}
-					}
+					if mode=="salamander"||mode=="realm-salamander"{in["obfs"]=map[string]any{"type":"salamander","password":"interop"}}
+ if realmControl!=nil{in["realm"]=realmControl.options();in["listen"]="0.0.0.0"}
 					return map[string]any{"log": map[string]any{"disabled": true}, "inbounds": []any{in}, "outbounds": []any{map[string]any{"type": "direct", "tag": "direct"}}}
 				})
-				var mixedPort int
+				if realmControl!=nil{realmControl.wait(t)}
+ var mixedPort int
 				startTestCore(t, func() map[string]any {
 					mixedPort = freeTCPPort(t)
 					out := map[string]any{"type": "hysteria2", "tag": "out", "disable_chrome_parrot": true, "server": "127.0.0.1", "server_port": serverPort, "password": "p", "up_mbps": 100, "down_mbps": 100, "tls": map[string]any{"enabled": true, "server_name": "t.example.com", "alpn": []string{"h3"}, "certificate_path": cert}}
-					if obfs {
-						out["obfs"] = map[string]any{"type": "salamander", "password": "interop"}
-					}
+					if mode=="salamander"||mode=="realm-salamander"{out["obfs"]=map[string]any{"type":"salamander","password":"interop"}}
+ if realmControl!=nil{out["realm"]=realmControl.options();delete(out,"server");delete(out,"server_port")}
 					return map[string]any{"log": map[string]any{"disabled": true}, "inbounds": []any{map[string]any{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": mixedPort}}, "outbounds": []any{out}}
 				})
 				address := net.JoinHostPort("127.0.0.1", strconv.Itoa(mixedPort))
@@ -79,6 +86,7 @@ func TestMirzaHysteria2BidirectionalInterop(t *testing.T) {
 					t.Fatalf("TCP echo mismatch: %v", e)
 				}
 				mirzaHysteria2SOCKSUDP(t, address, udpEcho.LocalAddr().(*net.UDPAddr))
+ t.Logf("MIRZA_HY2_MODE=PASS mode=%s server=%s client=%s",mode,pair[0],pair[1])
 			})
 		}
 	}
