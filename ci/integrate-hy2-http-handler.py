@@ -26,7 +26,7 @@ func ServeRequestOnStream(stream *mirzaquic.StreamConn, req *http.Request, state
  handler.ServeHTTP(w,req)
 }
 '''
-s=replace(s,'if o.MasqueradeHandler != nil {\n\t\treturn nil, errors.New("native Hysteria2 candidate: custom masquerade are not supported yet")\n\t}', '')
+s=replace(s,'if o.MasqueradeHandler != nil {\n\t\treturn nil, errors.New("native Hysteria2 candidate: custom masquerade is not supported yet")\n\t}', '')
 s=replace(s,'type nativeServerSession[U comparable] struct {','type nativeServerSession[U comparable] struct {\n tlsState tls.ConnectionState')
 s=replace(s,'&nativeServerSession[U]{service: s,','&nativeServerSession[U]{tlsState:info.TLS,service: s,')
 # Only the parsed HTTP branch is changed. Raw authenticated TCP and UDP are untouched.
