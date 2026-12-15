@@ -64,51 +64,10 @@ cut(p,'\tconst mtu = 1452','\traw, e := n.dialer.DialContext', ''' var uni uint6
  if e!=nil{return nil,e}
 ''')
 for path,name in [('math/rand/v2','rand'),('mirzaquic/purego/handshake','handshake'),('mirzaquic/purego/stream','stream')]:drop(p,path,name)
-# Restore TUIC panel and standalone inbound settings rather than discarding
-# the original option fields. Keepalive/initial packet size are rejected if
-# requested and unsupported; never silently ignore a requested option.
-p=TU/'mirza_native_server.go'
-imp(p,'"github.com/sagernet/sing-box/option"');imp(p,'"github.com/sagernet/sing/common/canceler"')
-regex(p,r'(type MirzaNativeService\[U comparable\] struct \{)',r'\1\n options option.TUICInboundOptions')
-regex(p,r'(timeout time.Duration, early bool)(\) \(\*MirzaNativeService\[U\], error\) \{)',r'\1, options option.TUICInboundOptions\2\n if options.KeepAlivePeriod.Build()>0{return nil,errors.New("native TUIC explicit QUIC keep_alive_period is not supported")}\n if options.InitialPacketSize!=0&&options.InitialPacketSize!=1200{return nil,errors.New("native TUIC non-default initial_packet_size is not supported")}')
-replace(p,'&MirzaNativeService[U]{','&MirzaNativeService[U]{options:options,')
-cut(p,'\tconst budget = 384 * 1024 * 1024','\torigin := time.Now()', ''' o:=s.options
- maxStreams:=uint64(1<<60);if o.MaxConcurrentStreams>0{maxStreams=uint64(o.MaxConcurrentStreams)}
- cfg,e:=transport.NewApplicationSettings(transport.ApplicationOptions{TLS:tc,ALPN:tc.NextProtos,Algorithm:s.cc,Timeout:s.tlsConfig.HandshakeTimeout(),Idle:o.IdleTimeout.Build(),StreamWindow:o.StreamReceiveWindow.Value(),ConnectionWindow:o.ConnectionReceiveWindow.Value(),IncomingBidi:maxStreams,IncomingUni:256,Datagram:true,DisablePMTU:o.DisablePathMTUDiscovery})
- if e!=nil{return e}
-''')
-for path,name in [('math/rand/v2','rand'),('mirzaquic/purego/handshake','handshake'),('mirzaquic/purego/stream','stream')]:drop(p,path,name)
-replace(p,'MaxConnections: 256,','MaxConnections: transport.ApplicationServerConnections,')
-# Only explicit positive heartbeat starts a timer. It borrows the same writer
-# and gate already used by native TUIC; zero remains truly disabled.
-regex(p,r'timeout\.Stop\(\)\s*fmt\.Fprintln\(os\.Stderr, "MIRZAQUIC_NATIVE_AUTH=OK"\)','''timeout.Stop()
- if interval:=time.Duration(s.options.Heartbeat);interval>0{go func(){
- ticker:=time.NewTicker(interval);defer ticker.Stop()
- for{select{case <-ctx.Done():return;case <-ticker.C:
- select{case session.serverGate<-struct{}{}:case <-ctx.Done():return}
- e:=writer.WriteRaw(ctx,[]byte{5,4});<-session.serverGate
- if e!=nil{return}
- }}
- }()}
- fmt.Fprintln(os.Stderr, "MIRZAQUIC_NATIVE_AUTH=OK")''')
-replace(p,'go s.inbound.NewPacketConnectionEx(auth.ContextWithUser(p.ctx, user), p, peer, destination, func(error) { _ = p.Close() })','''routeCtx:=auth.ContextWithUser(p.ctx,user)
- var routed N.PacketConn=p
- if duration:=time.Duration(s.options.UDPTimeout);duration>0{routeCtx,routed=canceler.NewPacketConn(routeCtx,p,duration)}
- go s.inbound.NewPacketConnectionEx(routeCtx,routed,peer,destination,func(error){_ = p.Close()})''')
-for p in (TU/'inbound.go',panel/'core/protocol/tuic/inbound.go'):
- replace(p,'options.ZeroRTTHandshake)','options.ZeroRTTHandshake, options)')
-# TUIC outbound keeps its proven ownership/direct-path implementation, but
-# the common transport policy now creates its transport parameters as well.
-p=TU/'mirza_session.go'
-s=get(p);i=s.index('\tcfg := transport.EstablishSettings{');j=s.index('\n\tconn, e := mq.DialConnected',i)
-# retain its existing selected RX/TX budget, negotiated stream windows and callbacks
-assert 'InitialMaxData, window' in s[i:j],s[i:j]
-callback=re.search(r'Callbacks:\s*(transport.SessionCallbacks\{[^}]*\})',s[i:j]);assert callback,s[i:j]
-F[p]=s[:i]+''' cfg,e:=transport.NewApplicationSettings(transport.ApplicationOptions{TLS:tc,ALPN:tc.NextProtos,Algorithm:c.cc,StreamWindow:perStream,ConnectionWindow:window,IncomingBidi:256,IncomingUni:256,MemoryBudget:budget,Datagram:true})
- if e!=nil{return nil,e}
- cfg.Callbacks='''+callback.group(1)+'''
-'''+s[j:]
-for path,name in [('math/rand/v2','rand'),('mirzaquic/purego/handshake','handshake'),('mirzaquic/purego/stream','stream')]:drop(p,path,name)
+# Preserve the prepared J3 TUIC inbound and outbound, byte-for-byte.
+# Other applications use the shared settings helper; this migration must not
+# rewrite TUIC defaults, windows, timers, lifecycle, or TLS construction.
+# Option support beyond the already verified J3 behavior is a separate task.
 # Shared dial and H3 request implementation. Reuse existing H3 framing and
 # existing pool; no new socket/session for each request.
 p=H/'h3_linux.go'

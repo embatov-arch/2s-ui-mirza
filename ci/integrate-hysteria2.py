@@ -60,10 +60,8 @@ type udpPacketConn struct {
  nativeMu sync.Mutex''')
 regex(p,r'^(\s*quicConn\s+)\*quic\.Conn$',r'\1NativeDatagramSender')
 replace(p,'func newUDPPacketConn(ctx context.Context, quicConn *quic.Conn,','func newUDPPacketConn(ctx context.Context, quicConn NativeDatagramSender,')
-replace(p,'if c.udpMTU > message.headerSize() && buffer.Len() > c.udpMTU-message.headerSize() {\n\t\terr = c.writePackets(fragUDPMessage(message, c.udpMTU))','''mtu,sizeErr:=c.nativePayloadLimit();if sizeErr!=nil{return sizeErr};if mtu<=message.headerSize(){return E.New("Hysteria2 header exceeds native payload limit")}
- if buffer.Len()>mtu-message.headerSize(){err=c.writePackets(fragUDPMessage(message,mtu))''')
-replace(p,'if c.udpMTU > message.headerSize() && len(p) > c.udpMTU-message.headerSize() {\n\t\terr = c.writePackets(fragUDPMessage(message, c.udpMTU))','''mtu,sizeErr:=c.nativePayloadLimit();if sizeErr!=nil{return 0,sizeErr};if mtu<=message.headerSize(){return 0,E.New("Hysteria2 header exceeds native payload limit")}
- if len(p)>mtu-message.headerSize(){err=c.writePackets(fragUDPMessage(message,mtu))''')
+# Legacy UDP fragmentation stays exactly as in the pinned library. Native
+# DATAGRAM-parts TX branches before the original message path in unified.py.
 replace(p,'c.closeWithError(os.ErrClosed)\n\t\tc.onDestroy()','''if c.nativeMTU!=nil{
  c.nativeMu.Lock();c.closeWithError(os.ErrClosed)
  for draining:=true;draining;{select{case m:=<-c.data:if m!=nil{m.releaseMessage()};default:draining=false}}

@@ -1,0 +1,39 @@
+package PACKAGENAME
+import (
+    "bytes"
+    "context"
+    "testing"
+    "time"
+    "github.com/sagernet/sing/common/buf"
+    "PROTOCOLIMPORT"
+)
+func TestMirzaNativeUDPBufferLifetime(t *testing.T){
+    c:=NewNativeUDPPacketConn(context.Background(),nil,7,func()(int,error){return 1400,nil},func(){})
+    defer c.Close()
+    m:=allocMessage()
+    *m=udpMessage{sessionID:7,packetID:9,fragmentTotal:1,DESTINATIONFIELDS data:buf.NewSize(12),referenced:true}
+    want:=[]byte("native-packet")
+    // Allocate the exact payload size, independent of the encoded header.
+    m.data.Release();m.data=buf.NewSize(len(want));_,_=m.data.Write(want)
+    wire:=m.pack();m.releaseMessage();defer wire.Release()
+    INPUTNATIVE
+    clear(wire.Bytes())
+    _ = c.SetReadDeadline(time.Now().Add(time.Second))
+    b,_,e:=c.WaitReadPacket();if e!=nil{t.Fatal(e)};defer b.Release()
+    if !bytes.Equal(b.Bytes(),want){t.Fatal("payload referenced reused receive slab")}
+}
+func TestMirzaNativeUDPFragmentLifetime(t *testing.T){
+    c:=NewNativeUDPPacketConn(context.Background(),nil,7,func()(int,error){return 1400,nil},func(){})
+    defer c.Close()
+    makeFragment:=func(id uint16,index uint8,n int)*udpMessage{
+        m:=allocMessage();*m=udpMessage{sessionID:7,packetID:id,fragmentID:index,fragmentTotal:2,DESTINATIONFIELDS data:buf.NewSize(n),referenced:true};m.data.Extend(n);return m
+    }
+    size:=int(MAXPACKET)/2+1
+    if m:=c.defragger.feed(makeFragment(1,0,size));m!=nil{m.releaseMessage();t.Fatal("incomplete message returned")}
+    if m:=c.defragger.feed(makeFragment(1,1,size));m!=nil{m.releaseMessage();t.Fatal("oversized message accepted")}
+    if item,ok:=c.defragger.packetMap.Load(1);ok&&len(item.messages)!=0{t.Fatal("oversized fragments retained")}
+    if m:=c.defragger.feed(makeFragment(2,0,100));m!=nil{m.releaseMessage();t.Fatal("incomplete message returned")}
+    if !c.defragger.packetMap.Exist(2){t.Fatal("missing fragment")}
+    if e:=c.Close();e!=nil{t.Fatal(e)}
+    if c.defragger.packetMap.Exist(2){t.Fatal("fragment cache retained after close")}
+}

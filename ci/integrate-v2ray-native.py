@@ -16,11 +16,8 @@ def drop(p,path,name):
  if not re.search(r'\b'+re.escape(name)+r'\.',s):
   F[p]=re.sub(r'^\s*(?:\w+ )?"'+re.escape(path)+r'"\n','\n',s,flags=re.M)
 MQ=core/'common/mirzaquic';H=MQ/'h3';V=core/'transport/v2rayquic';HY=core/'protocol/hysteria2'
-# Restore the original J3 trace scope erased by the previous parameter-builder
-# replacement. Do not remove the diagnostic call to conceal the compile error.
-p=core/'protocol/tuic/mirza_session.go'
-assert 'phaseDone()' in get(p) and 'phaseDone := mqtrace.Phase(' not in get(p),p
-replace(p,'\tconn, e := mq.DialConnected(ctx, sessionCtx, sock, cfg, c.uuid, c.password)','\tphaseDone := mqtrace.Phase("mirza.quic_tls_tuic_auth")\n\tconn, e := mq.DialConnected(ctx, sessionCtx, sock, cfg, c.uuid, c.password)')
+# TUIC is protected at the prepared J3 boundary; the original trace scope
+# and transport parameter construction are retained, not rewritten here.
 # ALPN is application-selected, not hardcoded to H3/DoQ in the QUIC dialer.
 p=MQ/'native_peer_linux.go'
 replace(p,'"net"','"net"\n "slices"')
