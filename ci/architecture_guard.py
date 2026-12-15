@@ -23,12 +23,13 @@ engine_changes = {
     'engine/recovery/controller_test.go': 'append-only controller-switch test',
     'engine/transport/stream_port_linux.go': 'append-only owner command for Brutal',
     'engine/transport/server_linux.go': 'optional socket obfuscation setup',
-    'engine/transport/client_linux.go': 'optional socket obfuscation setup',
-    'engine/netbatch/batch_linux.go': 'optional XPlus/Salamander codec boundary',
+    'engine/transport/client_linux.go': 'optional socket obfuscation and owner byte counters',
+    'engine/netbatch/batch_linux.go': 'optional XPlus/Salamander codec and syscall byte accounting',
     'engine/tuicbridge/writer_linux.go': 'raw borrowed DATAGRAM parts extension',
 }
 new_files = {
     'engine/netbatch/xplus_linux.go', 'engine/netbatch/xplus_test.go',
+    'engine/netbatch/byte_counters_test.go',
     'engine/transport/application_settings_linux.go',
     'engine/transport/application_settings_test.go',
     'engine/tuicbridge/raw_parts_test.go',

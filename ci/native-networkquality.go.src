@@ -1,0 +1,42 @@
+//go:build with_quic && with_mirzaquic_purego && linux && (amd64 || arm64)
+
+package networkquality
+
+import (
+	"context"
+	"github.com/sagernet/sing-box/common/httpclient"
+	sBufio "github.com/sagernet/sing/common/bufio"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"net"
+	"net/http"
+)
+
+func init() { nativeMeasurementFactory = newNativeMeasurementFactory }
+func newNativeMeasurementFactory(dialer N.Dialer) (MeasurementClientFactory, error) {
+	// Same multiplexing and endpoint rewrite semantics as the original factory.
+	return func(endpoint string, _, _ bool, reads, writes []N.CountFunc) (*http.Client, error) {
+		rt := httpclient.NewNativeHTTP3MeasurementTransport(func(ctx context.Context, addr string) (net.Conn, error) {
+			if endpoint != "" {
+				addr = rewriteDialAddress(addr, endpoint)
+			}
+			dst := M.ParseSocksaddr(addr)
+			var raw net.Conn
+			var e error
+			if dialer != nil {
+				raw, e = dialer.DialContext(ctx, N.NetworkUDP, dst)
+			} else {
+				var d net.Dialer
+				raw, e = d.DialContext(ctx, N.NetworkUDP, dst.String())
+			}
+			if e != nil {
+				return nil, e
+			}
+			if len(reads) > 0 || len(writes) > 0 {
+				raw = sBufio.NewCounterConn(raw, reads, writes)
+			}
+			return raw, nil
+		})
+		return &http.Client{Transport: rt}, nil
+	}, nil
+}

@@ -1,0 +1,82 @@
+//go:build linux && (amd64 || arm64)
+
+package netbatch
+
+import (
+	"bytes"
+	"errors"
+	"net"
+	"net/netip"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// Compare syscall-boundary counters with actual independent UDP endpoints.
+// A GSO send or GRO receive must not be multiplied by the number of segments.
+func TestMirzaWireByteCounters(t *testing.T) {
+	for _, offload := range []bool{false, true} {
+		t.Run(map[bool]string{false: "plain", true: "gso-gro"}[offload], func(t *testing.T) {
+			rx, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer rx.Close()
+			tx, e := net.DialUDP("udp4", nil, rx.LocalAddr().(*net.UDPAddr))
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer tx.Close()
+			b, _, e := New(tx, offload, offload)
+			if e != nil {
+				t.Fatal(e)
+			}
+			var sent, received int64
+			b.SetByteCounters(func(n int64) { received += n }, func(n int64) { sent += n })
+			dst := rx.LocalAddr().(*net.UDPAddr).AddrPort()
+			dst = netip.AddrPortFrom(dst.Addr().Unmap(), dst.Port())
+			packets := []Packet{{Data: bytes.Repeat([]byte{1}, 1200), Peer: dst}, {Data: bytes.Repeat([]byte{2}, 1200), Peer: dst}, {Data: bytes.Repeat([]byte{3}, 300), Peer: dst}}
+			count, e := b.TrySend(packets)
+			if e != nil || count != len(packets) {
+				t.Fatal(count, e)
+			}
+			_ = rx.SetReadDeadline(time.Now().Add(time.Second))
+			var remote *net.UDPAddr
+			var peerBytes int64
+			scratch := make([]byte, 65536)
+			for range packets {
+				n, a, e := rx.ReadFromUDP(scratch)
+				if e != nil {
+					t.Fatal(e)
+				}
+				peerBytes += int64(n)
+				remote = a
+			}
+			if sent != peerBytes || sent != 2700 {
+				t.Fatal("sent wire bytes", sent, peerBytes)
+			}
+			for _, p := range packets {
+				if _, e = rx.WriteToUDP(p.Data, remote); e != nil {
+					t.Fatal(e)
+				}
+			}
+			deadline := time.Now().Add(time.Second)
+			var consumed int64
+			for consumed < peerBytes && time.Now().Before(deadline) {
+				_, e = b.TryReceive(func(p Packet) { consumed += int64(len(p.Data)) })
+				if e != nil && !errors.Is(e, syscall.EAGAIN) {
+					t.Fatal(e)
+				}
+				if consumed < peerBytes {
+					time.Sleep(time.Millisecond)
+				}
+			}
+			if received != consumed || received != peerBytes {
+				t.Fatal("received wire bytes", received, consumed, peerBytes)
+			}
+			if n, e := b.TrySend(nil); n != 0 || e != nil || sent != peerBytes {
+				t.Fatal("empty send counted", n, e, sent)
+			}
+		})
+	}
+}

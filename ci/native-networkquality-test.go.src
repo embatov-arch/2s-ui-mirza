@@ -1,0 +1,174 @@
+//go:build with_quic && with_mirzaquic_purego && linux && (amd64 || arm64)
+
+package networkquality
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	oldQUIC "github.com/sagernet/quic-go"
+	oldh3 "github.com/sagernet/quic-go/http3"
+	sBufio "github.com/sagernet/sing/common/bufio"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptrace"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type measurementCountingDialer struct {
+	N.Dialer
+	calls, read, write atomic.Int64
+}
+
+func (d *measurementCountingDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	d.calls.Add(1)
+	c, e := d.Dialer.DialContext(ctx, network, destination)
+	if e != nil {
+		return nil, e
+	}
+	return sBufio.NewCounterConn(c, []N.CountFunc{func(n int64) { d.read.Add(n) }}, []N.CountFunc{func(n int64) { d.write.Add(n) }}), nil
+}
+func measurementCertificate(t *testing.T) *tls.Config {
+	t.Helper()
+	key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if e != nil {
+		t.Fatal(e)
+	}
+	cert := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "measurement.test"}, DNSNames: []string{"measurement.test"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, IsCA: true, BasicConstraintsValid: true}
+	der, e := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
+	if e != nil {
+		t.Fatal(e)
+	}
+	// This package's isolated CI process has no earlier TLS connections. Use
+	// real certificate verification with a test root, never InsecureSkipVerify.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ca.pem")
+	if e = os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600); e != nil {
+		t.Fatal(e)
+	}
+	t.Setenv("SSL_CERT_FILE", path)
+	t.Setenv("SSL_CERT_DIR", dir)
+	return &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}, NextProtos: []string{"h3"}, MinVersion: tls.VersionTLS13}
+}
+func TestMirzaNativeNetworkQuality(t *testing.T) {
+	t.Setenv("MQ_NETWORKQUALITY_NATIVE", "1")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	tc := measurementCertificate(t)
+	sock, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer sock.Close()
+	tr := &oldQUIC.Transport{Conn: sock}
+	defer tr.Close()
+	ln, e := tr.Listen(tc, &oldQUIC.Config{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer ln.Close()
+	payload := bytes.Repeat([]byte{0x73}, 64<<10)
+	server := &oldh3.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "measurement.test" || r.TLS == nil || r.TLS.ServerName != "measurement.test" {
+			w.WriteHeader(400)
+			return
+		}
+		if r.Method == http.MethodPost {
+			b, e := io.ReadAll(r.Body)
+			if e != nil || !bytes.Equal(b, payload) {
+				w.WriteHeader(400)
+				return
+			}
+			_, _ = w.Write([]byte("ok"))
+			return
+		}
+		_, _ = w.Write(payload)
+	})}
+	defer server.Close()
+	go func() {
+		for {
+			p, e := ln.Accept(ctx)
+			if e != nil {
+				return
+			}
+			go func() { _ = server.ServeQUICConn(p) }()
+		}
+	}()
+	d := &measurementCountingDialer{Dialer: N.SystemDialer}
+	var reads, writes atomic.Int64
+	factory, e := NewHTTP3MeasurementClientFactory(d)
+	if e != nil {
+		t.Fatal(e)
+	}
+	client, e := factory(sock.LocalAddr().String(), true, false, []N.CountFunc{func(n int64) { reads.Add(n) }}, []N.CountFunc{func(n int64) { writes.Add(n) }})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer closeMeasurementClient(client)
+	const url = "https://measurement.test/measurement"
+	// Independent server, real networkquality probe trace and endpoint override.
+	first, e := runProbe(ctx, client, url, false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if first.reused || first.bytes != int64(len(payload)) || first.httpFirst <= 0 || first.tls <= 0 {
+		t.Fatal("first probe", first)
+	}
+	second, e := runProbe(ctx, client, url, true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if !second.reused || second.bytes != int64(len(payload)) || second.httpFirst <= 0 {
+		t.Fatal("reused probe", second)
+	}
+	var gotConn atomic.Bool
+	req, e := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+		gotConn.Store(info.Reused && info.Conn != nil && info.Conn.RemoteAddr() != nil)
+	}}), http.MethodPost, url, bytes.NewReader(payload))
+	if e != nil {
+		t.Fatal(e)
+	}
+	resp, e := client.Do(req)
+	if e != nil {
+		t.Fatal(e)
+	}
+	b, e := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if e != nil || resp.StatusCode != 200 || string(b) != "ok" || resp.TLS == nil || resp.TLS.Version != tls.VersionTLS13 {
+		t.Fatal("upload", e, resp.StatusCode, string(b))
+	}
+	if d.calls.Load() != 1 || !gotConn.Load() {
+		t.Fatal("connection reuse", d.calls.Load(), gotConn.Load())
+	}
+	if reads.Load() <= int64(2*len(payload)) || writes.Load() <= int64(len(payload)) {
+		t.Fatal("counters omitted transport bytes", reads.Load(), writes.Load())
+	}
+	// Both nested counter wrappers must observe exactly the same bytes. Compare
+	// after the owner has stopped (the native close is asynchronous).
+	closeMeasurementClient(client)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if reads.Load() == d.read.Load() && writes.Load() == d.write.Load() {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if reads.Load() != d.read.Load() || writes.Load() != d.write.Load() {
+		t.Fatal("counter wrappers disagree", reads.Load(), d.read.Load(), writes.Load(), d.write.Load())
+	}
+	t.Logf("MIRZA_NETWORKQUALITY=PASS reuse=PASS endpoint=PASS trace=PASS wire_rx=%d wire_tx=%d", reads.Load(), writes.Load())
+}
