@@ -1,0 +1,174 @@
+//go:build with_quic && with_mirzaquic_purego && linux && (amd64 || arm64)
+
+package v2rayquic
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	stdtls "crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	sbtls "github.com/sagernet/sing-box/common/tls"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+)
+
+type mirzaRawTestTLS struct {
+	sbtls.ServerConfig
+	tc *stdtls.Config
+}
+
+func (t *mirzaRawTestTLS) STDConfig() (*stdtls.Config, error) { return t.tc, nil }
+func (t *mirzaRawTestTLS) NextProtos() []string               { return t.tc.NextProtos }
+func (t *mirzaRawTestTLS) SetNextProtos(p []string)           { t.tc.NextProtos = p }
+func (t *mirzaRawTestTLS) HandshakeTimeout() time.Duration    { return 5 * time.Second }
+func (t *mirzaRawTestTLS) ServerName() string                 { return t.tc.ServerName }
+func (t *mirzaRawTestTLS) SetServerName(s string)             { t.tc.ServerName = s }
+func (t *mirzaRawTestTLS) Clone() sbtls.Config                { return &mirzaRawTestTLS{tc: t.tc.Clone()} }
+
+type mirzaRawCountingDialer struct {
+	N.Dialer
+	calls atomic.Int32
+}
+
+func (d *mirzaRawCountingDialer) DialContext(ctx context.Context, network string, addr M.Socksaddr) (net.Conn, error) {
+	d.calls.Add(1)
+	return d.Dialer.DialContext(ctx, network, addr)
+}
+
+type mirzaRawEcho struct{ streams atomic.Int32 }
+
+func (h *mirzaRawEcho) NewConnectionEx(ctx context.Context, c net.Conn, source, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	h.streams.Add(1)
+	defer c.Close()
+	_, e := io.Copy(c, c)
+	if onClose != nil {
+		onClose(e)
+	}
+}
+func mirzaRawCertificate(t *testing.T, alpn string) (*mirzaRawTestTLS, *mirzaRawTestTLS) {
+	t.Helper()
+	key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if e != nil {
+		t.Fatal(e)
+	}
+	cert := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "raw.test"}, DNSNames: []string{"raw.test"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, BasicConstraintsValid: true}
+	der, e := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
+	if e != nil {
+		t.Fatal(e)
+	}
+	leaf, e := x509.ParseCertificate(der)
+	if e != nil {
+		t.Fatal(e)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	server := &stdtls.Config{Certificates: []stdtls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}}, NextProtos: []string{alpn}, MinVersion: stdtls.VersionTLS13}
+	client := &stdtls.Config{ServerName: "raw.test", RootCAs: roots, NextProtos: []string{alpn}, MinVersion: stdtls.VersionTLS13}
+	return &mirzaRawTestTLS{tc: server}, &mirzaRawTestTLS{tc: client}
+}
+
+// Real original and candidate constructors, three independent directions,
+// including non-H3 ALPN. Exercise concurrent streams and interface reset.
+func TestMirzaV2RayQUICInterop(t *testing.T) {
+	for _, alpn := range []string{"h3", "mirza-raw-test"} {
+		for _, pair := range [][2]string{{"1", "1"}, {"1", "0"}, {"0", "1"}} {
+			t.Run(fmt.Sprintf("%s/server-%s-client-%s", alpn, pair[0], pair[1]), func(t *testing.T) {
+				t.Setenv("MQ_V2RAY_NATIVE_SERVER", pair[0])
+				t.Setenv("MQ_V2RAY_NATIVE_CLIENT", pair[1])
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				st, ct := mirzaRawCertificate(t, alpn)
+				h := new(mirzaRawEcho)
+				socket, e := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				if e != nil {
+					t.Fatal(e)
+				}
+				defer socket.Close()
+				server, e := NewServer(ctx, logger.NOP(), option.V2RayQUICOptions{}, st, h)
+				if e != nil {
+					t.Fatal(e)
+				}
+				defer server.Close()
+				if e = server.ServePacket(socket); e != nil {
+					t.Fatal(e)
+				}
+				d := &mirzaRawCountingDialer{Dialer: N.SystemDialer}
+				client, e := NewClient(ctx, d, M.SocksaddrFromNet(socket.LocalAddr()).Unwrap(), option.V2RayQUICOptions{}, ct)
+				if e != nil {
+					t.Fatal(e)
+				}
+				defer client.Close()
+				ping := func(i int) error {
+					c, e := client.DialContext(ctx)
+					if e != nil {
+						return e
+					}
+					defer c.Close()
+					_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+					want := bytes.Repeat([]byte{byte(i + 1)}, 16<<10)
+					n, e := c.Write(want)
+					if e != nil {
+						return e
+					}
+					if n != len(want) {
+						return io.ErrShortWrite
+					}
+					got := make([]byte, len(want))
+					_, e = io.ReadFull(c, got)
+					if e != nil {
+						return e
+					}
+					if !bytes.Equal(got, want) {
+						return fmt.Errorf("raw QUIC echo mismatch")
+					}
+					return nil
+				}
+				if e = ping(0); e != nil {
+					t.Fatal(e)
+				}
+				var wg sync.WaitGroup
+				errCh := make(chan error, 4)
+				for i := 1; i <= 4; i++ {
+					wg.Add(1)
+					go func(i int) { defer wg.Done(); errCh <- ping(i) }(i)
+				}
+				wg.Wait()
+				close(errCh)
+				for e := range errCh {
+					if e != nil {
+						t.Fatal(e)
+					}
+				}
+				if d.calls.Load() != 1 || h.streams.Load() != 5 {
+					t.Fatalf("not multiplexed: dials=%d streams=%d", d.calls.Load(), h.streams.Load())
+				}
+				// Close() is used on interface updates and must permit a new session.
+				if e = client.Close(); e != nil {
+					t.Fatal(e)
+				}
+				if e = ping(5); e != nil {
+					t.Fatal(e)
+				}
+				if d.calls.Load() != 2 {
+					t.Fatal("interface reset did not establish a new session", d.calls.Load())
+				}
+				t.Log("MIRZA_V2RAY_QUIC_INTEROP=PASS connection_reuse=PASS interface_reset=PASS")
+			})
+		}
+	}
+}

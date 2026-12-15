@@ -1,7 +1,7 @@
-name: Mirza J3 Unified Native Transport Candidate
+name: Mirza J3 Native V2Ray QUIC and Unified Transport
 on:
   push:
-    branches: [integrate/unified-native]
+    branches: [integrate/v2ray-native]
   workflow_dispatch:
 permissions:
   contents: read
@@ -80,6 +80,7 @@ jobs:
           python3 ci/integrate-http3-native.py .mirza-j3
           python3 ci/integrate-dns-native.py .mirza-j3
           python3 ci/integrate-unified.py .mirza-j3
+          python3 ci/integrate-v2ray-native.py .mirza-j3
           gofmt -w core/quic_close_test.go core/quicgrace/*.go core/protocol/{tuic,hysteria,hysteria2}/users.go
       - name: Core compile and real regression tests
         run: |
@@ -131,6 +132,13 @@ jobs:
           set -Eeuo pipefail
           TAGS=with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
           CGO_ENABLED=0 go test -tags "$TAGS" -ldflags=-checklinkname=0 ./dns/transport/quic -run '^TestMirzaNativeDNSInterop$' -count=1 -v -timeout=90s 2>&1 | tee "$GITHUB_WORKSPACE/native-dns-tests.log"
+      - name: Native raw V2Ray QUIC bidirectional interoperability
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
+        working-directory: .mirza-j3/sing-box
+        run: |
+          set -Eeuo pipefail
+          TAGS=with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
+          CGO_ENABLED=0 go test -tags "$TAGS" -ldflags=-checklinkname=0 ./transport/v2rayquic -run '^TestMirzaV2RayQUICInterop$' -count=1 -v -timeout=150s 2>&1 | tee "$GITHUB_WORKSPACE/v2ray-native-tests.log"
       - name: Dependency audit
         if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
         run: |
@@ -155,4 +163,5 @@ jobs:
             naive-native-tests.log
             http3-native-tests.log
             native-dns-tests.log
+            v2ray-native-tests.log
           if-no-files-found: warn

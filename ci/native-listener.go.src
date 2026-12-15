@@ -1,0 +1,43 @@
+//go:build with_mirzaquic_purego && linux && (amd64 || arm64)
+
+package mirzaquic
+
+import (
+	"context"
+	"errors"
+	"mirzaquic/purego/transport"
+	"net"
+	"sync"
+	"time"
+)
+
+// NativeListener manages the original QUIC loop lifetime only. No sockets,
+// packet buffers, timers or additional transport are created here. The caller
+// owns the original socket and closes it after the loop has shut down.
+type NativeListener struct {
+	loop *transport.Loop
+	done chan struct{}
+	once sync.Once
+	err  error
+}
+
+func ListenNative(ctx context.Context, socket *net.UDPConn, cfg transport.ServerSettings, onError func(error)) (*NativeListener, error) {
+	origin := time.Now()
+	l, e := transport.NewServerLoop(socket, cfg, func() time.Duration { return time.Since(origin) })
+	if e != nil {
+		return nil, e
+	}
+	s := &NativeListener{loop: l, done: make(chan struct{})}
+	go func() {
+		defer close(s.done)
+		e := l.Run(ctx, transport.LoopHooks{})
+		if e != nil && !errors.Is(e, context.Canceled) && !errors.Is(e, transport.ErrLoopClosed) && onError != nil {
+			onError(e)
+		}
+	}()
+	return s, nil
+}
+func (s *NativeListener) Close() error {
+	s.once.Do(func() { s.err = s.loop.Close(); <-s.done })
+	return s.err
+}

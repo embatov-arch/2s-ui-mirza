@@ -1,0 +1,191 @@
+//go:build with_quic && with_mirzaquic_purego && linux && (amd64 || arm64)
+
+package v2rayquic
+
+import (
+	"context"
+	"errors"
+	"net"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/connpool"
+	"github.com/sagernet/sing-box/common/mirzaquic"
+	"github.com/sagernet/sing-box/common/tls"
+	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"mirzaquic/purego/congestion"
+	"mirzaquic/purego/transport"
+)
+
+// V2Ray QUIC is raw bidirectional streams, not HTTP/3. Keep the existing
+// dialer/TLS/router and reuse the native stream and connection pool directly.
+// This candidate is selected explicitly for the independent wire-peer tests.
+type nativeClient struct {
+	life      context.Context
+	dialer    N.Dialer
+	address   M.Socksaddr
+	tlsConfig tls.Config
+	pool      *connpool.ConnPool[*mirzaquic.NativePeer]
+	closeIdle atomic.Bool
+}
+
+func newNativeClient(ctx context.Context, d N.Dialer, address M.Socksaddr, tc tls.Config) (adapter.V2RayClientTransport, error) {
+	if tc == nil {
+		return nil, errors.New("V2Ray QUIC requires TLS")
+	}
+	if d == nil {
+		d = N.SystemDialer
+	}
+	if len(tc.NextProtos()) == 0 {
+		tc.SetNextProtos([]string{"h3"})
+	}
+	c := &nativeClient{life: ctx, dialer: d, address: address, tlsConfig: tc}
+	c.pool = connpool.NewConnPool(connpool.ConnPoolOptions[*mirzaquic.NativePeer]{Mode: connpool.ConnPoolSingle, IsAlive: func(p *mirzaquic.NativePeer) bool { return p != nil && p.Context.Err() == nil }, Close: func(p *mirzaquic.NativePeer, _ error) { _ = p.Close() }})
+	return c, nil
+}
+func (c *nativeClient) dial(ctx context.Context) (*mirzaquic.NativePeer, error) {
+	tc, e := c.tlsConfig.STDConfig()
+	if e != nil {
+		return nil, e
+	}
+	if tc == nil {
+		return nil, errors.New("native QUIC requires TLS")
+	}
+	timeout := c.tlsConfig.HandshakeTimeout()
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cfg, e := transport.NewApplicationSettings(transport.ApplicationOptions{TLS: tc, ALPN: tc.NextProtos, Algorithm: congestion.BBRAlgorithm, Timeout: timeout})
+	if e != nil {
+		return nil, e
+	}
+	raw, e := c.dialer.DialContext(ctx, N.NetworkUDP, c.address)
+	if e != nil {
+		return nil, e
+	}
+	var peer *mirzaquic.NativePeer
+	return mirzaquic.DialNativePeer(ctx, c.life, raw, cfg, nil, func(p *mirzaquic.NativePeer) { peer = p }, func(uint64) { _ = peer.Close() }, nil, nil)
+}
+func (c *nativeClient) DialContext(ctx context.Context) (net.Conn, error) {
+	p, _, e := c.pool.Acquire(ctx, c.dial)
+	if e != nil {
+		return nil, e
+	}
+	keep := adapter.KeepSessionFromContext(ctx)
+	release := func() {
+		c.pool.Release(p, p.Context.Err() == nil)
+		if c.closeIdle.Load() && !keep {
+			c.pool.CloseIdle()
+		}
+	}
+	s, e := p.Open(ctx, false, release)
+	if e != nil {
+		release()
+		return nil, e
+	}
+	return s, nil
+}
+func (c *nativeClient) MultiplexEnabled() bool { return true }
+func (c *nativeClient) SetKeepIdleConnections(keep bool) {
+	c.closeIdle.Store(!keep)
+	if !keep {
+		c.CloseIdleConnections()
+	}
+}
+func (c *nativeClient) CloseIdleConnections() { c.pool.CloseIdle() }
+
+// Close is a reset, as in the original V2Ray transport: InterfaceUpdated uses
+// it and subsequent DialContext must still be able to establish a connection.
+func (c *nativeClient) Close() error { c.pool.Reset(); return nil }
+
+var _ adapter.V2RayMultiplexClientTransport = (*nativeClient)(nil)
+
+type nativeServer struct {
+	ctx       context.Context
+	logger    logger.ContextLogger
+	tlsConfig tls.ServerConfig
+	handler   adapter.V2RayServerTransportHandler
+	listener  *mirzaquic.NativeListener
+	socket    *net.UDPConn
+	once      sync.Once
+	closeErr  error
+}
+
+func newNativeServer(ctx context.Context, l logger.ContextLogger, tc tls.ServerConfig, h adapter.V2RayServerTransportHandler) (adapter.V2RayServerTransport, error) {
+	if tc == nil || h == nil {
+		return nil, errors.New("V2Ray QUIC requires TLS and a handler")
+	}
+	if len(tc.NextProtos()) == 0 {
+		tc.SetNextProtos([]string{"h3"})
+	}
+	return &nativeServer{ctx: ctx, logger: l, tlsConfig: tc, handler: h}, nil
+}
+func (s *nativeServer) Network() []string        { return []string{N.NetworkUDP} }
+func (s *nativeServer) Serve(net.Listener) error { return os.ErrInvalid }
+func (s *nativeServer) ServePacket(raw net.PacketConn) error {
+	socket, ok := raw.(*net.UDPConn)
+	if !ok {
+		return errors.New("native V2Ray QUIC requires the original UDP listener")
+	}
+	tc, e := s.tlsConfig.STDConfig()
+	if e != nil {
+		return e
+	}
+	if tc == nil {
+		return errors.New("native QUIC requires TLS")
+	}
+	// Only client-initiated bidirectional streams are consumed by V2Ray.
+	// Do not create an H3 control stream, DATAGRAM writer or H3 frame parser.
+	cfg, e := transport.NewApplicationSettings(transport.ApplicationOptions{TLS: tc, ALPN: tc.NextProtos, Algorithm: congestion.BBRAlgorithm, Timeout: s.tlsConfig.HandshakeTimeout(), IncomingBidi: 100})
+	if e != nil {
+		return e
+	}
+	settings := transport.ServerSettings{Establish: cfg, MaxConnections: transport.ApplicationServerConnections, Accepted: func(info transport.HandshakeInfo, h *transport.SharedSession) (transport.SessionCallbacks, transport.LoopHooks, error) {
+		p, e := mirzaquic.NewNativePeer(s.ctx, h, socket.LocalAddr(), net.UDPAddrFromAddrPort(info.Peer), false)
+		if e != nil {
+			return transport.SessionCallbacks{}, transport.LoopHooks{}, e
+		}
+		cb := transport.SessionCallbacks{PullStreams: true, Opened: func(id uint64) {
+			if id&3 != 0 {
+				_ = p.Close()
+				return
+			}
+			go s.handler.NewConnectionEx(p.Context, p.Stream(id, nil), M.SocksaddrFromNet(p.RemoteAddr()), M.Socksaddr{}, nil)
+		}}
+		return cb, p.Hooks(nil), nil
+	}}
+	listener, e := mirzaquic.ListenNative(s.ctx, socket, settings, func(e error) {
+		if s.logger != nil {
+			s.logger.ErrorContext(s.ctx, e)
+		}
+	})
+	if e != nil {
+		return e
+	}
+	s.listener = listener
+	s.socket = socket
+	return nil
+}
+func (s *nativeServer) Close() error {
+	s.once.Do(func() {
+		if s.listener != nil {
+			s.closeErr = s.listener.Close()
+		}
+		if s.socket != nil {
+			e := s.socket.Close()
+			if e != nil && !errors.Is(e, net.ErrClosed) && s.closeErr == nil {
+				s.closeErr = e
+			}
+		}
+	})
+	return s.closeErr
+}
+
+var _ adapter.V2RayServerTransport = (*nativeServer)(nil)
