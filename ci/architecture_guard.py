@@ -19,8 +19,8 @@ roots = {
 # Changes to BBR, pacing, ACK/loss, stream storage, direct grants, the TUIC
 # owned ring, TUIC packetization, and existing StreamConn are NOT allowed.
 engine_changes = {
-    'engine/transport/establish_linux.go': 'optional initial size and explicit keepalive',
-    'engine/transport/session_linux.go': 'optional keepalive and explicit same-IP port validation on the existing owner deadline',
+    'engine/transport/establish_linux.go': 'optional initial size, explicit keepalive and opt-in destination hopping',
+    'engine/transport/session_linux.go': 'optional keepalive and destination-port validation/hopping on the existing owner deadline',
     'engine/transport/control_linux.go': 'single-use PATH_RESPONSE in existing control queue',
     'engine/transport/receive_linux.go': 'authenticated candidate path frame gate',
     'engine/transport/shared_loop_linux.go': 'explicit candidate and previous port CID routing',
@@ -30,11 +30,12 @@ engine_changes = {
     'engine/recovery/controller_test.go': 'append-only controller-switch test',
     'engine/transport/stream_port_linux.go': 'append-only owner command for Brutal',
     'engine/transport/server_linux.go': 'optional socket obfuscation setup',
-    'engine/transport/client_linux.go': 'optional socket obfuscation and owner byte counters',
+    'engine/transport/client_linux.go': 'optional socket obfuscation, owner byte counters and unconnected port-hop admission',
     'engine/netbatch/batch_linux.go': 'optional XPlus/Salamander codec and syscall byte accounting',
     'engine/tuicbridge/writer_linux.go': 'raw borrowed DATAGRAM parts extension',
 }
 new_files = {
+    'engine/transport/auto_port_hop_linux.go',
     'engine/transport/port_path_linux.go',
     'engine/transport/port_path_test.go',
     'engine/netbatch/fragment_codec_linux.go',

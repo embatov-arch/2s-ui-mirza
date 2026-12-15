@@ -1,0 +1,56 @@
+//go:build linux && (amd64 || arm64)
+
+package transport
+
+import (
+ "errors"
+ "math/rand/v2"
+ "net/netip"
+ "time"
+ "mirzaquic/purego/recovery"
+)
+
+// PortHopSettings is immutable after construction. This candidate keeps the
+// original UDP socket and switches only explicitly configured destination ports.
+// It does not claim support for local-address migration or arbitrary NAT rebinding.
+type PortHopSettings struct {
+ ports []uint16
+ min, max time.Duration
+}
+
+func NewPortHopSettings(ports []uint16, lo, hi time.Duration) (*PortHopSettings,error) {
+ if lo==0 && hi==0 { lo=30*time.Second; hi=lo } else if hi==0 { hi=lo }
+ if lo<5*time.Second || hi<lo {return nil,errors.New("invalid port hopping interval")}
+ h:=&PortHopSettings{min:lo,max:hi}
+ seen:=make(map[uint16]bool,len(ports))
+ for _,p:=range ports {if p==0{return nil,errors.New("invalid UDP hopping port 0")};if !seen[p]{h.ports=append(h.ports,p);seen[p]=true}}
+ if len(h.ports)<2{return nil,errors.New("native destination hopping requires two distinct ports")}
+ return h,nil
+}
+func(h *PortHopSettings) has(port uint16)bool{for _,p:=range h.ports{if p==port{return true}};return false}
+func(h *PortHopSettings) InitialPort()uint16{return h.ports[rand.IntN(len(h.ports))]}
+func(h *PortHopSettings) nextPort(current uint16)uint16{
+ if !h.has(current){return h.InitialPort()}
+ n:=rand.IntN(len(h.ports)-1)
+ for _,p:=range h.ports{if p!=current{if n==0{return p};n--}}
+ panic("invalid port list")
+}
+func(h *PortHopSettings) interval()time.Duration{
+ if h.min==h.max{return h.min}
+ return h.min+time.Duration(rand.Int64N(int64(h.max-h.min)+1))
+}
+type automaticPortHop struct{settings *PortHopSettings; next time.Duration}
+func(q *Session) startPortHopping(h *PortHopSettings,now time.Duration){
+ if h!=nil {q.portHop=automaticPortHop{h,addTime(now,h.interval())}}
+}
+func(q *Session) advancePortHopping(now time.Duration)error{
+ h:=&q.portHop
+ if h.settings==nil||q.portPath.candidate.IsValid()||now<h.next{return nil}
+ peer:=netip.AddrPortFrom(q.s.peer.Addr(),h.settings.nextPort(q.s.peer.Port()))
+ if e:=q.BeginPortPath(peer,now);e!=nil{return e}
+ h.next=recovery.NoTime
+ return nil
+}
+func(q *Session) reschedulePortHop(now time.Duration){
+ if q.portHop.settings!=nil{q.portHop.next=addTime(now,q.portHop.settings.interval())}
+}
