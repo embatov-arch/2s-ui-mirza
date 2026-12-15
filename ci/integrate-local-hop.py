@@ -73,10 +73,8 @@ replace(p,'peer := netip.AddrPortFrom(q.s.peer.Addr(), h.settings.nextPort(q.s.p
  peer:=netip.AddrPortFrom(q.s.peer.Addr(),port)
  if h.socket!=nil{if e:=h.socket.prepare(q,peer);e!=nil{q.reschedulePortHop(now);return nil}}''')
 replace(p,'if e := q.BeginPortPath(peer, now); e != nil {','if e := q.BeginPortPath(peer, now); e != nil {\n if h.socket!=nil{h.socket.finish(q)}')
-p=T/'port_path_linux.go'
-replace(p,'\tq.reschedulePortHop(now)','\tif q.portHop.socket!=nil{q.portHop.socket.finish(q)}\n\tq.reschedulePortHop(now)')
 p=T/'session_linux.go'
-replace(p,'q.portPath.previous = netip.AddrPort{}','if q.portHop.socket!=nil{q.portHop.socket.dropPrevious(q)}\n q.portPath.previous = netip.AddrPort{}')
+replace(p,'q.portPath.previous = netip.AddrPort{}','q.dropPortResponses(q.portPath.previous)\n if q.portHop.socket!=nil{q.portHop.socket.dropPrevious(q)}\n q.portPath.previous = netip.AddrPort{}')
 replace(p,'\tat := q.idleDeadline()','\tat := q.idleDeadline()\n if q.portHop.socket!=nil&&q.portPath.previous.IsValid(){at=min(at,q.portPath.previousUntil)}')
 # The H2 adapter provides the original tracked socket and opens each new one
 # using the same configured dialer, never a direct net.ListenUDP bypass.

@@ -349,11 +349,13 @@ jobs:
           done
           ! grep -Eq -- '--- SKIP: TestMirzaPortPathSwitch' "$GITHUB_WORKSPACE/port-path-tests.log"
       - name: Authenticated port alias ACK and strict path validation regression
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
-          CGO_ENABLED=1 go test -race -ldflags=-checklinkname=0 mirzaquic/purego/transport -run '^(TestMirzaPortAliasACK|TestMirzaPortPathSwitch)$' -count=1 -v -timeout=90s 2>&1 | tee "$GITHUB_WORKSPACE/port-alias-ack-tests.log"
+          CGO_ENABLED=1 go test -race -ldflags=-checklinkname=0 mirzaquic/purego/transport -run '^(TestMirzaPortAliasACK|TestMirzaPortPathSwitch|TestMirzaPortMigrationModes|TestMirzaPortProbeHistory)$' -count=1 -v -timeout=90s 2>&1 | tee "$GITHUB_WORKSPACE/port-alias-ack-tests.log"
+          grep -F 'MIRZA_PORT_MIGRATION_MODES=PASS' "$GITHUB_WORKSPACE/port-alias-ack-tests.log"
+          grep -F 'MIRZA_PORT_PROBE_HISTORY=PASS' "$GITHUB_WORKSPACE/port-alias-ack-tests.log"
           grep -F 'MIRZA_PORT_ALIAS_ACK=PASS' "$GITHUB_WORKSPACE/port-alias-ack-tests.log"
           grep -F 'MIRZA_PORT_PATH_WRONG_SOURCE=PASS' "$GITHUB_WORKSPACE/port-alias-ack-tests.log"
           grep -F 'MIRZA_PORT_PATH_SWITCH=PASS' "$GITHUB_WORKSPACE/port-alias-ack-tests.log"
@@ -381,7 +383,7 @@ jobs:
           test "$(grep -c 'MIRZA_HY2_SOURCE_REBIND=PASS mode=' hy2-source-rebind.log)" = 3
           ! grep -Eq -- '--- SKIP: TestMirzaHysteria2OriginalClientRebind' hy2-source-rebind.log
       - name: Four-port native Hysteria2 local socket hopping and continuity
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
@@ -389,6 +391,14 @@ jobs:
           test "$(grep -c 'MIRZA_LOCAL_HOP=PASS server=' hy2-local-hop.log)" = 6
           test "$(grep -c 'MIRZA_HOP_TIMING hop=' hy2-local-hop.log)" = 24
           ! grep -Eq -- '--- SKIP: TestMirzaHysteria2LocalSocketHop' hy2-local-hop.log
+      - name: Repeat native port migration without race instrumentation
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
+        run: |
+          set -Eeuo pipefail
+          TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
+          CGO_ENABLED=1 go test -vet=off -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 ./core -run '^TestMirzaHysteria2LocalSocketHop$/^server-1-' -count=3 -v -timeout=5m 2>&1 | tee hy2-migration-repeat.log
+          test "$(grep -c 'MIRZA_LOCAL_HOP=PASS server=1' hy2-migration-repeat.log)" = 9
+          test "$(grep -c 'MIRZA_HOP_TIMING hop=' hy2-migration-repeat.log)" = 36
       - name: Dependency audit
         if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
         run: |
@@ -437,6 +447,7 @@ jobs:
             hy2-auto-hop-tests.log
             hy2-source-rebind.log
             hy2-local-hop.log
+            hy2-migration-repeat.log
             port-alias-ack-tests.log
             realm-tests.log
             realm-race-tests.log

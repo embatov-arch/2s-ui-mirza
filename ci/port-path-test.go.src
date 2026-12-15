@@ -228,3 +228,158 @@ func TestMirzaPortAliasACK(t *testing.T){
  if suppressed<2||c.q.portPath.candidate.IsValid(){t.Fatal("alias switched without the tested ACK-only exchange")}
  t.Log("MIRZA_PORT_ALIAS_ACK=PASS")
 }
+
+func TestMirzaPortProbeHistory(t *testing.T) {
+	var p portPathState
+	for i := 0; i < portProbeHistory+2; i++ {
+		p.recordProbe([8]byte{byte(i + 1)}, uint64(i+1), basePayload)
+	}
+	if !p.sent || p.probeCount != portProbeHistory {
+		t.Fatal("wrong probe metadata capacity")
+	}
+	if _, ok := p.matchProbe([]byte{1, 0, 0, 0, 0, 0, 0, 0}); ok {
+		t.Fatal("retired token accepted")
+	}
+	for i := 3; i <= portProbeHistory+2; i++ {
+		tok := [8]byte{byte(i)}
+		v, ok := p.matchProbe(tok[:])
+		if !ok || v.number != uint64(i) {
+			t.Fatal("lost outstanding token", i)
+		}
+	}
+	proof := portAliasACKProof{path: &p}
+	if !proof.covers(wire.AckFrame{Largest: 3, FirstRange: 0}) || proof.covers(wire.AckFrame{Largest: 2, FirstRange: 0}) {
+		t.Fatal("old-but-live ACK proof or retired proof failed")
+	}
+	p.resetProbes()
+	if p.sent || proof.covers(wire.AckFrame{Largest: 10, FirstRange: 0}) {
+		t.Fatal("stale proof after validation ended")
+	}
+	// Verify the server never changes ordinary TX on a probe-only or stale
+	// packet, even when return-routability was already confirmed.
+	_, srv, now := makeSessionPair(t, SessionCallbacks{}, SessionCallbacks{}, 0)
+	q := srv.q
+	q.serverPortRebind = true
+	old := q.s.peer
+	newPort := old.Port() + 1
+	if newPort == 0 {
+		newPort = 1
+	}
+	next := netip.AddrPortFrom(old.Addr(), newPort)
+	at := now()
+	if !q.observeRebind(next, at, 1200, recovery.Application, 3, 2) {
+		t.Fatal("new authenticated tuple rejected")
+	}
+	tok := [8]byte{99}
+	q.portPath.recordProbe(tok, 1, basePayload)
+	if e := q.handlePortFrame(next, wire.Frame{Type: wire.FramePathResponse, Data: tok[:]}, at); e != nil {
+		t.Fatal(e)
+	}
+	q.observePortPacket(next, recovery.Application, 3, false, at)
+	if q.s.peer != old {
+		t.Fatal("probe-only packet migrated server")
+	}
+	q.observePortPacket(old, recovery.Application, 5, true, at)
+	q.observePortPacket(next, recovery.Application, 4, true, at)
+	if q.s.peer != old {
+		t.Fatal("stale candidate migrated server")
+	}
+	q.observePortPacket(next, recovery.Application, 6, true, at)
+	if q.s.peer != next {
+		t.Fatal("validated newest non-probe failed to migrate server")
+	}
+	q.observePortPacket(old, recovery.Application, 5, true, at)
+	if q.s.peer != next {
+		t.Fatal("reordered previous packet rolled server back")
+	}
+	t.Log("MIRZA_PORT_PROBE_HISTORY=PASS")
+}
+
+func TestMirzaPortMigrationModes(t *testing.T) {
+	var data []byte
+	c, s, now := makeSessionPair(t, SessionCallbacks{}, SessionCallbacks{Data: func(_ uint64, b []byte) { data = append(data, b...) }}, 0)
+	alt, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { _ = alt.Close() })
+	batch, _, e := netbatch.New(alt, false, false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	mux := &portAliasFixture{io: [2]IO{s.s.e.io, batch}, wanted: 1}
+	s.s.e.io = mux
+	original := c.s.peer
+	alternate := alt.LocalAddr().(*net.UDPAddr).AddrPort()
+	dead, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { _ = dead.Close() })
+	unavailable := dead.LocalAddr().(*net.UDPAddr).AddrPort()
+	controller, driver := c.s.e.rec.Controller(), c.s.driver
+	wait := func(limit time.Duration, done func() bool) {
+		t.Helper()
+		end := time.Now().Add(limit)
+		for !done() && time.Now().Before(end) {
+			pumpSession(t, c, s, now)
+		}
+		if !done() {
+			t.Fatalf("migration timeout: current=%v candidate=%v fallback=%v", c.s.peer, c.q.portPath.candidate, c.q.portPath.fallback)
+		}
+	}
+	id, e := c.q.Open(false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	write := func(label string) {
+		t.Helper()
+		want := append(append([]byte(nil), data...), []byte(label)...)
+		if e := c.q.Write(id, []byte(label), false, nil); e != nil {
+			t.Fatal(e)
+		}
+		wait(2*time.Second, func() bool { return bytes.Equal(data, want) })
+	}
+	write("initial;")
+	if e := c.q.BeginPortPath(alternate, now()); e != nil {
+		t.Fatal(e)
+	}
+	if c.s.peer != original || c.q.portPath.immediate {
+		t.Fatal("planned path switched before validation")
+	}
+	wait(900*time.Millisecond, func() bool { return c.q.portPath.wrongSource > 0 })
+	write("old path still live;")
+	if c.s.peer != original {
+		t.Fatal("wrong-source response selected the path")
+	}
+	mux.allow = true
+	wait(4*time.Second, func() bool { return c.s.peer == alternate && !c.q.portPath.candidate.IsValid() })
+	write("planned success;")
+	mux.wanted = 0
+	if e := c.q.BeginImmediatePortPath(original, now()); e != nil {
+		t.Fatal(e)
+	}
+	if c.s.peer != original || !c.q.portPath.candidate.IsValid() || c.q.portPath.fallback != alternate {
+		t.Fatal("immediate path did not switch or lost fallback")
+	}
+	wait(4*time.Second, func() bool { return !c.q.portPath.candidate.IsValid() })
+	if c.s.peer != original {
+		t.Fatal("immediate validated path rolled back")
+	}
+	write("immediate success;")
+	if e := c.q.BeginImmediatePortPath(unavailable, now()); e != nil {
+		t.Fatal(e)
+	}
+	if c.s.peer != unavailable || c.q.portPath.fallback != original {
+		t.Fatal("unreachable immediate path did not retain fallback")
+	}
+	wait(5*time.Second, func() bool { return !c.q.portPath.candidate.IsValid() })
+	if c.s.peer != original {
+		t.Fatal("failed immediate path did not roll back")
+	}
+	write("fallback success;")
+	if c.s.e.rec.Controller() != controller || c.s.driver != driver || c.q.closed != nil {
+		t.Fatal("migration recreated session or controller")
+	}
+	t.Log("MIRZA_PORT_MIGRATION_MODES=PASS")
+}

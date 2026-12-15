@@ -17,9 +17,6 @@ replace(p,'\th.q = q','\tq.serverPortRebind=h.server&&h.cfg.AllowPeerPortRebind\
 p=T/'client_linux.go'
 replace(p,'\tif fixed := sh.batch.ConnectedPeer(); fixed.IsValid() {',''' if cfg.PortHopping!=nil && (sh.batch.ConnectedPeer().IsValid() || !cfg.PortHopping.has(peer.Port())) {return nil,recovery.ErrState}
  \tif fixed := sh.batch.ConnectedPeer(); fixed.IsValid() {''')
-p=T/'port_path_linux.go'
-replace(p,'func (q *Session) clearPortCandidate() {','func (q *Session) clearPortCandidate(now time.Duration) {\n q.reschedulePortHop(now)')
-replace(p,'q.clearPortCandidate()','q.clearPortCandidate(now)',2)
 p=T/'session_linux.go'
 replace(p,'type Session struct {','type Session struct {\n portHop automaticPortHop\n serverPortRebind bool')
 # Expire candidate even when the owner is waiting for socket writability.

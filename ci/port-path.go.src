@@ -2,9 +2,12 @@
 
 package transport
 
-// Experimental owner-only validation of an explicitly selected alternate
-// UDP port on the SAME IP. No automatic peer learning, new socket owner,
-// packet queue, congestion controller or independent timer.
+// Same-IP Hysteria2 port migration, adapted from ngtcp2's path-validation
+// state machine (ngtcp2_conn_initiate_migration, immediate_migration,
+// conn_write_path_challenge, conn_recv_path_response, ngtcp2_pv.c).
+// Reference: ngtcp2/ngtcp2 bd92498e0003c615f9ee05efa0582328e5ceebc1.
+// This is not arbitrary IP/CID migration: the existing Hysteria2 alias policy,
+// packet encoder, recovery, pacing, owner, and UDP batch remain in charge.
 import (
 	"crypto/rand"
 	"errors"
@@ -15,34 +18,96 @@ import (
 	"time"
 )
 
+// ngtcp2_pv.h: eight outstanding challenge records, two probes per round.
+// These are validation metadata, never a payload or transmit queue.
+const portProbeHistory = 8
+const portProbesPerRound = 2
+
+type portProbe struct {
+	token  [8]byte
+	number uint64
+	size   int
+}
 type portPathState struct {
- rebindCredit uint64
- rebindAddressVerified bool
- rebindProbeSize int
-	candidate, previous                  netip.AddrPort
-	token                                [8]byte
-	sent                                 bool
-	wrongSource, probeNumber             uint64
-	next, expires, period, previousUntil time.Duration
+	candidate, previous, fallback                          netip.AddrPort
+	immediate, announce                                    bool
+	sent                                                   bool
+	probes                                                 [portProbeHistory]portProbe
+	probeCount, probeIndex, roundSent, round               int
+	wrongSource                                            uint64
+	next, expires, period, previousUntil                   time.Duration
+	rebindCredit                                           uint64
+	rebindAddressVerified, rebindMTUVerified, rebindIntent bool
+	ackCandidate, probeCreditBlocked                       bool
+	lastNonProbe                                           uint64
+	haveNonProbe                                           bool
 }
 
-func (q *Session) clearPortCandidate() {
-	p := &q.portPath
- if q.serverPortRebind&&p.candidate.IsValid()&&p.candidate!=q.s.peer{q.dropPortResponses(p.candidate)}
-	p.rebindCredit=0
- p.rebindAddressVerified=false
- p.rebindProbeSize=0
- p.candidate = netip.AddrPort{}
-	p.token = [8]byte{}
+func (p *portPathState) resetProbes() {
 	p.sent = false
-	p.probeNumber = 0
-	p.next, p.expires, p.period = 0, 0, 0
+	p.probeCreditBlocked = false
+	p.probeCount, p.probeIndex, p.roundSent, p.round = 0, 0, 0, 0
+	clear(p.probes[:])
+}
+func (p *portPathState) recordProbe(token [8]byte, pn uint64, size int) {
+	p.probes[p.probeIndex] = portProbe{token: token, number: pn, size: size}
+	p.probeIndex = (p.probeIndex + 1) % len(p.probes)
+	p.probeCount = min(p.probeCount+1, len(p.probes))
+	p.sent = true
+}
+func (p *portPathState) matchProbe(data []byte) (portProbe, bool) {
+	if len(data) != 8 {
+		return portProbe{}, false
+	}
+	for i := 0; i < p.probeCount; i++ {
+		if p.probes[i].token == [8]byte(data) {
+			return p.probes[i], true
+		}
+	}
+	return portProbe{}, false
+}
+func (p *portPathState) start(peer netip.AddrPort, now, period time.Duration) {
+	p.candidate, p.period, p.next = peer, period, now
+	p.expires = addTime(addTime(addTime(now, period), period), period)
+	p.resetProbes()
 }
 
-// BeginPortPath is intentionally not called by any production configuration
-// yet. The caller must own the session and use unconnected UDP I/O capable of
-// sending to both ports. General local-address/CID migration is a later step.
+// On expiry an immediate migration rolls back to its retained live socket.
+// Planned migration never changed the sending path in the first place.
+func (q *Session) clearPortCandidate(now time.Duration) {
+	p := &q.portPath
+	if p.immediate && p.fallback.IsValid() {
+		q.s.peer = p.fallback
+		p.announce = true
+	}
+	if p.candidate.IsValid() && p.candidate != q.s.peer {
+		q.dropPortResponses(p.candidate)
+	}
+	p.candidate, p.fallback = netip.AddrPort{}, netip.AddrPort{}
+	p.immediate = false
+	p.rebindCredit = 0
+	p.ackCandidate = false
+	p.rebindAddressVerified, p.rebindMTUVerified, p.rebindIntent = false, false, false
+	p.resetProbes()
+	p.next, p.expires, p.period = 0, 0, 0
+	if q.portHop.socket != nil {
+		q.portHop.socket.finish(q)
+	}
+	q.reschedulePortHop(now)
+}
+
+// BeginPortPath is planned migration: keep all ordinary sends on the old path
+// until a challenge response (or the explicit Hysteria2 alias proof) succeeds.
 func (q *Session) BeginPortPath(peer netip.AddrPort, now time.Duration) error {
+	return q.beginPortPath(peer, now, false)
+}
+
+// BeginImmediatePortPath is an explicit owner operation, not a second scheduler.
+// The previous working socket stays open until validation succeeds or rolls back.
+func (q *Session) BeginImmediatePortPath(peer netip.AddrPort, now time.Duration) error {
+	return q.beginPortPath(peer, now, true)
+}
+func (q *Session) beginPortPath(peer netip.AddrPort, now time.Duration, immediate bool) error {
 	if e := q.check(now); e != nil {
 		return e
 	}
@@ -51,37 +116,51 @@ func (q *Session) BeginPortPath(peer netip.AddrPort, now time.Duration) error {
 	if q.server || !peer.IsValid() || peer.Port() == 0 || peer == current || peer.Addr() != current.Addr().Unmap() || q.portPath.candidate.IsValid() {
 		return recovery.ErrState
 	}
-	// Initial PTO on an unmeasured path is about one second (RFC 9002).
+	// The automatic owner can already have opened the candidate. Explicit
+	// immediate migration uses that same opener when a local hop is configured.
+	if h := q.portHop.socket; h != nil {
+		if h.candidate == nil {
+			if e := h.prepare(q, peer); e != nil {
+				return e
+			}
+		} else if h.candidate.peer != peer {
+			return recovery.ErrState
+		}
+	}
+	// Preserve the RFC 9002 initial PTO floor already used by this transport.
 	period := max(time.Second, q.s.e.rec.RTT.PTO(q.s.e.rec.MaxAckDelay))
 	p := &q.portPath
-	p.candidate, p.period, p.next = peer, period, now
-	p.expires = addTime(addTime(addTime(now, period), period), period)
+	p.start(peer, now, period)
+	p.immediate = immediate
+	p.announce = false
+	if immediate {
+		p.fallback = current
+		q.s.peer = peer
+	}
 	return nil
 }
-
 func (q *Session) acceptPortPeer(peer netip.AddrPort, now time.Duration) bool {
 	if peer == q.s.peer {
 		return true
 	}
 	p := &q.portPath
-	return p.sent && peer == p.candidate && now < p.expires || p.previous.IsValid() && peer == p.previous && now < p.previousUntil || q.canConsiderRebind(peer,now)
+	return p.sent && peer == p.candidate && now < p.expires || p.immediate && peer == p.fallback && now < p.expires || p.previous.IsValid() && peer == p.previous && now < p.previousUntil || q.canConsiderRebind(peer, now)
 }
 
-// PATH_* is encoded directly into the original ciphertext slab. The same
-// Engine commits packet numbers, bytes-in-flight and pacing. A 1200-byte
-// datagram verifies the minimum QUIC MTU on the candidate path.
 func (s *Sender) sendPortFrame(now time.Duration, peer netip.AddrPort, f wire.Frame) (SendResult, error) {
- return s.sendPortFrameAt(now,peer,f,basePayload)
+	return s.sendPortFrameAt(now, peer, f, basePayload)
 }
-func (s *Sender) sendPortFrameAt(now time.Duration, peer netip.AddrPort, f wire.Frame, size int) (SendResult,error){
- return s.sendPortFrameWithPing(now,peer,f,size,false)
+func (s *Sender) sendPortFrameAt(now time.Duration, peer netip.AddrPort, f wire.Frame, size int) (SendResult, error) {
+	return s.sendPortFrameWithPing(now, peer, f, size, false, false)
 }
-func (s *Sender) sendPortFrameWithPing(now time.Duration, peer netip.AddrPort, f wire.Frame, size int, ping bool) (SendResult,error){
+func (s *Sender) sendPortFrameWithPing(now time.Duration, peer netip.AddrPort, f wire.Frame, size int, ping, pto bool) (SendResult, error) {
 	if s.mtu < basePayload {
 		return SendResult{}, wire.ErrInvalid
 	}
-	if blocked := s.batchBlocked(now, 0, uint64(size)); blocked != NotBlocked {
-		return SendResult{Blocked: blocked}, nil
+	if !pto {
+		if blocked := s.batchBlocked(now, 0, uint64(size)); blocked != NotBlocked {
+			return SendResult{Blocked: blocked}, nil
+		}
 	}
 	pn, ok := s.e.NextNumber(recovery.Application)
 	if !ok {
@@ -91,44 +170,89 @@ func (s *Sender) sendPortFrameWithPing(now time.Duration, peer netip.AddrPort, f
 	if e != nil {
 		return SendResult{}, e
 	}
- if ping{
-  b,e=wire.AppendFrame(b,wire.Frame{Type:wire.FramePing})
-  if e!=nil{return SendResult{},e}
- }
+	if ping {
+		b, e = wire.AppendFrame(b, wire.Frame{Type: wire.FramePing})
+		if e != nil {
+			return SendResult{}, e
+		}
+	}
 	d, e := s.packetAt(recovery.Application, pn, s.slab[:s.mtu:s.mtu], f, b, size, true)
 	if e != nil {
 		return SendResult{}, e
 	}
 	d.UDP.Peer = peer
 	d.Meta.AckEliciting, d.Meta.InFlight = true, true
+	// Only the existing expired recovery PTO grants a probe exception. Normal
+	// validation does not bypass pacing or congestion control.
+	if pto {
+		return s.e.SendProbe(now, []Datagram{d})
+	}
 	return s.e.Send(now, []Datagram{d})
 }
-
-func (q *Session) probePortPath(now time.Duration) (SendResult, error) {
+func portPathUnavailable(e error) bool {
+	return errors.Is(e, syscall.EHOSTUNREACH) || errors.Is(e, syscall.ENETUNREACH) || errors.Is(e, syscall.ECONNREFUSED) || errors.Is(e, syscall.EMSGSIZE) || errors.Is(e, syscall.EADDRNOTAVAIL)
+}
+func (q *Session) portProbeSize() int {
 	p := &q.portPath
+	if q.serverPortRebind && !p.rebindAddressVerified && p.rebindCredit < basePayload {
+		return q.s.plannedSize(recovery.Application, 9)
+	}
+	return basePayload
+}
+func (q *Session) probePortPath(now time.Duration, pto bool) (SendResult, error) {
+	p := &q.portPath
+	if !p.candidate.IsValid() || p.rebindMTUVerified || now < p.next {
+		return SendResult{}, nil
+	}
 	var token [8]byte
 	if _, e := rand.Read(token[:]); e != nil {
 		return SendResult{}, e
 	}
 	pn, ok := q.s.e.NextNumber(recovery.Application)
- if !ok {return SendResult{},wire.ErrInvalid}
- size:=basePayload
- if q.serverPortRebind&&!p.rebindAddressVerified&&p.rebindCredit<uint64(size){
-  size=q.s.plannedSize(recovery.Application,9)
-  if p.rebindCredit<uint64(size){p.next=p.expires;return SendResult{},nil}
- }
- out,e:=q.s.sendPortFrameWithPing(now,p.candidate,wire.Frame{Type:wire.FramePathChallenge,Data:token[:]},size,q.portHop.socket!=nil)
-	if out.Accepted == 1 {
-		p.token, p.sent, p.next = token, true, addTime(now, p.period)
-		p.probeNumber = pn
-  if q.serverPortRebind {
-   p.rebindProbeSize=size
-   if !p.rebindAddressVerified{p.rebindCredit-=uint64(size)}
-  }
+	if !ok {
+		return SendResult{}, wire.ErrInvalid
 	}
-	// An unreachable alternate must not close the working session.
-	if errors.Is(e, syscall.EHOSTUNREACH) || errors.Is(e, syscall.ENETUNREACH) || errors.Is(e, syscall.ECONNREFUSED) || errors.Is(e, syscall.EMSGSIZE) || errors.Is(e, syscall.EADDRNOTAVAIL) {
-		q.clearPortCandidate()
+	size := basePayload
+	limited := q.serverPortRebind && !p.rebindAddressVerified
+	if limited && p.rebindCredit < uint64(size) {
+		size = q.s.plannedSize(recovery.Application, 9)
+		if p.rebindCredit < uint64(size) {
+			p.next = p.expires
+			p.probeCreditBlocked = true
+			return SendResult{}, nil
+		}
+	}
+	// Planned probes contain only PATH_CHALLENGE/PADDING; the new path must not
+	// attract ordinary server traffic until the client has chosen it. Immediate
+	// migration deliberately adds a non-probing PING.
+	out, e := q.s.sendPortFrameWithPing(now, p.candidate, wire.Frame{Type: wire.FramePathChallenge, Data: token[:]}, size, p.immediate, pto)
+	if out.Accepted == 1 {
+		first := !p.sent
+		p.probeCreditBlocked = false
+		p.recordProbe(token, pn, size)
+		if first {
+			p.expires = addTime(addTime(addTime(now, p.period), p.period), p.period)
+		}
+		if limited {
+			p.rebindCredit -= uint64(size)
+		}
+		p.roundSent++
+		if p.roundSent < portProbesPerRound {
+			p.next = now
+		} else {
+			p.next = addTime(now, p.period)
+			// With three initial PTOs, normally only the first two rounds fit.
+			// Keep old tokens live until the whole validation finishes.
+			if p.round > 0 {
+				p.next = addTime(p.next, p.period)
+			}
+			p.round++
+			p.roundSent = 0
+			p.next = min(p.next, p.expires)
+		}
+	}
+	if portPathUnavailable(e) {
+		q.clearPortCandidate(now)
 		return SendResult{}, nil
 	}
 	return out, e
@@ -138,77 +262,261 @@ func (q *Session) handlePortFrame(peer netip.AddrPort, f wire.Frame, now time.Du
 	if len(f.Data) != 8 {
 		return ErrProtocol
 	}
+	p := &q.portPath
 	switch f.Type {
 	case wire.FramePathChallenge:
-  size:=basePayload
-  p:=&q.portPath
-  limited:=q.serverPortRebind&&peer==p.candidate&&!p.rebindAddressVerified
-  if limited&&p.rebindCredit<uint64(size){size=q.s.plannedSize(recovery.Application,9)}
-  if limited&&p.rebindCredit<uint64(size){return nil}
-  if e:=q.s.queuePortResponseAt(peer,f.Data,size);e!=nil{return e}
-  if limited{p.rebindCredit-=uint64(size)}
-  return nil
+		size := basePayload
+		limited := q.serverPortRebind && peer == p.candidate && !p.rebindAddressVerified
+		if limited && p.rebindCredit < uint64(size) {
+			size = q.s.plannedSize(recovery.Application, 9)
+		}
+		if limited && p.rebindCredit < uint64(size) {
+			return nil
+		}
+		if e := q.s.queuePortResponseAt(peer, f.Data, size); e != nil {
+			return e
+		}
+		if limited {
+			p.rebindCredit -= uint64(size)
+		} // reserve before queueing another response
+		return nil
 	case wire.FramePathResponse:
-		p := &q.portPath
-		if p.sent && now < p.expires && [8]byte(f.Data) == p.token {
-			if peer != p.candidate {
-				p.wrongSource++
+		probe, ok := p.matchProbe(f.Data)
+		if !p.sent || now >= p.expires || !ok {
+			return nil
+		}
+		if peer != p.candidate {
+			p.wrongSource++
+			return nil
+		}
+		if q.serverPortRebind {
+			p.rebindAddressVerified = true
+			if probe.size < basePayload {
+				// Return-routability alone did not prove the minimum QUIC MTU.
+				if !p.rebindMTUVerified {
+					p.resetProbes()
+					p.next = now
+					p.expires = addTime(addTime(addTime(now, p.period), p.period), p.period)
+				}
 				return nil
 			}
-			// Only a matching authenticated response from the chosen port commits.
-			// Preserve the original recovery, packet numbers, streams and keys.
-			if q.serverPortRebind&&p.rebindProbeSize<basePayload {
-    // Address validated by an unpadded probe. Validate 1200-byte MTU before
-    // committing; the address is no longer subject to amplification limit.
-    p.rebindAddressVerified=true;p.sent=false;p.next=now
-    p.expires=addTime(addTime(addTime(now,p.period),p.period),p.period)
-    return nil
-   }
-   q.commitPortPath(now)
-  }
+			p.rebindMTUVerified = true
+			p.next = p.expires
+			// Commit only after the authenticated packet's non-probing information
+			// has also been processed (see observePortPacket).
+			return nil
+		}
+		q.commitPortPath(now)
 		return nil
 	}
 	return ErrProtocol
 }
 
-// A configured same-IP Hysteria2 port alias can be a redirection to the
-// identical server socket. Some legacy servers ACK PATH_CHALLENGE on that
-// unchanged client tuple but omit PATH_RESPONSE. Accept the authenticated
-// ACK of the exact accepted probe from that exact configured port as alias
-// reachability, not as general QUIC address migration or PATH_RESPONSE.
-type portAliasACKProof struct { number uint64; matched bool }
-func portAliasACKCovers(a wire.AckFrame, pn uint64) bool {
- it:=a.Iterator();found:=false
- for {r,ok,e:=it.Next();if e!=nil{return false};if !ok{return found};if r.Smallest<=pn&&pn<=r.Largest{found=true}}
-}
-func(q *Session) commitPortPath(now time.Duration){
- p:=&q.portPath
- p.previous=q.s.peer
- p.previousUntil=addTime(now,p.period)
- q.s.peer=p.candidate
- q.clearPortCandidate()
+// The pre-existing Hysteria2-specific ACK proof is NOT general QUIC migration.
+// Some original servers see the same upstream tuple through a port alias and
+// omit PATH_RESPONSE. Only an authenticated ACK of an exact sent challenge,
+// received on that configured alias, can be accepted by the client.
+type portAliasACKProof struct {
+	path    *portPathState
+	matched bool
 }
 
-func(q *Session) canConsiderRebind(peer netip.AddrPort,now time.Duration)bool{
- if !q.serverPortRebind||!q.server||!peer.IsValid()||peer.Port()==0||peer.Addr().Unmap()!=q.s.peer.Addr().Unmap(){return false}
- p:=&q.portPath
- if p.candidate.IsValid()&&now<p.expires{return peer==p.candidate}
- return true
+func portAliasACKCovers(a wire.AckFrame, pn uint64) bool {
+	it := a.Iterator()
+	found := false
+	for {
+		r, ok, e := it.Next()
+		if e != nil {
+			return false
+		}
+		if !ok {
+			return found
+		}
+		if r.Smallest <= pn && pn <= r.Largest {
+			found = true
+		}
+	}
 }
-func(q *Session) observeRebind(peer netip.AddrPort,now time.Duration,n uint64,sp recovery.Space,pn uint64,largest int64)bool{
- if sp!=recovery.Application||!q.canConsiderRebind(peer,now){return false}
- p:=&q.portPath
- if !p.candidate.IsValid(){
-  // Delayed or reordered authenticated packets cannot discover a new path.
-  if int64(pn)<=largest{return false}
-  period:=max(time.Second,q.s.e.rec.RTT.PTO(q.s.e.rec.MaxAckDelay))
-  p.candidate,p.period,p.next=peer,period,now
-  p.expires=addTime(addTime(addTime(now,period),period),period)
- }
- if p.candidate!=peer{return false}
- // Count only authenticated datagrams. Until address verification, limit
- // total candidate sends to three times received QUIC bytes.
- p.rebindCredit+=min(3*n,^uint64(0)-p.rebindCredit)
- if !p.sent&&p.next==p.expires{p.next=now}
- return true
+func (a *portAliasACKProof) covers(ack wire.AckFrame) bool {
+	if a.path == nil {
+		return false
+	}
+	for i := 0; i < a.path.probeCount; i++ {
+		if portAliasACKCovers(ack, a.path.probes[i].number) {
+			return true
+		}
+	}
+	return false
+}
+func (q *Session) commitPortPath(now time.Duration) {
+	p := &q.portPath
+	old := q.s.peer
+	if p.immediate {
+		old = p.fallback
+	}
+	p.previous, p.previousUntil = old, addTime(now, p.period)
+	// The local owner keeps the last working socket until the next scheduled hop,
+	// as in the original Hysteria2 socket lifecycle.
+	if q.portHop.socket != nil {
+		p.previousUntil = max(p.previousUntil, q.portHop.next)
+	}
+	q.s.peer = p.candidate
+	p.immediate = false
+	q.clearPortCandidate(now)
+	if !q.server && q.portHop.socket != nil {
+		p.announce = true
+	}
+}
+func (q *Session) canConsiderRebind(peer netip.AddrPort, now time.Duration) bool {
+	return q.serverPortRebind && q.server && peer.IsValid() && peer.Port() != 0 && peer.Addr().Unmap() == q.s.peer.Addr().Unmap()
+}
+func (q *Session) observeRebind(peer netip.AddrPort, now time.Duration, n uint64, sp recovery.Space, pn uint64, largest int64) bool {
+	if sp != recovery.Application || !q.canConsiderRebind(peer, now) {
+		return false
+	}
+	p := &q.portPath
+	if p.candidate.IsValid() && p.candidate != peer {
+		if int64(pn) <= largest {
+			return false
+		}
+		q.clearPortCandidate(now)
+	}
+	if !p.candidate.IsValid() {
+		// Authenticated probing packets may arrive out of order relative to traffic
+		// on the old path. They may validate a path, but never select it by themselves.
+		period := max(time.Second, q.s.e.rec.RTT.PTO(q.s.e.rec.MaxAckDelay))
+		p.start(peer, now, period)
+	}
+	p.rebindCredit += min(3*n, ^uint64(0)-p.rebindCredit)
+	if !p.rebindMTUVerified && p.probeCreditBlocked {
+		p.probeCreditBlocked = false
+		p.next = now
+	}
+	return true
+}
+
+// RFC 9000 / ngtcp2: only a newest authenticated non-probing packet indicates
+// an actual migration. A probe alone must not steal the active send path.
+// This port-only adaptation keeps the server's ordinary sends on the old
+// validated tuple until return-routability and the 1200-byte path are proved.
+func (q *Session) observePortPacket(peer netip.AddrPort, sp recovery.Space, pn uint64, nonProbing bool, now time.Duration) {
+	if !q.serverPortRebind || sp != recovery.Application {
+		return
+	}
+	p := &q.portPath
+	if peer == p.candidate {
+		p.ackCandidate = true
+	} else if peer == q.s.peer {
+		p.ackCandidate = false
+	}
+	if nonProbing && (!p.haveNonProbe || pn > p.lastNonProbe) {
+		p.haveNonProbe, p.lastNonProbe = true, pn
+		p.rebindIntent = peer == p.candidate
+		// A recent, already validated previous tuple is a legitimate fallback.
+		// A reordered lower-numbered packet cannot cause this switch.
+		if peer == p.previous && now < p.previousUntil && peer != q.s.peer {
+			q.clearPortCandidate(now)
+			old := q.s.peer
+			q.s.peer = peer
+			p.previous = old
+			p.previousUntil = addTime(now, max(time.Second, q.s.e.rec.RTT.PTO(q.s.e.rec.MaxAckDelay)))
+			return
+		}
+	}
+	if p.candidate.IsValid() && p.rebindMTUVerified && p.rebindIntent {
+		q.commitPortPath(now)
+	}
+}
+
+// ACKs for candidate packets must be able to reach the candidate, rather than
+// getting stuck behind the old address. Use the existing ACK tracker, encoder,
+// recovery ledger and per-path amplification credit. No duplicate ACK state.
+func (q *Session) flushCandidateACK(now time.Duration) (SendResult, error) {
+	p := &q.portPath
+	s := q.s
+	if !q.serverPortRebind || !p.candidate.IsValid() || !p.ackCandidate {
+		return SendResult{}, nil
+	}
+	a := s.r.Tracker(recovery.Application)
+	if a == nil || s.keys(recovery.Application) == nil || a.Deadline() > now {
+		return SendResult{}, nil
+	}
+	pn, ok := s.e.NextNumber(recovery.Application)
+	if !ok {
+		return SendResult{}, wire.ErrInvalid
+	}
+	b, tok, e := a.AppendACK(s.ackScratch[:0], now, s.maxPlain(recovery.Application), false, true)
+	if e != nil || len(b) == 0 {
+		return SendResult{}, e
+	}
+	limited := !p.rebindAddressVerified
+	if limited && uint64(s.plannedSize(recovery.Application, len(b))) > p.rebindCredit {
+		return SendResult{}, nil
+	}
+	d, e := s.packet(recovery.Application, pn, s.slab[:s.mtu:s.mtu], wire.Frame{}, b)
+	if e != nil {
+		return SendResult{}, e
+	}
+	d.UDP.Peer = p.candidate
+	out, e := s.e.Send(now, []Datagram{d})
+	if out.Accepted == 1 {
+		if limited {
+			p.rebindCredit -= uint64(len(d.UDP.Data))
+		}
+		if a.Commit(tok) && s.driver != nil && s.driver.ApplicationKeys() != nil {
+			s.driver.ApplicationKeys().AckSent(uint64(a.Largest()))
+		}
+	}
+	if portPathUnavailable(e) {
+		q.clearPortCandidate(now)
+		return SendResult{}, nil
+	}
+	return out, e
+}
+
+// Path responses have priority over new challenges, as in ngtcp2. A blocked
+// path frame must not prevent the existing sender from emitting ordinary ACKs.
+// pto is true only when the existing recovery timer has expired.
+func (q *Session) flushPortMigration(now time.Duration, pto bool) (SendResult, error) {
+	p := &q.portPath
+	s := q.s
+	if !q.serverPortRebind && !p.candidate.IsValid() && !p.previous.IsValid() && !p.announce {
+		return SendResult{}, nil
+	}
+	var key controlKey
+	var response controlFrame
+	found := false
+	for k, c := range s.controls {
+		if c.pending && c.frame.Type == wire.FramePathResponse && (!found || c.generation < response.generation) {
+			key, response, found = k, c, true
+		}
+	}
+	if found {
+		out, e := s.flushControl(now, key, response, pto)
+		if portPathUnavailable(e) && response.pathPeer != q.s.peer {
+			delete(s.controls, key)
+			return SendResult{}, nil
+		}
+		if out.Accepted > 0 || e != nil || out.Blocked == SocketBackpressure {
+			return out, e
+		}
+	}
+	if p.candidate.IsValid() && !p.rebindMTUVerified && now >= p.next {
+		out, e := q.probePortPath(now, pto)
+		if out.Accepted > 0 || e != nil || out.Blocked == SocketBackpressure {
+			return out, e
+		}
+	}
+	if p.announce {
+		// A planned client has now validated and switched the socket. The PING
+		// tells a Hysteria2 peer that ordinary traffic has selected the new path.
+		out, e := s.sendPortFrameWithPing(now, q.s.peer, wire.Frame{Type: wire.FramePing}, basePayload, false, pto)
+		if out.Accepted == 1 {
+			p.announce = false
+		}
+		if out.Accepted > 0 || e != nil || out.Blocked == SocketBackpressure {
+			return out, e
+		}
+	}
+	return SendResult{}, nil
 }
