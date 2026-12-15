@@ -52,7 +52,7 @@ replace(p,'''var peer *mirzaquic.NativePeer
  if e!=nil{return nil,e};return control.Peer,nil
 }
 func DialTunnelClient(setup,life context.Context,raw net.Conn,cfg transport.EstablishSettings)(*Control,error){
- return dialH3Control(setup,life,raw,cfg,nil,nil,nil,true)
+ return dialH3Control(setup,life,raw,cfg,nil,nil,nil,nil,true)
 }
 func dialH3Control(setup,life context.Context,raw net.Conn,cfg transport.EstablishSettings,salamander []byte,init func(*mirzaquic.NativePeer),datagram func([]byte),closed func(error),tunnels bool)(*Control,error){
  var peer *mirzaquic.NativePeer
