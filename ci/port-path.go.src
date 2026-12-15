@@ -19,7 +19,7 @@ type portPathState struct {
 	candidate, previous                  netip.AddrPort
 	token                                [8]byte
 	sent                                 bool
-	wrongSource                          uint64
+	wrongSource, probeNumber             uint64
 	next, expires, period, previousUntil time.Duration
 }
 
@@ -28,6 +28,7 @@ func (q *Session) clearPortCandidate() {
 	p.candidate = netip.AddrPort{}
 	p.token = [8]byte{}
 	p.sent = false
+	p.probeNumber = 0
 	p.next, p.expires, p.period = 0, 0, 0
 }
 
@@ -92,9 +93,12 @@ func (q *Session) probePortPath(now time.Duration) (SendResult, error) {
 	if _, e := rand.Read(token[:]); e != nil {
 		return SendResult{}, e
 	}
-	out, e := q.s.sendPortFrame(now, p.candidate, wire.Frame{Type: wire.FramePathChallenge, Data: token[:]})
+	pn, ok := q.s.e.NextNumber(recovery.Application)
+ if !ok {return SendResult{},wire.ErrInvalid}
+ out, e := q.s.sendPortFrame(now, p.candidate, wire.Frame{Type: wire.FramePathChallenge, Data: token[:]})
 	if out.Accepted == 1 {
 		p.token, p.sent, p.next = token, true, addTime(now, p.period)
+		p.probeNumber = pn
 	}
 	// An unreachable alternate must not close the working session.
 	if errors.Is(e, syscall.EHOSTUNREACH) || errors.Is(e, syscall.ENETUNREACH) || errors.Is(e, syscall.ECONNREFUSED) || errors.Is(e, syscall.EMSGSIZE) || errors.Is(e, syscall.EADDRNOTAVAIL) {
@@ -120,12 +124,27 @@ func (q *Session) handlePortFrame(peer netip.AddrPort, f wire.Frame, now time.Du
 			}
 			// Only a matching authenticated response from the chosen port commits.
 			// Preserve the original recovery, packet numbers, streams and keys.
-			p.previous = q.s.peer
-			p.previousUntil = addTime(now, p.period)
-			q.s.peer = p.candidate
-			q.clearPortCandidate()
+			q.commitPortPath(now)
 		}
 		return nil
 	}
 	return ErrProtocol
+}
+
+// A configured same-IP Hysteria2 port alias can be a redirection to the
+// identical server socket. Some legacy servers ACK PATH_CHALLENGE on that
+// unchanged client tuple but omit PATH_RESPONSE. Accept the authenticated
+// ACK of the exact accepted probe from that exact configured port as alias
+// reachability, not as general QUIC address migration or PATH_RESPONSE.
+type portAliasACKProof struct { number uint64; matched bool }
+func portAliasACKCovers(a wire.AckFrame, pn uint64) bool {
+ it:=a.Iterator();found:=false
+ for {r,ok,e:=it.Next();if e!=nil{return false};if !ok{return found};if r.Smallest<=pn&&pn<=r.Largest{found=true}}
+}
+func(q *Session) commitPortPath(now time.Duration){
+ p:=&q.portPath
+ p.previous=q.s.peer
+ p.previousUntil=addTime(now,p.period)
+ q.s.peer=p.candidate
+ q.clearPortCandidate()
 }

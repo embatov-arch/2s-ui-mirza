@@ -40,9 +40,9 @@ func(s *Sender) queuePortResponse(peer netip.AddrPort,token []byte)error{
 p=T/'receive_linux.go'
 a='func (r *Receiver) datagramECN(data []byte, ecn uint8, now time.Duration, confirmed, validated bool, notify recovery.Notify, handle FrameHandler) (int, error) {'
 replace(p,a,a+'''
- return r.datagramECNPort(data,ecn,now,confirmed,validated,notify,handle,nil)
+ return r.datagramECNPort(data,ecn,now,confirmed,validated,notify,handle,nil,nil)
 }
-func (r *Receiver) datagramECNPort(data []byte, ecn uint8, now time.Duration, confirmed, validated bool, notify recovery.Notify, handle FrameHandler, token *[8]byte) (int,error) {''')
+func (r *Receiver) datagramECNPort(data []byte, ecn uint8, now time.Duration, confirmed, validated bool, notify recovery.Notify, handle FrameHandler, token *[8]byte, aliasACK *portAliasACKProof) (int,error) {''')
 replace(p,'\t\tif r.onAuthenticated != nil {','''  if token!=nil {
    if sp!=recovery.Application{continue}
    onlyProbe,matched,valid:=true,false,true
@@ -50,7 +50,9 @@ replace(p,'\t\tif r.onAuthenticated != nil {','''  if token!=nil {
     f,n,e:=wire.ParseFrame(p)
     if e!=nil||n<=0||!r.legal(sp,f,n){valid=false;break}
     switch f.Type{
-    case wire.FramePadding,wire.FrameAck,wire.FrameAckECN,wire.FramePathChallenge:
+    case wire.FramePadding,wire.FramePathChallenge:
+     case wire.FrameAck,wire.FrameAckECN:
+      if aliasACK!=nil&&portAliasACKCovers(f.Ack,aliasACK.number){matched=true}
     case wire.FramePathResponse:
      if len(f.Data)==8&&[8]byte(f.Data)==*token{matched=true}
     default:onlyProbe=false
@@ -60,6 +62,9 @@ replace(p,'\t\tif r.onAuthenticated != nil {','''  if token!=nil {
    if !valid||(!onlyProbe&&!matched){continue}
   }
 \t\tif r.onAuthenticated != nil {''')
+# Mark the ACK proof only AFTER the normal authenticated ACK/recovery check.
+replace(p,'\t\t\tcase f.Type == wire.FrameCrypto && r.driver != nil:', '''    if e==nil&&aliasACK!=nil&&sp==recovery.Application&&portAliasACKCovers(f.Ack,aliasACK.number){aliasACK.matched=true}
+\t\t\tcase f.Type == wire.FrameCrypto && r.driver != nil:''')
 # Preserve the old single-peer fast path, extend only when an explicit
 # candidate or a recently validated previous port exists.
 p=T/'session_linux.go'
@@ -78,11 +83,19 @@ replace(p,'''\tif p.Peer != q.s.peer {
 \t}
 \tn, e := q.s.r.datagramECN(p.Data, p.ECN, now, true, true, q.s.Notify, q.Handle)''',''' if !q.acceptPortPeer(p.Peer,now){return 0,nil}
  var token *[8]byte
- if q.portPath.sent&&p.Peer==q.portPath.candidate{token=&q.portPath.token}
+ var aliasACK *portAliasACKProof
+ var proof portAliasACKProof
+ if q.portPath.sent&&p.Peer==q.portPath.candidate{
+  token=&q.portPath.token
+  if q.portHop.settings!=nil&&q.portHop.settings.has(p.Peer.Port()){
+   proof.number=q.portPath.probeNumber;aliasACK=&proof
+  }
+ }
  n,e:=q.s.r.datagramECNPort(p.Data,p.ECN,now,true,true,q.s.Notify,func(sp recovery.Space,f wire.Frame)error{
   if sp==recovery.Application&&(f.Type==wire.FramePathChallenge||f.Type==wire.FramePathResponse){return q.handlePortFrame(p.Peer,f,now)}
   return q.Handle(sp,f)
- },token)''')
+ },token,aliasACK)
+ if e==nil&&n>0&&aliasACK!=nil&&aliasACK.matched&&q.portPath.sent&&q.portPath.candidate==p.Peer&&now<q.portPath.expires{q.commitPortPath(now)}''')
 a='func (q *Session) Flush(now time.Duration) (SendResult, error) {'
 replace(p,a,a+'''
  if q.portPath.candidate.IsValid()&&now>=q.portPath.expires{q.clearPortCandidate()}

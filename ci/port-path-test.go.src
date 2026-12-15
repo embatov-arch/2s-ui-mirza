@@ -7,6 +7,7 @@ import (
 	"errors"
 	"mirzaquic/purego/netbatch"
 	"mirzaquic/purego/recovery"
+ "mirzaquic/purego/wire"
 	"net"
 	"net/netip"
 	"syscall"
@@ -194,4 +195,36 @@ func TestMirzaPortPathSwitch(t *testing.T) {
 		t.Fatal("session restarted")
 	}
 	t.Log("MIRZA_PORT_PATH_FALLBACK=PASS")
+}
+
+func TestMirzaPortAliasACK(t *testing.T){
+ a:=wire.AckFrame{Largest:12,FirstRange:1,RangeCount:1,Ranges:[]byte{2,1}}
+ if !portAliasACKCovers(a,6)||!portAliasACKCovers(a,12)||portAliasACKCovers(a,10)||portAliasACKCovers(a,13){t.Fatal("wrong ACK range matching")}
+ c,s,now:=makeSessionPair(t,SessionCallbacks{},SessionCallbacks{},0)
+ alt,e:=net.ListenUDP("udp4",&net.UDPAddr{IP:net.IPv4(127,0,0,1)});if e!=nil{t.Fatal(e)};t.Cleanup(func(){_ = alt.Close()})
+ batch,_,e:=netbatch.New(alt,false,false);if e!=nil{t.Fatal(e)}
+ mux:=&portAliasFixture{io:[2]IO{s.s.e.io,batch},wanted:1};s.s.e.io=mux
+ original:=c.s.peer;alternate:=alt.LocalAddr().(*net.UDPAddr).AddrPort()
+ h,e:=NewPortHopSettings([]uint16{original.Port(),alternate.Port()},5*time.Second,5*time.Second);if e!=nil{t.Fatal(e)}
+ c.q.startPortHopping(h,now())
+ if e=c.q.BeginPortPath(alternate,now());e!=nil{t.Fatal(e)}
+ suppressed:=0
+ pump:=func(){
+  t.Helper()
+  if _,e:=c.q.Receive(now());e!=nil&&!wouldBlock(e){t.Fatal(e)}
+  if _,e:=c.q.Flush(now());e!=nil&&!wouldBlock(e){t.Fatal(e)}
+  if _,e:=s.q.Receive(now());e!=nil&&!wouldBlock(e){t.Fatal(e)}
+  for key,f:=range s.s.controls{if f.frame.Type==wire.FramePathResponse{delete(s.s.controls,key);suppressed++}}
+  if _,e:=s.q.Flush(now());e!=nil&&!wouldBlock(e){t.Fatal(e)}
+  time.Sleep(time.Millisecond)
+ }
+ wait:=func(limit time.Duration,done func()bool){t.Helper();until:=time.Now().Add(limit);for !done()&&time.Now().Before(until){pump()};if !done(){t.Fatalf("alias proof timeout: active=%v candidate=%v suppressed=%d",c.s.peer,c.q.portPath.candidate,suppressed)}}
+ // The first challenge is delivered to the alternate but its ACK returns
+ // from the original port. It cannot authorize the destination change.
+ wait(900*time.Millisecond,func()bool{return suppressed>0&&c.q.portPath.sent&&c.s.e.Flight()==0})
+ if c.s.peer!=original||!c.q.portPath.candidate.IsValid(){t.Fatal("ACK from wrong port committed alias")}
+ mux.allow=true
+ wait(2500*time.Millisecond,func()bool{return c.s.peer==alternate})
+ if suppressed<2||c.q.portPath.candidate.IsValid(){t.Fatal("alias switched without the tested ACK-only exchange")}
+ t.Log("MIRZA_PORT_ALIAS_ACK=PASS")
 }
