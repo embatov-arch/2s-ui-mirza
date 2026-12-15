@@ -84,7 +84,7 @@ replace(p,'quicvarint.Read(bReader)','ReadUVariant(r)',4)
 replace(p,'quicvarint.Read(quicvarint.NewReader(reader))','ReadUVariant(reader)')
 replace(p,'quicvarint.Len(','UVariantLen(',5)
 s=get(p);a=s.index('// varintPut is like quicvarint.Append,');assert s[a:].count('func varintPut(')==1;F[p]=s[:a]
-p=hy/'packet.go';replace(p,'\t"github.com/sagernet/quic-go/quicvarint"\n','');replace(p,'quicvarint.Len(','protocol.UVariantLen(')
+p=hy/'packet.go';replace(p,'\t"github.com/sagernet/quic-go/quicvarint"\n','');replace(p,'quicvarint.Len(','protocol.UVariantLen(',2)
 p=hy/'service.go';replace(p,'\t"github.com/sagernet/quic-go/quicvarint"\n','');replace(p,'quicvarint.Read(quicvarint.NewReader(stream))','protocol.ReadUVariant(stream)')
 # Fail if a production Hysteria2 source retains the old integer dependency.
 for p in hy.rglob('*.go'):
