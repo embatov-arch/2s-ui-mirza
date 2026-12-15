@@ -54,3 +54,46 @@ func(q *Session) advancePortHopping(now time.Duration)error{
 func(q *Session) reschedulePortHop(now time.Duration){
  if q.portHop.settings!=nil&&(q.portHop.next==recovery.NoTime||q.portHop.next<=now){q.portHop.next=addTime(now,q.portHop.settings.interval())}
 }
+
+// The existing shuffled port cycle is shared by planned and emergency hops.
+// This is an owner operation, not a second scheduler or a packet queue.
+func(q *Session) nextConfiguredHopPeer() netip.AddrPort {
+ h:=&q.portHop
+ if h.settings==nil{return netip.AddrPort{}}
+ if len(h.remaining)==0{
+  for _,port:=range h.settings.ports{if port!=q.s.peer.Port(){h.remaining=append(h.remaining,port)}}
+  rand.Shuffle(len(h.remaining),func(i,j int){h.remaining[i],h.remaining[j]=h.remaining[j],h.remaining[i]})
+ }
+ if len(h.remaining)==0{return netip.AddrPort{}}
+ port:=h.remaining[len(h.remaining)-1];h.remaining=h.remaining[:len(h.remaining)-1]
+ if port==q.s.peer.Port(){return netip.AddrPort{}}
+ return netip.AddrPortFrom(q.s.peer.Addr(),port)
+}
+
+// Called only on an expired recovery PTO, before the existing PTO probe send.
+// Reuse the same threshold as Session.Flush's PMTU black-hole handling.
+// One lost packet or idle connection is not a path failure. PTO is reset by
+// recovery on ACK progress; only one attempt is made per backed-off PTO count.
+func(q *Session) advanceEmergencyPortHop(now time.Duration,tm recovery.Timer)error{
+ h,p:=&q.portHop,&q.portPath
+ count:=q.s.e.rec.PTOCount
+ if q.server||h.settings==nil||tm.Kind!=recovery.PTOTimer||tm.Space!=recovery.Application||tm.At>now||count<2||h.activePTOs<2||count<=h.lastEmergencyPTO||p.immediate||q.s.e.Flight()==0{return nil}
+ h.lastEmergencyPTO=count
+ if p.candidate.IsValid(){
+  // Escalate an in-flight planned validation on the same socket, retaining
+  // all outstanding challenge tokens and its original validation deadline.
+  q.switchPortPathImmediately(now)
+  return nil
+ }
+ peer:=q.nextConfiguredHopPeer()
+ if !peer.IsValid(){return nil}
+ if h.socket!=nil{
+  if e:=h.socket.prepare(q,peer);e!=nil{return nil}
+ }
+ if e:=q.BeginImmediatePortPath(peer,now);e!=nil{
+  if h.socket!=nil{h.socket.finish(q)}
+  return e
+ }
+ h.next=addTime(now,h.settings.interval())
+ return nil
+}

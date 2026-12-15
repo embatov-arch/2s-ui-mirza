@@ -108,6 +108,9 @@ func (r *localHopRelay) reply(f, u *net.UDPConn, a *net.UDPAddr, k string) {
 		}
 	}
 }
+func (r *localHopRelay) blackholeActive() {
+ r.mu.Lock();r.active="";r.mu.Unlock()
+}
 func (r *localHopRelay) snapshot() []localHopEvent {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -244,7 +247,9 @@ func (s *hopUDPStats) run(stop <-chan struct{}, pc *net.UDPConn, prefix []byte) 
 		}
 	}
 }
-func TestMirzaHysteria2LocalSocketHop(t *testing.T) {
+func TestMirzaHysteria2LocalSocketHop(t *testing.T) { testMirzaHysteria2LocalSocketHop(t,false) }
+func TestMirzaHysteria2EmergencySocketHop(t *testing.T) { testMirzaHysteria2LocalSocketHop(t,true) }
+func testMirzaHysteria2LocalSocketHop(t *testing.T, emergency bool) {
 	target := echoServer(t)
 	cert, key := writeTestCert(t)
 	udpEcho, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -284,6 +289,7 @@ func TestMirzaHysteria2LocalSocketHop(t *testing.T) {
 				startTestCore(t, func() map[string]any {
 					mixedPort = freeTCPPort(t)
 					out := map[string]any{"type": "hysteria2", "tag": "out", "disable_chrome_parrot": true, "server": "127.0.0.1", "server_port": relay.fronts[0].LocalAddr().(*net.UDPAddr).Port, "server_ports": relay.ports(), "hop_interval": "5s", "password": "p", "up_mbps": 100, "down_mbps": 100, "tls": map[string]any{"enabled": true, "server_name": "t.example.com", "alpn": []string{"h3"}, "certificate_path": cert}}
+					if emergency{out["hop_interval"]="30s"}
 					apply(out)
 					return map[string]any{"log": map[string]any{"disabled": true}, "inbounds": []any{map[string]any{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": mixedPort}}, "outbounds": []any{out}}
 				})
@@ -328,6 +334,33 @@ func TestMirzaHysteria2LocalSocketHop(t *testing.T) {
 					}
 					time.Sleep(20 * time.Millisecond)
 				}
+    if emergency{
+     events:=relay.snapshot()
+     if len(events)!=1{t.Fatalf("unexpected initial paths %v",events)}
+     initial:=events[0]
+     failedAt:=time.Now()
+     relay.blackholeActive()
+     echo(1)
+     events=relay.snapshot()
+     if len(events)!=2{t.Fatalf("expected one automatic switch, got %v",events)}
+     next:=events[1]
+     if next.destination==initial.destination||next.source==initial.source||next.upstream==initial.upstream||next.at.Before(failedAt){t.Fatalf("not a new path: %v",events)}
+     // The existing 4s TCP echo deadline is retained; the regular hop
+     // deadline is 30s away, so this cannot be a scheduled switch.
+     elapsed:=time.Since(failedAt)
+     end:=time.Now().Add(3*time.Second)
+     for {
+      last,request,_,_,_,err:=stats.snapshot()
+      if err!=nil{t.Fatal(err)}
+      if !request.Before(next.at)&&!last.Before(next.at){break}
+      if time.Now().After(end){t.Fatal("original UDP association did not recover")}
+      time.Sleep(20*time.Millisecond)
+     }
+     echo(2)
+     if len(relay.snapshot())!=2{t.Fatal("extra emergency hop after recovery")}
+     t.Logf("MIRZA_HY2_EMERGENCY_HOP=PASS server=%s mode=%s stream_resume=%s",server,mode,elapsed.Round(time.Millisecond))
+     return
+    }
 				seen := map[int]bool{}
 				sources := map[int]bool{}
 				upstreams := map[int]bool{}

@@ -25,10 +25,13 @@ type portAliasFixture struct {
 	allow         bool
 	rx            [2]int
 	dropAlternate bool
+	blackholeOriginal bool
 	dropped       int
 }
 
 func (f *portAliasFixture) TrySend(p []netbatch.Packet) (int, error) {
+ if f.tx==0&&f.blackholeOriginal{return len(p),nil}
+
 	if f.tx == 1 && f.dropAlternate && len(p) == 1 && len(p[0].Data) == 1200 {
 		f.dropAlternate = false
 		f.dropped++
@@ -41,6 +44,7 @@ func (f *portAliasFixture) TryReceive(consume func(netbatch.Packet)) (int, error
 	for i, b := range f.io {
 		n, e := b.TryReceive(func(p netbatch.Packet) {
 			f.rx[i]++
+   if i==0&&f.blackholeOriginal{return}
 			if f.allow && i == f.wanted {
 				f.tx = i
 			}
@@ -382,4 +386,65 @@ func TestMirzaPortMigrationModes(t *testing.T) {
 		t.Fatal("migration recreated session or controller")
 	}
 	t.Log("MIRZA_PORT_MIGRATION_MODES=PASS")
+}
+
+
+func TestMirzaAutomaticPortFailover(t *testing.T) {
+ t.Run("candidate-only",func(t *testing.T){
+  c,s,now:=makeSessionPair(t,SessionCallbacks{},SessionCallbacks{},0)
+  dead,e:=net.ListenUDP("udp4",&net.UDPAddr{IP:net.IPv4(127,0,0,1)});if e!=nil{t.Fatal(e)}
+  t.Cleanup(func(){_ = dead.Close()})
+  old,next:=c.s.peer,dead.LocalAddr().(*net.UDPAddr).AddrPort()
+  h,e:=NewPortHopSettings([]uint16{old.Port(),next.Port()},30*time.Second,30*time.Second);if e!=nil{t.Fatal(e)}
+  c.q.startPortHopping(h,now())
+  if e=c.q.BeginPortPath(next,now());e!=nil{t.Fatal(e)}
+  end:=time.Now().Add(5*time.Second)
+  for c.q.portPath.candidate.IsValid()&&time.Now().Before(end){
+   pumpSession(t,c,s,now)
+   if c.q.portPath.immediate||c.s.peer!=old{t.Fatal("unreachable candidate displaced healthy path")}
+  }
+  if c.q.portPath.candidate.IsValid()||c.q.portHop.lastEmergencyPTO!=0{t.Fatal("failed candidate did not expire normally")}
+  t.Log("MIRZA_AUTO_FAILOVER=PASS mode=candidate-only")
+ })
+ for _,pending:=range []bool{false,true}{
+  name:="fresh";if pending{name="pending"}
+  t.Run(name,func(t *testing.T){
+   var data []byte
+   c,s,now:=makeSessionPair(t,SessionCallbacks{},SessionCallbacks{Data:func(_ uint64,b []byte){data=append(data,b...)}},0)
+   alt,e:=net.ListenUDP("udp4",&net.UDPAddr{IP:net.IPv4(127,0,0,1)});if e!=nil{t.Fatal(e)}
+   t.Cleanup(func(){_ = alt.Close()})
+   batch,_,e:=netbatch.New(alt,false,false);if e!=nil{t.Fatal(e)}
+   mux:=&portAliasFixture{io:[2]IO{s.s.e.io,batch},wanted:1};s.s.e.io=mux
+   old,next:=c.s.peer,alt.LocalAddr().(*net.UDPAddr).AddrPort()
+   h,e:=NewPortHopSettings([]uint16{old.Port(),next.Port()},30*time.Second,30*time.Second);if e!=nil{t.Fatal(e)}
+   c.q.startPortHopping(h,now())
+   controller,driver:=c.s.e.rec.Controller(),c.s.driver
+   id,e:=c.q.Open(false);if e!=nil{t.Fatal(e)}
+   if e=c.q.Write(id,[]byte("before;"),false,nil);e!=nil{t.Fatal(e)}
+   untilSession(t,c,s,now,func()bool{return bytes.Equal(data,[]byte("before;"))&&c.s.e.Flight()==0})
+   if c.s.peer!=old||c.q.portPath.candidate.IsValid(){t.Fatal("healthy connection migrated")}
+   if pending{if e=c.q.BeginPortPath(next,now());e!=nil{t.Fatal(e)}}
+   // Until automatic escalation, replies from the server remain on the
+   // blackholed route, so the planned candidate cannot validate early.
+   mux.blackholeOriginal=true
+   if e=c.q.Write(id,[]byte("during;"),false,nil);e!=nil{t.Fatal(e)}
+   end:=time.Now().Add(4*time.Second)
+   var firstProbe [8]byte
+   captured:=false
+   for !c.q.portPath.immediate&&time.Now().Before(end){
+    pumpSession(t,c,s,now)
+    if pending&&!captured&&c.q.portPath.probeCount>0&&!c.q.portPath.immediate{firstProbe=c.q.portPath.probes[0].token;captured=true}
+   }
+   if !c.q.portPath.immediate||c.s.peer!=next||c.q.portPath.fallback!=old||c.q.portHop.lastEmergencyPTO<2{
+    t.Fatalf("no automatic immediate failover: active=%v candidate=%v fallback=%v pto=%d",c.s.peer,c.q.portPath.candidate,c.q.portPath.fallback,c.s.e.rec.PTOCount)
+   }
+   if pending{if _,ok:=c.q.portPath.matchProbe(firstProbe[:]);!captured||!ok{t.Fatal("planned candidate was replaced instead of promoted")}}
+   mux.allow=true
+   untilSession(t,c,s,now,func()bool{return c.s.peer==next&&!c.q.portPath.candidate.IsValid()&&bytes.Equal(data,[]byte("before;during;"))})
+   if e=c.q.Write(id,[]byte("after;"),false,nil);e!=nil{t.Fatal(e)}
+   untilSession(t,c,s,now,func()bool{return bytes.Equal(data,[]byte("before;during;after;"))})
+   if c.s.e.rec.Controller()!=controller||c.s.driver!=driver||c.q.closed!=nil{t.Fatal("failover recreated session/controller")}
+   t.Logf("MIRZA_AUTO_FAILOVER=PASS mode=%s",name)
+  })
+ }
 }

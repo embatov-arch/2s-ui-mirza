@@ -60,17 +60,12 @@ replace(p,'\t\t\t\t\tif e != nil && !wouldBlock(e) {\n\t\t\t\t\t\treturn e\n\t\t
  if shared.hop==nil||shared.hop.current.fd==fd{return e}
  }''')
 p=T/'auto_port_hop_linux.go'
-replace(p,'type automaticPortHop struct {','type automaticPortHop struct {\n socket *localSocketHop\n remaining []uint16')
+replace(p,'type automaticPortHop struct {','type automaticPortHop struct {\n socket *localSocketHop\n remaining []uint16\n lastEmergencyPTO uint32\n activePTOs uint32')
 # use a shuffled per-session cycle so four configured ports really are used,
 # while retaining random ordering and configured random intervals.
 replace(p,'q.portHop = automaticPortHop{h, addTime(now, h.interval())}','q.portHop = automaticPortHop{settings:h,next:addTime(now,h.interval())}')
-replace(p,'peer := netip.AddrPortFrom(q.s.peer.Addr(), h.settings.nextPort(q.s.peer.Port()))','''if len(h.remaining)==0{
-  for _,port:=range h.settings.ports{if port!=q.s.peer.Port(){h.remaining=append(h.remaining,port)}}
-  rand.Shuffle(len(h.remaining),func(i,j int){h.remaining[i],h.remaining[j]=h.remaining[j],h.remaining[i]})
- }
- port:=h.remaining[len(h.remaining)-1];h.remaining=h.remaining[:len(h.remaining)-1]
- if port==q.s.peer.Port(){h.next=addTime(now,h.settings.interval());return nil}
- peer:=netip.AddrPortFrom(q.s.peer.Addr(),port)
+replace(p,'peer := netip.AddrPortFrom(q.s.peer.Addr(), h.settings.nextPort(q.s.peer.Port()))','''peer:=q.nextConfiguredHopPeer()
+ if !peer.IsValid(){h.next=addTime(now,h.settings.interval());return nil}
  if h.socket!=nil{if e:=h.socket.prepare(q,peer);e!=nil{q.reschedulePortHop(now);return nil}}''')
 replace(p,'if e := q.BeginPortPath(peer, now); e != nil {','if e := q.BeginPortPath(peer, now); e != nil {\n if h.socket!=nil{h.socket.finish(q)}')
 p=T/'session_linux.go'

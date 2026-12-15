@@ -120,12 +120,15 @@ replace(p,a,a+'''
 replace(p,'import (\n','import (\n "net/netip"\n' if '"net/netip"' not in get(p) else 'import (\n')
 # Use the existing ACK and PTO scheduling rather than waiting on the old
 # socket. A blocked candidate probe must not starve ordinary ACKs.
-replace(p,'\ttm := q.s.e.Timer(true)',''' if out,e:=q.flushCandidateACK(now);e!=nil||out.Accepted>0||out.Blocked==SocketBackpressure{q.observeSend();return out,e}
+replace(p,'\ttm := q.s.e.Timer(true)',''' if q.s.e.rec.PTOCount==0{q.portHop.lastEmergencyPTO=0;q.portHop.activePTOs=0}
+ if out,e:=q.flushCandidateACK(now);e!=nil||out.Accepted>0||out.Blocked==SocketBackpressure{q.observeSend();return out,e}
 \ttm := q.s.e.Timer(true)''')
-replace(p,'\t\t\tout, e = q.s.Probe(now, true)','''   out,e=q.flushPortMigration(now,true)
+replace(p,'\t\t\tout, e = q.s.Probe(now, true)','''   if e:=q.advanceEmergencyPortHop(now,tm);e!=nil{return SendResult{},e}
+   out,e=q.flushPortMigration(now,true)
    if out.Accepted>0{q.s.e.ProbeScheduled()}
    if e!=nil||out.Accepted>0||out.Blocked==SocketBackpressure{q.observeSend();return out,e}
-\t\t\tout, e = q.s.Probe(now, true)''')
+\t\t\tout, e = q.s.Probe(now, true)
+   if out.Accepted>0&&q.portHop.settings!=nil&&!q.portPath.immediate{q.portHop.activePTOs++}''')
 replace(p,'\t\t// No extra packet queue: submit a discovery probe through the same Engine.','''  out,e=q.flushPortMigration(now,false)
   if e!=nil||out.Accepted>0||out.Blocked==SocketBackpressure{q.observeSend();return out,e}
 \t\t// No extra packet queue: submit a discovery probe through the same Engine.''')
