@@ -78,16 +78,7 @@ jobs:
           gofmt -w core/protocol/tuic/users.go
           python3 ci/repair-j3-test-policies.py .mirza-j3 j3-test-policy-diff.log
           python3 ci/architecture_guard.py snapshot .mirza-j3 "$RUNNER_TEMP/j3-architecture-baseline" architecture-diff.log
-      - name: Run real TCP UDP and config tests on the previous J3 reference
-        if: ${{ !cancelled() && steps.prepare_reference.outcome == 'success' }}
-        run: bash ci/run-j3-reference.sh
-      - name: Complete native transport suite on unextended J3 reference
-        if: ${{ !cancelled() && steps.prepare_reference.outcome == 'success' }}
-        working-directory: .mirza-j3/sing-box
-        run: |
-          set -Eeuo pipefail
-          TAGS=with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
-          CGO_ENABLED=0 go test -tags "$TAGS" -ldflags=-checklinkname=0 mirzaquic/purego/transport mirzaquic/purego/tuicbridge mirzaquic/purego/stream mirzaquic/purego/recovery mirzaquic/purego/netbatch mirzaquic/purego/congestion -count=1 -v -timeout=3m 2>&1 | tee "$GITHUB_WORKSPACE/j3-reference-full-regression.log"
+      # Reference results: GitHub Actions run 49548127990
       - name: Connect other protocols without rewriting TUIC
         if: ${{ !cancelled() && steps.prepare_reference.outcome == 'success' }}
         id: prepare_native

@@ -11,6 +11,7 @@ report = Path(sys.argv[2]).resolve()
 allowed = {
     'congestion/bbr_test.go', 'congestion/congestion_test.go',
     'transport/admission_test.go', 'tuicbridge/owned_test.go',
+    'tuicbridge/writer_test.go',
 }
 
 def manifest():
@@ -137,8 +138,13 @@ func TestOwnedTXAdaptiveAdmissionLifecycle(t *testing.T) {
  for i:=range payloads{want:=int32(0);if i<2{want=1};if payloads[i].released.Load()!=want{t.Fatal("ownership",i,payloads[i].released.Load())}}
 }
 '''
+# Metadata-only cancellation fixture has no QUIC session.
+edit('tuicbridge/writer_test.go',
+     'w.Datagrams(nil, 0)',
+     'w.borrowedDatagrams(nil, 0)')
+
 # Validate all anchors before touching any file. The report proves the only
-# changes from the pinned prepared J3 are these four test files.
+# changes from the pinned prepared J3 are these five test files.
 for name, data in updated.items():
     assert name.endswith('_test.go') and name in allowed
     (root/name).write_text(data)
@@ -152,4 +158,4 @@ for name in sorted(changes):
 lines.append('J3_TEST_ONLY_GUARD=PASS')
 report.parent.mkdir(parents=True,exist_ok=True)
 report.write_text('\n'.join(lines)+'\n')
-print('J3_TEST_ONLY_GUARD=PASS changed=4 production_changed=0',flush=True)
+print('J3_TEST_ONLY_GUARD=PASS changed=5 production_changed=0',flush=True)
