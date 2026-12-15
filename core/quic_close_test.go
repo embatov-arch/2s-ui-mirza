@@ -39,21 +39,21 @@ func TestRemovingAQUICInboundTellsItsClients(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		options map[string]any
-		obfs    func(net.PacketConn) net.PacketConn
+		obfs quic.PacketCodec
 	}{
 		{"hysteria", map[string]any{"type": "hysteria", "up_mbps": 100, "down_mbps": 100,
 			"users": []any{map[string]any{"name": "u", "auth_str": "p"}}}, nil},
 		{"hysteria obfs", map[string]any{"type": "hysteria", "up_mbps": 100, "down_mbps": 100, "obfs": "o",
 			"users": []any{map[string]any{"name": "u", "auth_str": "p"}}},
-			func(c net.PacketConn) net.PacketConn { return hysteria.NewXPlusPacketConn(c, []byte("o")) }},
+			hysteria.NewXPlusCodec([]byte("o"))},
 		{"hysteria2", map[string]any{"type": "hysteria2",
 			"users": []any{map[string]any{"name": "u", "password": "p"}}}, nil},
 		{"hysteria2 salamander", map[string]any{"type": "hysteria2", "obfs": map[string]any{"type": "salamander", "password": "o"},
 			"users": []any{map[string]any{"name": "u", "password": "p"}}},
-			func(c net.PacketConn) net.PacketConn { return hysteria2.NewSalamanderConn(c, []byte("o")) }},
+			hysteria2.NewSalamanderCodec([]byte("o"))},
 		{"hysteria2 gecko", map[string]any{"type": "hysteria2", "obfs": map[string]any{"type": "gecko", "password": "o"},
 			"users": []any{map[string]any{"name": "u", "password": "p"}}},
-			func(c net.PacketConn) net.PacketConn { return hysteria2.NewGeckoConn(c, []byte("o"), 512, 1200) }},
+			hysteria2.NewGeckoCodec([]byte("o"), 512, 1200)},
 		{"tuic", map[string]any{"type": "tuic", "congestion_control": "cubic",
 			"users": []any{map[string]any{"name": "u", "uuid": "2dd61d93-75d8-4da4-ac0e-6aece7eac365", "password": "p"}}}, nil},
 	} {
@@ -100,11 +100,7 @@ func TestRemovingAQUICInboundTellsItsClients(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = pc.Close() })
-			var clientConn net.PacketConn = pc
-			if tc.obfs != nil {
-				clientConn = tc.obfs(pc)
-			}
-			transport := &quic.Transport{Conn: clientConn}
+			transport := &quic.Transport{Conn: pc, PacketCodec: tc.obfs}
 			t.Cleanup(func() { _ = transport.Close() })
 			client, err := transport.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port},
 				&tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}},
