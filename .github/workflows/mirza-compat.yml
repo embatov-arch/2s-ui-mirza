@@ -32,6 +32,28 @@ jobs:
           set -o pipefail
           go mod edit -replace=github.com/sagernet/sing-box=./.compat/sing-box
 
+          python3 - <<'PYMOD'
+          import json
+          import subprocess as sp
+
+          core = json.loads(sp.check_output([
+              "go", "mod", "edit", "-json",
+              ".compat/sing-box/go.mod"
+          ]))
+
+          for dep in core["Require"]:
+              name = dep["Path"]
+              version = dep["Version"]
+
+              if name.startswith("github.com/sagernet/"):
+                  sp.check_call([
+                      "go", "mod", "edit",
+                      "-replace=" + name + "=" + name + "@" + version
+                  ])
+                  print(name, version, flush=True)
+
+          PYMOD
+
           TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip
 
           CGO_ENABLED=1 go test -mod=mod \
