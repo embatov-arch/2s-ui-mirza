@@ -106,12 +106,15 @@ func TestMirzaPortPathSwitch(t *testing.T) {
 		clientUDP, serverUDP = nil, nil
 		send := func(q *Session, data []byte) {
 			t.Helper()
+			accepted := false
 			untilSession(t, c, s, now, func() bool {
+				if accepted { return true }
 				out, e := q.SendDatagrams(now(), [][]byte{data})
 				if e != nil && !wouldBlock(e) {
 					t.Fatal(e)
 				}
-				return out.Accepted == 1
+				accepted = out.Accepted == 1
+				return accepted
 			})
 		}
 		send(c.q, a)

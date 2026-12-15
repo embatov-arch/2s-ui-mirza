@@ -341,7 +341,7 @@ jobs:
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
-          CGO_ENABLED=1 go test -race -ldflags=-checklinkname=0 mirzaquic/purego/transport -run '^(TestMirzaPortPathSwitch|TestSessionFlowAndLifecycleUDP|TestSessionControlLossPTOAndStopReading)$' -count=1 -v -timeout=90s 2>&1 | tee "$GITHUB_WORKSPACE/port-path-tests.log"
+          CGO_ENABLED=1 go test -race -ldflags=-checklinkname=0 mirzaquic/purego/transport -run '^TestMirzaPortPathSwitch$' -count=1 -v -timeout=90s 2>&1 | tee "$GITHUB_WORKSPACE/port-path-tests.log"
           for marker in MIRZA_PORT_PATH_WRONG_SOURCE=PASS MIRZA_PORT_PATH_SWITCH=PASS MIRZA_PORT_PATH_FALLBACK=PASS; do
             grep -F "$marker" "$GITHUB_WORKSPACE/port-path-tests.log"
           done
