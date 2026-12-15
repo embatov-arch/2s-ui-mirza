@@ -215,12 +215,28 @@ jobs:
           set -Eeuo pipefail
           TAGS=with_quic,with_cloudflared,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
           MQ_CLOUDFLARED_NATIVE=1 CGO_ENABLED=1 go test -vet=off -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 github.com/sagernet/sing-cloudflared/internal/transport -run '^TestMirzaCloudflaredNative$' -count=1 -v -timeout=90s 2>&1 | tee cloudflared-native-tests.log
+      - name: Native Cloudflared transport race detection
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
+        run: |
+          set -Eeuo pipefail
+          TAGS=with_quic,with_cloudflared,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
+          MQ_CLOUDFLARED_NATIVE=1 CGO_ENABLED=1 go test -race -vet=off -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 github.com/sagernet/sing-cloudflared/internal/transport -run '^TestMirzaCloudflaredNative$' -count=1 -v -timeout=2m 2>&1 | tee cloudflared-race-tests.log
+          ! grep -Eq -- '--- SKIP: TestMirzaCloudflaredNative' cloudflared-race-tests.log
+          grep -F 'MIRZA_CLOUDFLARED=PASS IPv4 initial=1232 streams=PASS datagrams=PASS close=PASS' cloudflared-race-tests.log
+          grep -F 'MIRZA_CLOUDFLARED=PASS IPv6 initial=1252 streams=PASS datagrams=PASS close=PASS' cloudflared-race-tests.log
       - name: Native Cloudflared registration and ICMP interoperability
         if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_cloudflared,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
-          MQ_CLOUDFLARED_NATIVE=1 CGO_ENABLED=1 go test -vet=off -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 github.com/sagernet/sing-cloudflared -run '^TestServiceQUICFakeEdgeICMPRoundTrip$' -count=1 -v -timeout=3m 2>&1 | tee cloudflared-edge-tests.log
+          bin=$(mktemp "$RUNNER_TEMP/cloudflared-edge-XXXXXX")
+          trap 'rm -f -- "$bin"' EXIT
+          CGO_ENABLED=1 go test -c -race -vet=off -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 -o "$bin" github.com/sagernet/sing-cloudflared
+          sudo -n env MQ_CLOUDFLARED_NATIVE=1 MQ_ALL_GRANTS=1 MQ_UNIFIED_GRANT=1 MQ_GRANT_OVERLAP=1 MQ_DIRECT_PATH=1 MQ_TX_RING=1 MQ_TUN_QUANTUM=1 "$bin" -test.run '^TestServiceQUICFakeEdgeICMPRoundTrip$' -test.count=1 -test.v -test.timeout=3m 2>&1 | tee cloudflared-edge-tests.log
+          ! grep -Eq -- '--- SKIP: TestServiceQUICFakeEdgeICMPRoundTrip' cloudflared-edge-tests.log
+          grep -F -- '--- PASS: TestServiceQUICFakeEdgeICMPRoundTrip (' cloudflared-edge-tests.log
+          test "$(grep -cE -- '--- PASS: TestServiceQUICFakeEdgeICMPRoundTrip/' cloudflared-edge-tests.log)" -eq 4
+          echo MIRZA_CLOUDFLARED_REGISTRATION_ICMP_RACE=PASS
       - name: Dependency audit
         if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
         run: |
@@ -257,4 +273,5 @@ jobs:
             cloudflared-wire-tests.log
             cloudflared-native-tests.log
             cloudflared-edge-tests.log
+            cloudflared-race-tests.log
           if-no-files-found: warn
