@@ -329,6 +329,8 @@ func TestMirzaHysteria2LocalSocketHop(t *testing.T) {
 					time.Sleep(20 * time.Millisecond)
 				}
 				seen := map[int]bool{}
+				sources := map[int]bool{}
+				upstreams := map[int]bool{}
 				measured := 0
 				var prior localHopEvent
 				end := time.Now().Add(35 * time.Second)
@@ -341,12 +343,14 @@ func TestMirzaHysteria2LocalSocketHop(t *testing.T) {
 						}
 						ev := events[measured]
 						seen[ev.destination] = true
+						sources[ev.source] = true
+						upstreams[ev.upstream] = true
 						if measured > 0 {
 							interval := ev.at.Sub(prior.at)
 							if ev.source == prior.source || ev.destination == prior.destination || ev.upstream == prior.upstream {
 								t.Fatalf("socket/port did not rotate: %v -> %v", prior, ev)
 							}
-							if interval < 4800*time.Millisecond || interval > 10*time.Second {
+							if interval < 4800*time.Millisecond || interval > 5500*time.Millisecond {
 								t.Fatalf("unexpected hop interval %s", interval)
 							}
 							echo(i + 10000)
@@ -367,6 +371,7 @@ func TestMirzaHysteria2LocalSocketHop(t *testing.T) {
 								}
 								time.Sleep(20 * time.Millisecond)
 							}
+							if streamResume > 750*time.Millisecond || udpResume > 750*time.Millisecond { t.Errorf("slow hop %d: stream=%s udp=%s", measured,streamResume,udpResume) }
 							t.Logf("MIRZA_HOP_TIMING hop=%d src=%d dst=%d interval=%s stream_resume_bound=%s udp_resume_bound=%s", measured, ev.source, ev.destination, interval.Round(time.Millisecond), streamResume.Round(time.Millisecond), udpResume.Round(time.Millisecond))
 						}
 						prior = ev
@@ -374,8 +379,8 @@ func TestMirzaHysteria2LocalSocketHop(t *testing.T) {
 					}
 					time.Sleep(80 * time.Millisecond)
 				}
-				if measured != 5 || len(seen) != 4 {
-					t.Fatalf("expected four switches across four destination ports, measured=%d distinct=%d", measured-1, len(seen))
+				if measured != 5 || len(seen) != 4 || len(sources) < 4 || len(upstreams) != 5 {
+					t.Fatalf("expected four switches across four destination and at least four source ports, measured=%d destination=%d source=%d upstream=%d", measured-1, len(seen),len(sources),len(upstreams))
 				}
 				for i := 100; i < 104; i++ {
 					echo(i)
@@ -384,10 +389,10 @@ func TestMirzaHysteria2LocalSocketHop(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if good < 10 || gap > 4*time.Second {
+				if good < 10 || gap > 750*time.Millisecond {
 					t.Fatalf("UDP continuity good=%d lost=%d max_gap=%s", good, lost, gap)
 				}
-				t.Logf("MIRZA_LOCAL_HOP=PASS server=%s mode=%s hops=4 ports=4 udp_good=%d udp_lost=%d max_udp_gap=%s", server, mode, good, lost, gap.Round(time.Millisecond))
+				t.Logf("MIRZA_LOCAL_HOP=PASS server=%s mode=%s hops=4 ports=%d source_ports=%d upstream_ports=%d udp_good=%d udp_lost=%d max_udp_gap=%s", server, mode,len(seen),len(sources),len(upstreams), good, lost, gap.Round(time.Millisecond))
 			})
 		}
 	}

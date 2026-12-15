@@ -13,25 +13,25 @@ def replace(p,a,b,n=1):
 # receive path; unlike MAX_DATA it is not retransmitted on ACK loss.
 p=T/'control_linux.go'
 replace(p,'import (\n','import (\n "net/netip"\n')
-replace(p,'type controlFrame struct {','type controlFrame struct {\n pathPeer netip.AddrPort')
+replace(p,'type controlFrame struct {','type controlFrame struct {\n pathPeer netip.AddrPort\n pathSize int')
 replace(p,'controlFrame{f, s.controlGen, true}','controlFrame{frame:f,generation:s.controlGen,pending:true}')
 replace(p,'func (s *Sender) flushControl(now time.Duration, key controlKey, c controlFrame, probe bool) (SendResult, error) {','''func (s *Sender) flushControl(now time.Duration, key controlKey, c controlFrame, probe bool) (SendResult, error) {
  if c.frame.Type==wire.FramePathResponse {
-  out,e:=s.sendPortFrame(now,c.pathPeer,c.frame)
+  out,e:=s.sendPortFrameAt(now,c.pathPeer,c.frame,c.pathSize)
   if out.Accepted==1{delete(s.controls,key)}
   return out,e
  }
 ''')
 F[p]=get(p)+'''
-func(s *Sender) queuePortResponse(peer netip.AddrPort,token []byte)error{
- if len(token)!=8||!peer.IsValid(){return wire.ErrInvalid}
+func(s *Sender) queuePortResponseAt(peer netip.AddrPort,token []byte,size int)error{
+ if len(token)!=8||!peer.IsValid()||size<s.plannedSize(recovery.Application,9)||size>basePayload{return wire.ErrInvalid}
  if s.controlGen==wire.MaxVarint{return wire.ErrInvalid}
  if s.controls==nil{s.controls=make(map[controlKey]controlFrame)}
  s.controlGen++
  // Only the eight-byte borrowed challenge must survive the receive slab.
  // A unique key prevents a later challenge from overwriting an earlier one.
  key:=controlKey{wire.FramePathResponse,s.controlGen}
- s.controls[key]=controlFrame{pathPeer:peer,frame:wire.Frame{Type:wire.FramePathResponse,Data:append([]byte(nil),token...)},generation:s.controlGen,pending:true}
+ s.controls[key]=controlFrame{pathPeer:peer,pathSize:size,frame:wire.Frame{Type:wire.FramePathResponse,Data:append([]byte(nil),token...)},generation:s.controlGen,pending:true}
  return nil
 }
 '''
@@ -87,12 +87,11 @@ replace(p,'''\tif p.Peer != q.s.peer {
  var observe func(recovery.Space,uint64,int64)bool
  strict:=false
  if q.serverPortRebind&&p.Peer!=q.s.peer&&p.Peer!=q.portPath.previous{
-  strict=true
   observe=func(sp recovery.Space,pn uint64,largest int64)bool{return q.observeRebind(p.Peer,now,uint64(len(p.Data)),sp,pn,largest)}
  }
  var aliasACK *portAliasACKProof
  var proof portAliasACKProof
- if q.portPath.sent&&p.Peer==q.portPath.candidate{
+ if !q.serverPortRebind&&q.portPath.sent&&p.Peer==q.portPath.candidate{
   token=&q.portPath.token
   if q.portHop.settings!=nil&&q.portHop.settings.has(p.Peer.Port()){
    proof.number=q.portPath.probeNumber;aliasACK=&proof

@@ -48,9 +48,9 @@ func(q *Session) advancePortHopping(now time.Duration)error{
  if h.settings==nil||q.portPath.candidate.IsValid()||now<h.next{return nil}
  peer:=netip.AddrPortFrom(q.s.peer.Addr(),h.settings.nextPort(q.s.peer.Port()))
  if e:=q.BeginPortPath(peer,now);e!=nil{return e}
- h.next=recovery.NoTime
+ h.next=addTime(now,h.settings.interval())
  return nil
 }
 func(q *Session) reschedulePortHop(now time.Duration){
- if q.portHop.settings!=nil{q.portHop.next=addTime(now,q.portHop.settings.interval())}
+ if q.portHop.settings!=nil&&(q.portHop.next==recovery.NoTime||q.portHop.next<=now){q.portHop.next=addTime(now,q.portHop.settings.interval())}
 }

@@ -28,6 +28,7 @@ type portPathState struct {
 
 func (q *Session) clearPortCandidate() {
 	p := &q.portPath
+ if q.serverPortRebind&&p.candidate.IsValid()&&p.candidate!=q.s.peer{q.dropPortResponses(p.candidate)}
 	p.rebindCredit=0
  p.rebindAddressVerified=false
  p.rebindProbeSize=0
@@ -73,6 +74,9 @@ func (s *Sender) sendPortFrame(now time.Duration, peer netip.AddrPort, f wire.Fr
  return s.sendPortFrameAt(now,peer,f,basePayload)
 }
 func (s *Sender) sendPortFrameAt(now time.Duration, peer netip.AddrPort, f wire.Frame, size int) (SendResult,error){
+ return s.sendPortFrameWithPing(now,peer,f,size,false)
+}
+func (s *Sender) sendPortFrameWithPing(now time.Duration, peer netip.AddrPort, f wire.Frame, size int, ping bool) (SendResult,error){
 	if s.mtu < basePayload {
 		return SendResult{}, wire.ErrInvalid
 	}
@@ -87,6 +91,10 @@ func (s *Sender) sendPortFrameAt(now time.Duration, peer netip.AddrPort, f wire.
 	if e != nil {
 		return SendResult{}, e
 	}
+ if ping{
+  b,e=wire.AppendFrame(b,wire.Frame{Type:wire.FramePing})
+  if e!=nil{return SendResult{},e}
+ }
 	d, e := s.packetAt(recovery.Application, pn, s.slab[:s.mtu:s.mtu], f, b, size, true)
 	if e != nil {
 		return SendResult{}, e
@@ -109,7 +117,7 @@ func (q *Session) probePortPath(now time.Duration) (SendResult, error) {
   size=q.s.plannedSize(recovery.Application,9)
   if p.rebindCredit<uint64(size){p.next=p.expires;return SendResult{},nil}
  }
- out,e:=q.s.sendPortFrameAt(now,p.candidate,wire.Frame{Type:wire.FramePathChallenge,Data:token[:]},size)
+ out,e:=q.s.sendPortFrameWithPing(now,p.candidate,wire.Frame{Type:wire.FramePathChallenge,Data:token[:]},size,q.portHop.socket!=nil)
 	if out.Accepted == 1 {
 		p.token, p.sent, p.next = token, true, addTime(now, p.period)
 		p.probeNumber = pn
@@ -132,7 +140,14 @@ func (q *Session) handlePortFrame(peer netip.AddrPort, f wire.Frame, now time.Du
 	}
 	switch f.Type {
 	case wire.FramePathChallenge:
-		return q.s.queuePortResponse(peer, f.Data)
+  size:=basePayload
+  p:=&q.portPath
+  limited:=q.serverPortRebind&&peer==p.candidate&&!p.rebindAddressVerified
+  if limited&&p.rebindCredit<uint64(size){size=q.s.plannedSize(recovery.Application,9)}
+  if limited&&p.rebindCredit<uint64(size){return nil}
+  if e:=q.s.queuePortResponseAt(peer,f.Data,size);e!=nil{return e}
+  if limited{p.rebindCredit-=uint64(size)}
+  return nil
 	case wire.FramePathResponse:
 		p := &q.portPath
 		if p.sent && now < p.expires && [8]byte(f.Data) == p.token {
@@ -195,5 +210,5 @@ func(q *Session) observeRebind(peer netip.AddrPort,now time.Duration,n uint64,sp
  // total candidate sends to three times received QUIC bytes.
  p.rebindCredit+=min(3*n,^uint64(0)-p.rebindCredit)
  if !p.sent&&p.next==p.expires{p.next=now}
- return p.sent
+ return true
 }

@@ -373,7 +373,7 @@ jobs:
           test "$(grep -c 'MIRZA_HY2_AUTO_HOP=PASS server=' hy2-auto-hop-tests.log)" = "$EXPECT"
           ! grep -Eq -- '--- SKIP: TestMirzaHysteria2AutomaticPortHop' hy2-auto-hop-tests.log
       - name: Original Hysteria2 client source port rebinding
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success'  && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
