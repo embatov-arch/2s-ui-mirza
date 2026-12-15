@@ -1203,7 +1203,6 @@ const defaultInb = [
     "auto_route": true,
     "strict_route": false,
     "endpoint_independent_nat": false,
-    "stack": "mixed",
     "exclude_package": <string[]>[],
     "platform": {
       "http_proxy": {

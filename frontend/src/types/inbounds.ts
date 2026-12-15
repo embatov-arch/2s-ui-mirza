@@ -323,7 +323,7 @@ const defaultValues: Record<InType, Inbound> = {
   // the library. The form's Default / Random switch is where it changes.
   anytls: <AnyTls>{ type: InTypes.AnyTls, tls_id: 0 },
   mieru: <Mieru>{ type: InTypes.Mieru, transport: "TCP" },
-  tun: <Tun>{ type: InTypes.Tun, mtu: 9000, stack: 'system', udp_timeout: '5m', auto_route: false },
+  tun: <Tun>{ type: InTypes.Tun, mtu: 9000, udp_timeout: '5m', auto_route: false },
   redirect: <Redirect>{ type: InTypes.Redirect },
   tproxy: <TProxy>{ type: InTypes.TProxy },
   cloudflared: <Cloudflared>{ type: InTypes.Cloudflared, token: '', protocol: 'auto' },
