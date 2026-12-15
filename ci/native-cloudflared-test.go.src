@@ -1,0 +1,172 @@
+//go:build with_cloudflared && with_quic && with_mirzaquic_purego && linux && (amd64 || arm64)
+
+package transport
+
+import (
+ "context"
+ "crypto/tls"
+ "crypto/x509"
+ "errors"
+ "io"
+ "net"
+ "sync/atomic"
+ "testing"
+ "time"
+
+ "github.com/sagernet/quic-go"
+)
+
+type initialObserver struct{
+ net.PacketConn
+ size atomic.Int64
+}
+
+func(o *initialObserver) ReadFrom(p []byte)(int,net.Addr,error){
+ n,a,e:=o.PacketConn.ReadFrom(p)
+ if n>0{o.size.CompareAndSwap(0,int64(n))}
+ return n,a,e
+}
+
+func TestMirzaCloudflaredNative(t *testing.T){
+ for _,network:=range []string{"udp4","udp6"}{
+  t.Run(network,func(t *testing.T){
+   ctx,cancel:=context.WithTimeout(context.Background(),25*time.Second)
+   defer cancel()
+
+   ca,key,pem:=createTestCertificateAuthority(t,"Mirza Cloudflared root")
+
+   roots:=x509.NewCertPool()
+   if !roots.AppendCertsFromPEM(pem){
+    t.Fatal("certificate root")
+   }
+
+   ip:=net.IPv4(127,0,0,1)
+   version:=4
+   if network=="udp6"{
+    ip=net.IPv6loopback
+    version=6
+   }
+
+   socket,e:=net.ListenUDP(network,&net.UDPAddr{IP:ip})
+   if e!=nil{t.Fatal(e)}
+   defer socket.Close()
+
+   observed:=&initialObserver{PacketConn:socket}
+   tr:=&quic.Transport{Conn:observed}
+   defer tr.Close()
+
+   listener,e:=tr.Listen(&tls.Config{
+    Certificates:[]tls.Certificate{
+     createTestServerCertificate(t,ca,key,QuicEdgeSNI),
+    },
+    NextProtos:[]string{QuicEdgeALPN},
+   },&quic.Config{
+    EnableDatagrams:true,
+    MaxIdleTimeout:5*time.Second,
+   })
+   if e!=nil{t.Fatal(e)}
+   defer listener.Close()
+
+   raw,e:=net.DialUDP(network,nil,socket.LocalAddr().(*net.UDPAddr))
+   if e!=nil{t.Fatal(e)}
+
+   size:=QuicInitialPacketSize(version)
+
+   client,e:=dialMirzaCloudflared(ctx,raw,&tls.Config{
+    RootCAs:roots,
+    ServerName:QuicEdgeSNI,
+    NextProtos:[]string{QuicEdgeALPN},
+   },&quic.Config{
+    HandshakeIdleTimeout:5*time.Second,
+    MaxIdleTimeout:5*time.Second,
+    KeepAlivePeriod:time.Second,
+    InitialPacketSize:size,
+    MaxIncomingStreams:1<<60,
+    MaxIncomingUniStreams:1<<60,
+    EnableDatagrams:true,
+   })
+   if e!=nil{t.Fatal(e)}
+   defer client.CloseWithError(0,"test cleanup")
+
+   server,e:=listener.Accept(ctx)
+   if e!=nil{t.Fatal(e)}
+   defer server.CloseWithError(0,"test cleanup")
+
+   if got:=observed.size.Load();got!=int64(size){
+    t.Fatalf("initial packet size: got %d want %d",got,size)
+   }
+
+   if network=="udp4"{
+    // Server has no keepalive. Native client must preserve the tunnel.
+    time.Sleep(6*time.Second)
+    if server.Context().Err()!=nil{
+     t.Fatal("idle tunnel disconnected")
+    }
+   }
+
+   cs,e:=client.OpenStream()
+   if e!=nil{t.Fatal(e)}
+   defer cs.Close()
+
+   if _,e=cs.Write([]byte("client"));e!=nil{t.Fatal(e)}
+
+   ss,e:=server.AcceptStream(ctx)
+   if e!=nil{t.Fatal(e)}
+   defer ss.Close()
+
+   b:=make([]byte,6)
+   if _,e=io.ReadFull(ss,b);e!=nil||string(b)!="client"{
+    t.Fatal("client stream",e,string(b))
+   }
+
+   reverse,e:=server.OpenStreamSync(ctx)
+   if e!=nil{t.Fatal(e)}
+   defer reverse.Close()
+
+   if _,e=reverse.Write([]byte("server"));e!=nil{t.Fatal(e)}
+
+   incoming,e:=client.AcceptStream(ctx)
+   if e!=nil{t.Fatal(e)}
+   defer incoming.Close()
+
+   if _,e=io.ReadFull(incoming,b);e!=nil||string(b)!="server"{
+    t.Fatal("server stream",e,string(b))
+   }
+
+   if e=client.SendDatagram([]byte("native UDP"));e!=nil{
+    t.Fatal(e)
+   }
+
+   data,e:=server.ReceiveDatagram(ctx)
+   if e!=nil||string(data)!="native UDP"{
+    t.Fatal("native datagram",e,string(data))
+   }
+
+   if e=server.SendDatagram([]byte("legacy UDP"));e!=nil{
+    t.Fatal(e)
+   }
+
+   data,e=client.ReceiveDatagram(ctx)
+   if e!=nil||string(data)!="legacy UDP"{
+    t.Fatal("legacy datagram",e,string(data))
+   }
+
+   if e=client.CloseWithError(17,"candidate-close");e!=nil{
+    t.Fatal(e)
+   }
+
+   select{
+   case <-server.Context().Done():
+    var appErr *quic.ApplicationError
+    if !errors.As(context.Cause(server.Context()),&appErr)||
+       appErr.ErrorCode!=17{
+     t.Fatal("wire close",context.Cause(server.Context()))
+    }
+   case <-ctx.Done():
+    t.Fatal("wire CONNECTION_CLOSE not received")
+   }
+
+   t.Logf("MIRZA_CLOUDFLARED=PASS IPv%d initial=%d streams=PASS datagrams=PASS close=PASS",version,size)
+  })
+ }
+}

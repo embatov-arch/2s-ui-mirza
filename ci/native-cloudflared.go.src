@@ -1,0 +1,191 @@
+//go:build with_cloudflared && with_quic && with_mirzaquic_purego && linux && (amd64 || arm64)
+
+package transport
+
+import (
+ "bytes"
+ "context"
+ "crypto/tls"
+ "net"
+ "sync"
+ "time"
+
+ "github.com/sagernet/quic-go"
+ "github.com/sagernet/sing-box/common/mirzaquic"
+ "mirzaquic/purego/congestion"
+ mq "mirzaquic/purego/transport"
+)
+
+func init() {
+ nativeDialQUIC = dialMirzaCloudflared
+}
+
+type mirzaCloudflaredConn struct {
+ peer *mirzaquic.NativePeer
+ access sync.Mutex
+ incoming []uint64
+ incomingReady chan struct{}
+ datagrams chan []byte
+}
+
+func dialMirzaCloudflared(
+ ctx context.Context,
+ raw net.Conn,
+ tc *tls.Config,
+ qc *quic.Config,
+) (quicConn,error) {
+ cfg,e:=mq.NewApplicationSettings(mq.ApplicationOptions{
+  TLS:tc,
+  ALPN:tc.NextProtos,
+  Algorithm:congestion.BBRAlgorithm,
+  Timeout:qc.HandshakeIdleTimeout,
+  Idle:qc.MaxIdleTimeout,
+  KeepAlive:qc.KeepAlivePeriod,
+  InitialPacketSize:int(qc.InitialPacketSize),
+  IncomingBidi:uint64(qc.MaxIncomingStreams),
+  IncomingUni:uint64(qc.MaxIncomingUniStreams),
+  Datagram:qc.EnableDatagrams,
+  DisablePMTU:qc.DisablePathMTUDiscovery,
+ })
+ if e!=nil {
+  _=raw.Close()
+  return nil,e
+ }
+
+ c:=&mirzaCloudflaredConn{
+  incomingReady:make(chan struct{},1),
+  datagrams:make(chan []byte,128),
+ }
+
+ setup,cancel:=context.WithTimeout(
+  ctx,qc.HandshakeIdleTimeout,
+ )
+ defer cancel()
+
+ _,e=mirzaquic.DialNativePeer(
+  setup,
+  context.WithoutCancel(ctx),
+  raw,
+  cfg,
+  nil,
+  func(p *mirzaquic.NativePeer){c.peer=p},
+  c.opened,
+  c.receive,
+  c.closed,
+ )
+ if e!=nil{return nil,e}
+ return c,nil
+}
+
+func(c *mirzaCloudflaredConn) opened(id uint64){
+ // Cloudflared accepts server-initiated bidirectional streams.
+ if id&3!=1{return}
+ c.access.Lock()
+ c.incoming=append(c.incoming,id)
+ c.access.Unlock()
+ select{
+ case c.incomingReady<-struct{}{}:
+ default:
+ }
+}
+
+func(c *mirzaCloudflaredConn) receive(data []byte){
+ // One ownership transfer from borrowed UDP storage.
+ // Preserve the original quic-go receive admission limit.
+ if len(c.datagrams)==cap(c.datagrams){return}
+ select{
+ case c.datagrams<-bytes.Clone(data):
+ default:
+ }
+}
+
+func(c *mirzaCloudflaredConn) closed(error){
+ c.access.Lock()
+ c.incoming=nil
+ c.access.Unlock()
+ for{
+  select{
+  case <-c.datagrams:
+  default:return
+  }
+ }
+}
+
+func(c *mirzaCloudflaredConn) OpenStream()(QuicStreamHandle,error){
+ id,e:=c.peer.Port.TryOpenBidi(c.peer.Context)
+ if e!=nil{return nil,e}
+ return c.stream(id),nil
+}
+
+func(c *mirzaCloudflaredConn) AcceptStream(ctx context.Context)(QuicStreamHandle,error){
+ for{
+  if e:=ctx.Err();e!=nil{return nil,e}
+  if e:=c.peer.Context.Err();e!=nil{return nil,e}
+
+  c.access.Lock()
+  if len(c.incoming)>0{
+   id:=c.incoming[0]
+   c.incoming=c.incoming[1:]
+   if len(c.incoming)==0{c.incoming=nil}
+   c.access.Unlock()
+   return c.stream(id),nil
+  }
+  c.access.Unlock()
+
+  select{
+  case <-ctx.Done():return nil,ctx.Err()
+  case <-c.peer.Context.Done():
+   return nil,context.Cause(c.peer.Context)
+  case <-c.incomingReady:
+  }
+ }
+}
+
+func(c *mirzaCloudflaredConn) stream(id uint64)*mirzaCloudflaredStream{
+ return &mirzaCloudflaredStream{
+  StreamConn:c.peer.Stream(id,nil),
+  peer:c.peer,
+  id:int64(id),
+ }
+}
+
+func(c *mirzaCloudflaredConn) ReceiveDatagram(ctx context.Context)([]byte,error){
+ select{
+ case <-ctx.Done():return nil,ctx.Err()
+ case <-c.peer.Context.Done():
+  return nil,context.Cause(c.peer.Context)
+ case data:=<-c.datagrams:
+  return data,nil
+ }
+}
+
+func(c *mirzaCloudflaredConn) SendDatagram(data []byte)error{
+ return c.peer.SendDatagram(data)
+}
+
+func(c *mirzaCloudflaredConn) LocalAddr()net.Addr{
+ return c.peer.LocalAddr()
+}
+
+func(c *mirzaCloudflaredConn) CloseWithError(code quic.ApplicationErrorCode,reason string)error{
+ return c.peer.CloseApplication(uint64(code),reason)
+}
+
+type mirzaCloudflaredStream struct{
+ *mirzaquic.StreamConn
+ peer *mirzaquic.NativePeer
+ id int64
+}
+
+func(s *mirzaCloudflaredStream) CancelRead(code quic.StreamErrorCode){
+ _=s.SetReadDeadline(time.Now())
+ _=s.peer.Port.CancelReadCode(s.id,uint64(code))
+}
+
+func(s *mirzaCloudflaredStream) CancelWrite(code quic.StreamErrorCode){
+ _=s.SetWriteDeadline(time.Now())
+ _=s.peer.Port.CancelWriteCode(s.id,uint64(code))
+}
+
+var _ quicConn=(*mirzaCloudflaredConn)(nil)
+var _ QuicStreamHandle=(*mirzaCloudflaredStream)(nil)
