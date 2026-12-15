@@ -54,6 +54,7 @@ jobs:
 
           PYMOD
 
+          gofmt -w core/quicgrace/*.go core/protocol/{tuic,hysteria,hysteria2}/users.go
           TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip
 
           CGO_ENABLED=1 go test -mod=mod \

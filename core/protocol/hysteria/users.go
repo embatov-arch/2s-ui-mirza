@@ -51,7 +51,7 @@ func (h *Inbound) sessions() *usersession.Registry {
 // socket before it listens -- so nothing here restates it (see
 // quicgrace.Options).
 func gracefulTLS(config tls.ServerConfig) tls.ServerConfig {
-	return quicgrace.Wrap(config, quicgrace.Options{})
+	return quicgrace.Wrap(config)
 }
 
 // KickUser cuts the sessions of a user who stays on the inbound -- see

@@ -59,10 +59,7 @@ func gracefulTLS(config tls.ServerConfig, obfuscated, realm bool) tls.ServerConf
 	if realm {
 		return config
 	}
-	return quicgrace.Wrap(config, quicgrace.Options{
-		DisableVersionNegotiationPackets: obfuscated,
-		StatelessReset:                   !obfuscated,
-	})
+	return quicgrace.Wrap(config)
 }
 
 // KickUser cuts the sessions of a user who stays on the inbound -- see

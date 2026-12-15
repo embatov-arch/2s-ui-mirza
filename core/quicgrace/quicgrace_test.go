@@ -134,15 +134,15 @@ func TestClosingTellsEveryClient(t *testing.T) {
 		listen func(qtls.ServerConfig, net.PacketConn) (qtls.Listener, error)
 	}{
 		{"Listen", func(c qtls.ServerConfig, pc net.PacketConn) (qtls.Listener, error) {
-			return c.Listen(pc, &quic.Config{})
+			return c.Listen(pc, &quic.Config{}, qtls.ListenOptions{StatelessReset: true})
 		}},
 		{"ListenEarly", func(c qtls.ServerConfig, pc net.PacketConn) (qtls.Listener, error) {
-			return c.ListenEarly(pc, &quic.Config{})
+			return c.ListenEarly(pc, &quic.Config{}, qtls.ListenOptions{StatelessReset: true})
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			listener, clients := connect(t, func(pc net.PacketConn) (qtls.Listener, error) {
-				wrapped := Wrap(serverTLS(t), Options{StatelessReset: true}).(qtls.ServerConfig)
+				wrapped := Wrap(serverTLS(t)).(qtls.ServerConfig)
 				return tc.listen(wrapped, pc)
 			}, 3)
 			_ = listener.Close()
@@ -161,7 +161,7 @@ func TestClosingTellsEveryClient(t *testing.T) {
 // rather than leaving a wrapper nobody needs.
 func TestUnwrappedCloseIsSilent(t *testing.T) {
 	listener, clients := connect(t, func(pc net.PacketConn) (qtls.Listener, error) {
-		return qtls.ListenWithOptions(pc, serverTLS(t), &quic.Config{}, qtls.ListenOptions{StatelessReset: true})
+		return qtls.Listen(pc, serverTLS(t), &quic.Config{}, qtls.ListenOptions{StatelessReset: true})
 	}, 1)
 	_ = listener.Close()
 	if err := closedWithin(clients[0], 2*time.Second); err != nil {
@@ -173,10 +173,10 @@ func TestUnwrappedCloseIsSilent(t *testing.T) {
 // qtls.ServerConfig, so a Wrap that lost that would silently do nothing.
 func TestWrapIsHonouredBySingQuic(t *testing.T) {
 	l, clients := connect(t, func(pc net.PacketConn) (qtls.Listener, error) {
-		return qtls.ListenWithOptions(pc, Wrap(serverTLS(t), Options{StatelessReset: true}), &quic.Config{}, qtls.ListenOptions{})
+		return qtls.Listen(pc, Wrap(serverTLS(t)), &quic.Config{}, qtls.ListenOptions{})
 	}, 1)
 	if _, ok := l.(*listener); !ok {
-		t.Fatalf("qtls.ListenWithOptions did not listen through Wrap, got %T", l)
+		t.Fatalf("qtls.Listen did not listen through Wrap, got %T", l)
 	}
 	_ = l.Close()
 	if err := closedWithin(clients[0], 2*time.Second); !isRemoteClose(err) {
@@ -185,7 +185,7 @@ func TestWrapIsHonouredBySingQuic(t *testing.T) {
 }
 
 func TestWrapNil(t *testing.T) {
-	if Wrap(nil, Options{}) != nil {
+	if Wrap(nil) != nil {
 		t.Fatal("a nil config must stay nil, or the service would take TLS as configured")
 	}
 }
