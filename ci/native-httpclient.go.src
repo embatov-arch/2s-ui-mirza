@@ -1,0 +1,304 @@
+//go:build with_mirzaquic_purego && linux && (amd64 || arm64)
+
+package httpclient
+
+import (
+	"context"
+	stdtls "crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"sync"
+	"time"
+
+	// The old HTTP/3 option and error types are only used by the existing
+	// fallback policy during A/B testing, not by the native transport.
+	oldh3 "github.com/sagernet/quic-go/http3"
+	"github.com/sagernet/sing-box/common/connpool"
+	"github.com/sagernet/sing-box/common/mirzaquic"
+	"github.com/sagernet/sing-box/common/mirzaquic/h3"
+	"github.com/sagernet/sing-box/common/tls"
+	"github.com/sagernet/sing-box/option"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"mirzaquic/purego/congestion"
+	mq "mirzaquic/purego/transport"
+)
+
+type nativeHTTP3Transport struct {
+	dialer    N.Dialer
+	tlsConfig tls.Config
+	options   option.QUICOptions
+	mu        sync.Mutex
+	closed    bool
+	pools     map[string]*connpool.ConnPool[*mirzaquic.NativePeer]
+}
+
+func newNativeHTTP3Transport(d N.Dialer, tc tls.Config, o option.QUICOptions) *nativeHTTP3Transport {
+	return &nativeHTTP3Transport{dialer: d, tlsConfig: tc, options: o, pools: make(map[string]*connpool.ConnPool[*mirzaquic.NativePeer])}
+}
+func (t *nativeHTTP3Transport) pool(authority string, cached bool) (*connpool.ConnPool[*mirzaquic.NativePeer], error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return nil, net.ErrClosed
+	}
+	p := t.pools[authority]
+	if p == nil {
+		if cached {
+			return nil, oldh3.ErrNoCachedConn
+		}
+		p = connpool.NewConnPool(connpool.ConnPoolOptions[*mirzaquic.NativePeer]{Mode: connpool.ConnPoolSingle, IsAlive: func(p *mirzaquic.NativePeer) bool { return p != nil && p.Context.Err() == nil }, Close: func(p *mirzaquic.NativePeer, _ error) { _ = p.Close() }})
+		t.pools[authority] = p
+	}
+	return p, nil
+}
+func (t *nativeHTTP3Transport) dial(ctx context.Context, address M.Socksaddr) (*mirzaquic.NativePeer, error) {
+	o := t.options
+	if time.Duration(o.KeepAlivePeriod) > 0 || o.InitialPacketSize != 0 && o.InitialPacketSize != 1200 || o.MaxConcurrentStreams > 0 {
+		return nil, errors.New("native HTTP/3: explicit keepalive, custom initial packet size or inbound stream limit not implemented")
+	}
+	timeout := 15 * time.Second
+	tc := &stdtls.Config{ServerName: address.AddrString()}
+	if t.tlsConfig != nil {
+		c := prepareTLSConfig(t.tlsConfig, address, []string{"h3"})
+		if c.HandshakeTimeout() > 0 {
+			timeout = c.HandshakeTimeout()
+		}
+		var e error
+		tc, e = c.STDConfig()
+		if e != nil {
+			return nil, e
+		}
+	}
+	if tc == nil || tc.InsecureSkipVerify {
+		return nil, errors.New("native HTTP/3 requires certificate verification")
+	}
+	setup, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cfg, e := h3.Settings(tc, false, congestion.BBRAlgorithm, timeout, time.Duration(o.IdleTimeout), o.StreamReceiveWindow.Value(), o.ConnectionReceiveWindow.Value(), 0, o.DisablePathMTUDiscovery)
+	if e != nil {
+		return nil, e
+	}
+	raw, e := t.dialer.DialContext(setup, N.NetworkUDP, address)
+	if e != nil {
+		return nil, e
+	}
+	var peer *mirzaquic.NativePeer
+	var control *h3.Control
+	// The connection's life is managed by the existing shared pool, never by
+	// the first request context. No per-request socket or QUIC owner.
+	p, e := mirzaquic.DialNativePeer(setup, context.WithoutCancel(ctx), raw, cfg, nil, func(p *mirzaquic.NativePeer) { peer = p; control = h3.NewControl(p) }, func(id uint64) {
+		if id&3 == 3 {
+			control.Incoming(id)
+		} else {
+			_ = peer.Close()
+		}
+	}, nil, nil)
+	if e != nil {
+		return nil, e
+	}
+	if e = control.Start(setup); e == nil {
+		e = control.Wait(setup)
+	}
+	if e != nil {
+		_ = p.Close()
+		return nil, e
+	}
+	return p, nil
+}
+func (t *nativeHTTP3Transport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return t.RoundTripOpt(r, oldh3.RoundTripOpt{})
+}
+func (t *nativeHTTP3Transport) RoundTripOpt(r *http.Request, opt oldh3.RoundTripOpt) (resp *http.Response, err error) {
+	if r.URL == nil || r.URL.Scheme != "https" || r.URL.Hostname() == "" || r.Method == http.MethodConnect {
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
+		return nil, errors.New("native HTTP/3 client candidate supports ordinary HTTPS requests, not CONNECT")
+	}
+	address := M.ParseSocksaddr(r.URL.Host)
+	if address.Port == 0 {
+		address.Port = 443
+	}
+	if !address.IsValid() {
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
+		return nil, errors.New("invalid HTTP/3 destination")
+	}
+	pool, e := t.pool(address.String(), opt.OnlyCachedConn)
+	if e != nil {
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
+		return nil, e
+	}
+	var p *mirzaquic.NativePeer
+	if opt.OnlyCachedConn {
+		var ok bool
+		p, ok = pool.AcquireCached()
+		if !ok {
+			if r.Body != nil {
+				_ = r.Body.Close()
+			}
+			return nil, oldh3.ErrNoCachedConn
+		}
+	} else {
+		p, _, e = pool.Acquire(r.Context(), func(ctx context.Context) (*mirzaquic.NativePeer, error) { return t.dial(ctx, address) })
+		if e != nil {
+			if r.Body != nil {
+				_ = r.Body.Close()
+			}
+			return nil, e
+		}
+	}
+	s, e := p.Open(r.Context(), false, nil)
+	if e != nil {
+		pool.Release(p, p.Context.Err() == nil)
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
+		if errors.Is(e, mq.ErrStreamLimit) {
+			return nil, oldh3.ErrNoMoreStreams
+		}
+		return nil, e
+	}
+	body := r.Body
+	var closeUpload sync.Once
+	closeBody := func() {
+		closeUpload.Do(func() {
+			if body != nil {
+				_ = body.Close()
+			}
+		})
+	}
+	if deadline, ok := r.Context().Deadline(); ok {
+		_ = s.SetDeadline(deadline)
+	}
+	stop := context.AfterFunc(r.Context(), func() { _ = s.SetDeadline(time.Now()); closeBody() })
+	resultBody := &nativeH3ResponseBody{reader: &h3.BodyReader{R: s}, close: func() {
+		stop()
+		_ = s.SetDeadline(time.Now())
+		closeBody()
+		_ = s.Close()
+		pool.Release(p, p.Context.Err() == nil)
+	}}
+	defer func() {
+		if err != nil {
+			_ = resultBody.Close()
+			if r.Context().Err() != nil {
+				err = r.Context().Err()
+			}
+		}
+	}()
+	headers := r.Header.Clone()
+	if headers == nil {
+		headers = make(http.Header)
+	}
+	if r.ContentLength > 0 {
+		headers.Set("Content-Length", strconv.FormatInt(r.ContentLength, 10))
+	}
+	authority := r.Host
+	if authority == "" {
+		authority = r.URL.Host
+	}
+	path := r.URL.RequestURI()
+	if path == "" {
+		path = "/"
+	}
+	method := r.Method
+	if method == "" {
+		method = http.MethodGet
+	}
+	if e = h3.WriteRequest(s, method, authority, path, headers); e != nil {
+		return nil, e
+	}
+	if body == nil || body == http.NoBody {
+		if e = s.CloseWrite(); e != nil {
+			return nil, e
+		}
+	} else {
+		go func() {
+			defer closeBody()
+			_, e := io.Copy(&h3UploadWriter{stream: s}, body)
+			if e == nil {
+				e = s.CloseWrite()
+			}
+			if e != nil {
+				_ = s.SetDeadline(time.Now())
+			}
+		}()
+	}
+	var status int
+	var rh http.Header
+	for {
+		status, rh, e = h3.ReadResponse(s)
+		if e != nil {
+			return nil, e
+		}
+		if status >= 200 {
+			break
+		}
+		if status == 101 {
+			return nil, errors.New("HTTP/3 forbids status 101")
+		}
+	}
+	contentLength := int64(-1)
+	if v := rh.Get("Content-Length"); v != "" {
+		contentLength, e = strconv.ParseInt(v, 10, 64)
+		if e != nil || contentLength < 0 {
+			return nil, errors.New("invalid HTTP/3 content-length")
+		}
+	}
+	return &http.Response{Status: fmt.Sprintf("%d %s", status, http.StatusText(status)), StatusCode: status, Proto: "HTTP/3.0", ProtoMajor: 3, Header: rh, Body: resultBody, ContentLength: contentLength, Request: r}, nil
+}
+
+type h3UploadWriter struct{ stream *mirzaquic.StreamConn }
+
+func (w *h3UploadWriter) Write(b []byte) (int, error) {
+	if e := h3.WriteFrame(w.stream, h3.DataFrame, b); e != nil {
+		return 0, e
+	}
+	return len(b), nil
+}
+
+type nativeH3ResponseBody struct {
+	reader io.Reader
+	once   sync.Once
+	close  func()
+}
+
+func (b *nativeH3ResponseBody) Read(p []byte) (int, error) {
+	n, e := b.reader.Read(p)
+	if e != nil {
+		_ = b.Close()
+	}
+	return n, e
+}
+func (b *nativeH3ResponseBody) Close() error { b.once.Do(b.close); return nil }
+func (t *nativeHTTP3Transport) CloseIdleConnections() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, p := range t.pools {
+		p.CloseIdle()
+	}
+}
+func (t *nativeHTTP3Transport) Close() error {
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return nil
+	}
+	t.closed = true
+	pools := t.pools
+	t.pools = nil
+	t.mu.Unlock()
+	for _, p := range pools {
+		_ = p.Close()
+	}
+	return nil
+}

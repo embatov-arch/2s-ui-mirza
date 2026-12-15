@@ -1,7 +1,7 @@
-name: Mirza J3 Hysteria2 Native Candidate
+name: Mirza J3 Native HTTP3 and Naive Candidate
 on:
   push:
-    branches: [integrate/hysteria2-native]
+    branches: [integrate/http3-native]
   workflow_dispatch:
 permissions:
   contents: read
@@ -76,6 +76,7 @@ jobs:
           python3 ci/integrate-j3.py .mirza-j3
           python3 ci/integrate-hysteria.py .mirza-j3
           python3 ci/integrate-hysteria2.py .mirza-j3
+          python3 ci/integrate-http3-native.py .mirza-j3
           gofmt -w core/quic_close_test.go core/quicgrace/*.go core/protocol/{tuic,hysteria,hysteria2}/users.go
       - name: Core compile and real regression tests
         run: |
@@ -104,6 +105,17 @@ jobs:
           set -Eeuo pipefail
           TAGS=with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
           CGO_ENABLED=0 go test -tags "$TAGS" -ldflags=-checklinkname=0 ./common/mirzaquic/h3 -count=1 -v 2>&1 | tee "$GITHUB_WORKSPACE/h3-tests.log"
+      - name: Native Naive inbound against legacy HTTP3 client
+        run: |
+          set -Eeuo pipefail
+          TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
+          MQ_NAIVE_NATIVE=1 CGO_ENABLED=1 go test -vet=off -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 -run '^TestNaiveIgnoresForwardedFor$' -count=1 -v -timeout=90s ./core 2>&1 | tee naive-native-tests.log
+      - name: Native HTTP3 client interoperability and connection reuse
+        working-directory: .mirza-j3/sing-box
+        run: |
+          set -Eeuo pipefail
+          TAGS=with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
+          CGO_ENABLED=0 go test -tags "$TAGS" -ldflags=-checklinkname=0 ./common/httpclient -run '^TestMirzaNativeHTTP3RoundTrip$' -count=1 -v -timeout=90s 2>&1 | tee "$GITHUB_WORKSPACE/http3-native-tests.log"
       - name: Dependency audit
         run: |
           set -Eeuo pipefail
@@ -124,4 +136,6 @@ jobs:
             quic-importers.log
             hysteria-engine-tests.log
             h3-tests.log
+            naive-native-tests.log
+            http3-native-tests.log
           if-no-files-found: warn

@@ -1,0 +1,54 @@
+//go:build with_mirzaquic_purego && linux && (amd64 || arm64)
+
+package h3
+
+import (
+	"crypto/tls"
+	"math/rand/v2"
+	"mirzaquic/purego/congestion"
+	"mirzaquic/purego/handshake"
+	"mirzaquic/purego/stream"
+	"mirzaquic/purego/transport"
+	"time"
+)
+
+// Settings uses the already established J3 memory and transport policy. No
+// application-specific rate limiter or packet batching is added.
+func Settings(tc *tls.Config, server bool, algo congestion.Algorithm, timeout, idle time.Duration, sw, cw, maxStreams uint64, disablePMTU bool) (transport.EstablishSettings, error) {
+	tc = tc.Clone()
+	tc.MinVersion = tls.VersionTLS13
+	tc.NextProtos = []string{"h3"}
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	if idle <= 0 {
+		idle = 60 * time.Second
+	}
+	if sw == 0 {
+		sw = 4 << 20
+	}
+	if cw == 0 {
+		cw = 64 << 20
+	}
+	if server {
+		if maxStreams == 0 {
+			maxStreams = 1 << 60
+		}
+	} else {
+		maxStreams = 0
+	}
+	mtu := 1452
+	if disablePMTU {
+		mtu = 1200
+	}
+	const budget = 384 * 1024 * 1024
+	cfg := transport.EstablishSettings{TLS: tc, Congestion: congestion.Settings{Algorithm: algo, Payload: uint64(mtu), RTT: 100 * time.Millisecond, Random: rand.Uint32N}, InitialRTT: 100 * time.Millisecond, Timeout: timeout, MTU: mtu, AckRanges: 128, CryptoWindow: 65536, CryptoBudget: stream.NewBudget(1 << 20), TXBudget: stream.NewBudget(budget), RXBudget: stream.NewBudget(budget), GSO: true, GRO: true}
+	for _, kv := range [][2]uint64{{handshake.InitialMaxData, cw}, {handshake.InitialMaxStreamDataBidiLocal, sw}, {handshake.InitialMaxStreamDataBidiRemote, sw}, {handshake.InitialMaxStreamDataUni, 65536}, {handshake.InitialMaxStreamsBidi, maxStreams}, {handshake.InitialMaxStreamsUni, 256}, {handshake.MaxUDPPayloadSize, uint64(mtu)}, {handshake.MaxDatagramFrameSize, 0}, {handshake.MaxAckDelay, 25}, {handshake.MaxIdleTimeout, uint64(max(time.Millisecond, idle) / time.Millisecond)}} {
+		v, e := handshake.UintParameter(kv[0], kv[1])
+		if e != nil {
+			return cfg, e
+		}
+		cfg.Parameters = append(cfg.Parameters, v)
+	}
+	return cfg, nil
+}

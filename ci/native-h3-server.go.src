@@ -1,0 +1,161 @@
+//go:build with_mirzaquic_purego && linux && (amd64 || arm64)
+
+package h3
+
+import (
+	"context"
+	"errors"
+	"github.com/sagernet/sing-box/common/mirzaquic"
+	"io"
+	"mirzaquic/purego/transport"
+	"net"
+	"net/http"
+	"sync"
+	"time"
+)
+
+// Server runs HTTP/3 on the existing native listener. The HTTP handler is
+// deliberately unchanged: Naive's auth, padding and routing stay above H3.
+type Server struct {
+	loop *transport.Loop
+	done chan struct{}
+	once sync.Once
+	err  error
+}
+
+func Serve(ctx context.Context, socket *net.UDPConn, cfg transport.EstablishSettings, handler http.Handler, onError func(error)) (*Server, error) {
+	if handler == nil {
+		return nil, errors.New("missing HTTP/3 handler")
+	}
+	s := &Server{done: make(chan struct{})}
+	origin := time.Now()
+	l, e := transport.NewServerLoop(socket, transport.ServerSettings{Establish: cfg, MaxConnections: 256, Accepted: func(info transport.HandshakeInfo, h *transport.SharedSession) (transport.SessionCallbacks, transport.LoopHooks, error) {
+		p, e := mirzaquic.NewNativePeer(ctx, h, socket.LocalAddr(), net.UDPAddrFromAddrPort(info.Peer))
+		if e != nil {
+			return transport.SessionCallbacks{}, transport.LoopHooks{}, e
+		}
+		c := NewControl(p)
+		// Start uses the same stream port, so it must run outside the QUIC owner.
+		go func() {
+			if e := c.Start(p.Context); e != nil {
+				_ = p.Close()
+			}
+		}()
+		cb := transport.SessionCallbacks{PullStreams: true, Opened: func(id uint64) {
+			switch id & 3 {
+			case 2:
+				c.Incoming(id)
+			case 0:
+				go func() {
+					str := p.Stream(id, nil)
+					defer str.Close()
+					if e := c.Wait(p.Context); e != nil {
+						return
+					}
+					first, e := ReadVarint(str)
+					if e != nil {
+						return
+					}
+					req, e := ReadRequest(p.Context, str, first)
+					if e != nil {
+						return
+					}
+					req.RemoteAddr = p.RemoteAddr().String()
+					state := info.TLS
+					req.TLS = &state
+					req.Body = &requestBody{BodyReader: BodyReader{R: str}, stream: str}
+					w := &responseWriter{stream: str, header: make(http.Header)}
+					defer func() {
+						if recover() != nil {
+							_ = str.Close()
+							return
+						}
+						w.finish()
+					}()
+					handler.ServeHTTP(w, req)
+				}()
+			default:
+				_ = p.Close()
+			}
+		}}
+		return cb, p.Hooks(nil), nil
+	}}, func() time.Duration { return time.Since(origin) })
+	if e != nil {
+		return nil, e
+	}
+	s.loop = l
+	go func() {
+		defer close(s.done)
+		e := l.Run(ctx, transport.LoopHooks{})
+		if e != nil && !errors.Is(e, context.Canceled) && !errors.Is(e, transport.ErrLoopClosed) && onError != nil {
+			onError(e)
+		}
+	}()
+	return s, nil
+}
+func (s *Server) Close() error { s.once.Do(func() { s.err = s.loop.Close(); <-s.done }); return s.err }
+
+type requestBody struct {
+	BodyReader
+	stream *mirzaquic.StreamConn
+	once   sync.Once
+}
+
+func (b *requestBody) Close() error { b.once.Do(func() { _ = b.stream.CloseRead() }); return nil }
+
+type responseWriter struct {
+	mu            sync.Mutex
+	stream        *mirzaquic.StreamConn
+	header        http.Header
+	wrote, closed bool
+	err           error
+}
+
+func (w *responseWriter) Header() http.Header { return w.header }
+func (w *responseWriter) writeHeader(status int) {
+	if w.wrote || w.closed {
+		return
+	}
+	w.wrote = true
+	w.err = WriteResponse(w.stream, status, w.header)
+}
+func (w *responseWriter) WriteHeader(status int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.writeHeader(status)
+}
+func (w *responseWriter) Write(b []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return 0, net.ErrClosed
+	}
+	w.writeHeader(http.StatusOK)
+	if w.err != nil {
+		return 0, w.err
+	}
+	if len(b) == 0 {
+		return 0, nil
+	}
+	if e := WriteFrame(w.stream, DataFrame, b); e != nil {
+		w.err = e
+		return 0, e
+	}
+	return len(b), nil
+}
+func (w *responseWriter) Flush() { w.mu.Lock(); defer w.mu.Unlock(); w.writeHeader(http.StatusOK) }
+func (w *responseWriter) finish() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return
+	}
+	w.writeHeader(http.StatusOK)
+	w.closed = true
+	_ = w.stream.CloseWrite()
+}
+func (w *responseWriter) Close() error { w.finish(); return w.stream.Close() }
+
+var _ http.ResponseWriter = (*responseWriter)(nil)
+var _ http.Flusher = (*responseWriter)(nil)
+var _ io.Closer = (*responseWriter)(nil)

@@ -1,0 +1,177 @@
+//go:build with_mirzaquic_purego && linux && (amd64 || arm64)
+
+package httpclient
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	stdtls "crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"errors"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	oldQUIC "github.com/sagernet/quic-go"
+	oldh3 "github.com/sagernet/quic-go/http3"
+	"github.com/sagernet/sing-box/common/mirzaquic/h3"
+	sbtls "github.com/sagernet/sing-box/common/tls"
+	"github.com/sagernet/sing-box/option"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"mirzaquic/purego/congestion"
+)
+
+type nativeH3TestTLS struct {
+	sbtls.Config
+	tc *stdtls.Config
+}
+
+func (t *nativeH3TestTLS) STDConfig() (*stdtls.Config, error) { return t.tc, nil }
+func (t *nativeH3TestTLS) HandshakeTimeout() time.Duration    { return 5 * time.Second }
+func (t *nativeH3TestTLS) Clone() sbtls.Config                { return &nativeH3TestTLS{tc: t.tc.Clone()} }
+func (t *nativeH3TestTLS) ServerName() string                 { return t.tc.ServerName }
+func (t *nativeH3TestTLS) SetServerName(s string)             { t.tc.ServerName = s }
+func (t *nativeH3TestTLS) SetNextProtos(p []string)           { t.tc.NextProtos = p }
+func (t *nativeH3TestTLS) NextProtos() []string               { return t.tc.NextProtos }
+
+type nativeH3CountingDialer struct {
+	N.Dialer
+	calls atomic.Int32
+}
+
+func (d *nativeH3CountingDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	d.calls.Add(1)
+	return d.Dialer.DialContext(ctx, network, destination)
+}
+
+func nativeH3TestCertificate(t *testing.T) (*stdtls.Config, *stdtls.Config) {
+	t.Helper()
+	key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if e != nil {
+		t.Fatal(e)
+	}
+	cert := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "h3.test"}, DNSNames: []string{"h3.test"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, BasicConstraintsValid: true}
+	der, e := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
+	if e != nil {
+		t.Fatal(e)
+	}
+	leaf, e := x509.ParseCertificate(der)
+	if e != nil {
+		t.Fatal(e)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	return &stdtls.Config{Certificates: []stdtls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}}, NextProtos: []string{"h3"}, MinVersion: stdtls.VersionTLS13}, &stdtls.Config{ServerName: "h3.test", RootCAs: roots, NextProtos: []string{"h3"}, MinVersion: stdtls.VersionTLS13}
+}
+
+func TestMirzaNativeHTTP3RoundTrip(t *testing.T) {
+	for _, nativeServer := range []bool{false, true} {
+		name := "legacy-server"
+		if nativeServer {
+			name = "native-server"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			serverTLS, clientTLS := nativeH3TestCertificate(t)
+			socket, e := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer socket.Close()
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/echo" || r.URL.Query().Get("v") != "1" {
+					w.WriteHeader(404)
+					return
+				}
+				body, e := io.ReadAll(r.Body)
+				if e != nil {
+					w.WriteHeader(400)
+					return
+				}
+				w.Header().Set("X-Response", "h3")
+				if r.Method == http.MethodGet {
+					body = []byte("get-ok")
+				}
+				_, _ = w.Write(body)
+			})
+			if nativeServer {
+				cfg, e := h3.Settings(serverTLS, true, congestion.BBRAlgorithm, 5*time.Second, 0, 0, 0, 0, false)
+				if e != nil {
+					t.Fatal(e)
+				}
+				srv, e := h3.Serve(ctx, socket, cfg, handler, func(e error) { t.Log(e) })
+				if e != nil {
+					t.Fatal(e)
+				}
+				defer srv.Close()
+			} else {
+				tr := &oldQUIC.Transport{Conn: socket}
+				defer tr.Close()
+				ln, e := tr.Listen(serverTLS, &oldQUIC.Config{})
+				if e != nil {
+					t.Fatal(e)
+				}
+				defer ln.Close()
+				srv := &oldh3.Server{Handler: handler}
+				defer srv.Close()
+				go func() {
+					for {
+						p, e := ln.Accept(ctx)
+						if e != nil {
+							return
+						}
+						go func() { _ = srv.ServeQUICConn(p) }()
+					}
+				}()
+			}
+			d := &nativeH3CountingDialer{Dialer: N.SystemDialer}
+			t.Setenv("MQ_HTTP3_NATIVE", "1")
+			tr := newHTTP3RoundTripper(d, &nativeH3TestTLS{tc: clientTLS}, option.QUICOptions{})
+			defer tr.Close()
+			uri := "https://" + socket.LocalAddr().String() + "/echo?v=1"
+			r, e := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if _, e = tr.RoundTripOpt(r, oldh3.RoundTripOpt{OnlyCachedConn: true}); !errors.Is(e, oldh3.ErrNoCachedConn) {
+				t.Fatal("cache-only request started a dial", e)
+			}
+			for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodGet} {
+				var body io.Reader
+				want := []byte("get-ok")
+				if method == http.MethodPost {
+					want = bytes.Repeat([]byte("mirza"), 1024)
+					body = bytes.NewReader(want)
+				}
+				r, e := http.NewRequestWithContext(ctx, method, uri, body)
+				if e != nil {
+					t.Fatal(e)
+				}
+				res, e := tr.RoundTrip(r)
+				if e != nil {
+					t.Fatal(e)
+				}
+				got, e := io.ReadAll(res.Body)
+				_ = res.Body.Close()
+				if e != nil || res.StatusCode != 200 || res.Header.Get("X-Response") != "h3" || !bytes.Equal(got, want) {
+					t.Fatalf("HTTP/3 %s: %d bytes=%d error=%v", method, res.StatusCode, len(got), e)
+				}
+			}
+			if d.calls.Load() != 1 {
+				t.Fatal("HTTP/3 connection not reused", d.calls.Load())
+			}
+			tr.CloseIdleConnections()
+			t.Log("MIRZA_HTTP3_ROUNDTRIP=PASS connection_reuse=PASS")
+		})
+	}
+}

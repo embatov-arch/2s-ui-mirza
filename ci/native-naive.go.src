@@ -1,0 +1,57 @@
+//go:build with_mirzaquic_purego && linux && (amd64 || arm64)
+
+package quic
+
+import (
+	"context"
+	"errors"
+	"github.com/sagernet/sing-box/common/listener"
+	"github.com/sagernet/sing-box/common/mirzaquic/h3"
+	"github.com/sagernet/sing-box/common/tls"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/logger"
+	"io"
+	"mirzaquic/purego/congestion"
+	"net"
+	"net/http"
+)
+
+func serveMirzaNaive(ctx context.Context, log logger.Logger, l *listener.Listener, handler http.Handler, tc tls.ServerConfig, o option.NaiveInboundOptions) (io.Closer, error) {
+	var algo congestion.Algorithm
+	switch o.QUICCongestionControl {
+	case "", "bbr":
+		algo = congestion.BBRAlgorithm
+	case "cubic":
+		algo = congestion.CubicAlgorithm
+	case "reno":
+		algo = congestion.RenoAlgorithm
+	default:
+		return nil, errors.New("unknown naive QUIC congestion controller")
+	}
+	if tc == nil {
+		return nil, errors.New("naive QUIC requires TLS")
+	}
+	conf, e := tc.STDConfig()
+	if e != nil {
+		return nil, e
+	}
+	cfg, e := h3.Settings(conf, true, algo, tc.HandshakeTimeout(), 0, 0, 0, 0, false)
+	if e != nil {
+		return nil, e
+	}
+	raw, e := l.ListenUDP()
+	if e != nil {
+		return nil, e
+	}
+	socket, ok := any(raw).(*net.UDPConn)
+	if !ok {
+		_ = raw.Close()
+		return nil, errors.New("native Naive requires original UDP socket")
+	}
+	srv, e := h3.Serve(ctx, socket, cfg, handler, func(e error) { log.Error("native naive HTTP/3: ", e) })
+	if e != nil {
+		_ = raw.Close()
+		return nil, e
+	}
+	return srv, nil
+}
