@@ -44,6 +44,12 @@ import (
  "mirzaquic/purego/wire"
 )
 
+func AppendUVariant(dst []byte,v uint64)[]byte{
+ out,e:=wire.AppendVarint(dst,v)
+ if e!=nil{panic(e)}
+ return out
+}
+
 func UVariantLen(v uint64) int {
  n:=wire.VarintLen(v)
  if n==0{panic(fmt.Sprintf("%#x doesn't fit into 62 bits",v))}
@@ -84,12 +90,13 @@ replace(p,'quicvarint.Read(bReader)','ReadUVariant(r)',4)
 replace(p,'quicvarint.Read(quicvarint.NewReader(reader))','ReadUVariant(reader)')
 replace(p,'quicvarint.Len(','UVariantLen(',5)
 s=get(p);a=s.index('// varintPut is like quicvarint.Append,');assert s[a:].count('func varintPut(')==1;F[p]=s[:a]
-p=hy/'packet.go';replace(p,'\t"github.com/sagernet/quic-go/quicvarint"\n','');replace(p,'quicvarint.Len(','protocol.UVariantLen(',2)
+p=hy/'packet.go';replace(p,'\t"github.com/sagernet/quic-go/quicvarint"\n','');replace(p,'quicvarint.Len(','protocol.UVariantLen(',2);replace(p,'quicvarint.Append(','protocol.AppendUVariant(')
 p=hy/'service.go';replace(p,'\t"github.com/sagernet/quic-go/quicvarint"\n','');replace(p,'quicvarint.Read(quicvarint.NewReader(stream))','protocol.ReadUVariant(stream)')
 # Fail if a production Hysteria2 source retains the old integer dependency.
 for p in hy.rglob('*.go'):
  if p.name.endswith('_test.go'):continue
  assert '"github.com/sagernet/quic-go/quicvarint"' not in get(p),p
+ assert 'quicvarint.' not in get(p),p
 
 new(proto/'native_varint_test.go','''package protocol
 import (
