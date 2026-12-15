@@ -31,6 +31,12 @@ func TestMirzaHysteria2ExplicitOptions(t *testing.T){
  testMirzaHysteria2Modes(t,[]string{"quic-options","quic-options-salamander"})
 }
 func testMirzaHysteria2Modes(t *testing.T,modes []string) {
+ testMirzaHysteria2ModesProfile(t,modes,false)
+}
+func TestMirzaHysteria2ChromeParrot(t *testing.T){
+ testMirzaHysteria2ModesProfile(t,[]string{"plain","salamander","gecko","gecko-sized","realm","realm-salamander","realm-gecko"},true)
+}
+func testMirzaHysteria2ModesProfile(t *testing.T,modes []string,chrome bool) {
 	target := echoServer(t)
 	cert, key := writeTestCert(t)
 	udpEcho, e := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -50,6 +56,7 @@ func testMirzaHysteria2Modes(t *testing.T,modes []string) {
 	}()
 	for _, mode := range modes {
 		for _, pair := range [][2]string{{"1", "1"}, {"1", "0"}, {"0", "1"}} {
+ if chrome&&pair[1]!="1"{continue}
 			t.Run(fmt.Sprintf("native-server-%s-native-client-%s-%s", pair[0], pair[1], mode), func(t *testing.T) {
 				t.Setenv("MQ_HYSTERIA2_SERVER", pair[0])
 				t.Setenv("MQ_HYSTERIA2_CLIENT", pair[1])
@@ -69,7 +76,7 @@ func testMirzaHysteria2Modes(t *testing.T,modes []string) {
  var mixedPort int
 				startTestCore(t, func() map[string]any {
 					mixedPort = freeTCPPort(t)
-					out := map[string]any{"type": "hysteria2", "tag": "out", "disable_chrome_parrot": true, "server": "127.0.0.1", "server_port": serverPort, "password": "p", "up_mbps": 100, "down_mbps": 100, "tls": map[string]any{"enabled": true, "server_name": "t.example.com", "alpn": []string{"h3"}, "certificate_path": cert}}
+					out := map[string]any{"type": "hysteria2", "tag": "out", "disable_chrome_parrot": !chrome, "server": "127.0.0.1", "server_port": serverPort, "password": "p", "up_mbps": 100, "down_mbps": 100, "tls": map[string]any{"enabled": true, "server_name": "t.example.com", "alpn": []string{"h3"}, "certificate_path": cert}}
 					if mode=="salamander"||mode=="realm-salamander"||mode=="quic-options-salamander"{out["obfs"]=map[string]any{"type":"salamander","password":"interop"}}
  if mode=="quic-options"||mode=="quic-options-salamander"{out["keep_alive_period"]="200ms";out["initial_packet_size"]=1232;out["idle_timeout"]="1s"}
  if mode=="gecko"||mode=="gecko-sized"||mode=="realm-gecko"{out["obfs"]=map[string]any{"type":"gecko","password":"interop"};if mode=="gecko-sized"{out["obfs"]=map[string]any{"type":"gecko","password":"interop","min_packet_size":600,"max_packet_size":1000}}}
@@ -102,6 +109,7 @@ func testMirzaHysteria2Modes(t *testing.T,modes []string) {
                     if _,e=io.ReadFull(conn,got);e!=nil||!bytes.Equal(got,payload){t.Fatalf("after idle echo: %v",e)}
                 }
 				mirzaHysteria2SOCKSUDP(t, address, udpEcho.LocalAddr().(*net.UDPAddr))
+ if chrome{t.Logf("MIRZA_HY2_CHROME=PASS mode=%s server=%s client=%s",mode,pair[0],pair[1])}
  t.Logf("MIRZA_HY2_MODE=PASS mode=%s server=%s client=%s",mode,pair[0],pair[1])
 			})
 		}

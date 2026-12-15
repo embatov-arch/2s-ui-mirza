@@ -250,6 +250,11 @@ func (s *hopUDPStats) run(stop <-chan struct{}, pc *net.UDPConn, prefix []byte) 
 func TestMirzaHysteria2LocalSocketHop(t *testing.T) { testMirzaHysteria2LocalSocketHop(t,false) }
 func TestMirzaHysteria2EmergencySocketHop(t *testing.T) { testMirzaHysteria2LocalSocketHop(t,true) }
 func testMirzaHysteria2LocalSocketHop(t *testing.T, emergency bool) {
+ testMirzaHysteria2LocalSocketHopProfile(t,emergency,false)
+}
+func TestMirzaHysteria2ChromePlannedHop(t *testing.T){testMirzaHysteria2LocalSocketHopProfile(t,false,true)}
+func TestMirzaHysteria2ChromeEmergencyHop(t *testing.T){testMirzaHysteria2LocalSocketHopProfile(t,true,true)}
+func testMirzaHysteria2LocalSocketHopProfile(t *testing.T, emergency, chrome bool) {
 	target := echoServer(t)
 	cert, key := writeTestCert(t)
 	udpEcho, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -288,7 +293,7 @@ func testMirzaHysteria2LocalSocketHop(t *testing.T, emergency bool) {
 				var mixedPort int
 				startTestCore(t, func() map[string]any {
 					mixedPort = freeTCPPort(t)
-					out := map[string]any{"type": "hysteria2", "tag": "out", "disable_chrome_parrot": true, "server": "127.0.0.1", "server_port": relay.fronts[0].LocalAddr().(*net.UDPAddr).Port, "server_ports": relay.ports(), "hop_interval": "5s", "password": "p", "up_mbps": 100, "down_mbps": 100, "tls": map[string]any{"enabled": true, "server_name": "t.example.com", "alpn": []string{"h3"}, "certificate_path": cert}}
+					out := map[string]any{"type": "hysteria2", "tag": "out", "disable_chrome_parrot": !chrome, "server": "127.0.0.1", "server_port": relay.fronts[0].LocalAddr().(*net.UDPAddr).Port, "server_ports": relay.ports(), "hop_interval": "5s", "password": "p", "up_mbps": 100, "down_mbps": 100, "tls": map[string]any{"enabled": true, "server_name": "t.example.com", "alpn": []string{"h3"}, "certificate_path": cert}}
 					if emergency{out["hop_interval"]="30s"}
 					apply(out)
 					return map[string]any{"log": map[string]any{"disabled": true}, "inbounds": []any{map[string]any{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": mixedPort}}, "outbounds": []any{out}}
@@ -358,6 +363,7 @@ func testMirzaHysteria2LocalSocketHop(t *testing.T, emergency bool) {
      }
      echo(2)
      if len(relay.snapshot())!=2{t.Fatal("extra emergency hop after recovery")}
+     if chrome{t.Logf("MIRZA_HY2_CHROME_HOP=PASS kind=emergency server=%s mode=%s",server,mode)}
      t.Logf("MIRZA_HY2_EMERGENCY_HOP=PASS server=%s mode=%s stream_resume=%s",server,mode,elapsed.Round(time.Millisecond))
      return
     }
@@ -367,7 +373,9 @@ func testMirzaHysteria2LocalSocketHop(t *testing.T, emergency bool) {
 				measured := 0
 				var prior localHopEvent
 				end := time.Now().Add(35 * time.Second)
-				for i := 1; measured < 5 && time.Now().Before(end); i++ {
+ targetPaths:=5
+ if chrome{targetPaths=2}
+ for i := 1; measured < targetPaths && time.Now().Before(end); i++ {
 					echo(i)
 					events := relay.snapshot()
 					if len(events) > measured {
@@ -412,8 +420,8 @@ func testMirzaHysteria2LocalSocketHop(t *testing.T, emergency bool) {
 					}
 					time.Sleep(80 * time.Millisecond)
 				}
-				if measured != 5 || len(seen) != 4 || len(sources) < 4 || len(upstreams) != 5 {
-					t.Fatalf("expected four switches across four destination and at least four source ports, measured=%d destination=%d source=%d upstream=%d", measured-1, len(seen),len(sources),len(upstreams))
+				if measured != targetPaths || len(seen) != min(4,targetPaths) || len(sources) < min(4,targetPaths) || len(upstreams) != targetPaths {
+					t.Fatalf("unexpected switch count or tuple reuse, switches=%d destination=%d source=%d upstream=%d", measured-1, len(seen),len(sources),len(upstreams))
 				}
 				for i := 100; i < 104; i++ {
 					echo(i)
@@ -425,7 +433,8 @@ func testMirzaHysteria2LocalSocketHop(t *testing.T, emergency bool) {
 				if good < 10 || gap > 750*time.Millisecond {
 					t.Fatalf("UDP continuity good=%d lost=%d max_gap=%s", good, lost, gap)
 				}
-				t.Logf("MIRZA_LOCAL_HOP=PASS server=%s mode=%s hops=4 ports=%d source_ports=%d upstream_ports=%d udp_good=%d udp_lost=%d max_udp_gap=%s", server, mode,len(seen),len(sources),len(upstreams), good, lost, gap.Round(time.Millisecond))
+				if chrome{t.Logf("MIRZA_HY2_CHROME_HOP=PASS kind=planned server=%s mode=%s",server,mode)}
+ t.Logf("MIRZA_LOCAL_HOP=PASS server=%s mode=%s hops=%d ports=%d source_ports=%d upstream_ports=%d udp_good=%d udp_lost=%d max_udp_gap=%s", server, mode,measured-1,len(seen),len(sources),len(upstreams), good, lost, gap.Round(time.Millisecond))
 			})
 		}
 	}
