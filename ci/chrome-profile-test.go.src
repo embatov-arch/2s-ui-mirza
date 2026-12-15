@@ -1,0 +1,247 @@
+//go:build linux && (amd64 || arm64)
+
+package transport
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"mirzaquic/purego/handshake"
+	"mirzaquic/purego/wire"
+	"net"
+	"net/netip"
+	"testing"
+	"time"
+)
+
+func checkChromeParameters(t *testing.T, p handshake.Parameters) {
+	t.Helper()
+	if len(p) != 13 {
+		t.Fatalf("unexpected TP count %d", len(p))
+	}
+	for _, kv := range [][2]uint64{
+		{handshake.MaxIdleTimeout, 30000}, {handshake.MaxUDPPayloadSize, 1472}, {handshake.InitialMaxData, 15728640},
+		{handshake.InitialMaxStreamDataBidiLocal, 6291456}, {handshake.InitialMaxStreamDataBidiRemote, 6291456}, {handshake.InitialMaxStreamDataUni, 6291456},
+		{handshake.InitialMaxStreamsBidi, 100}, {handshake.InitialMaxStreamsUni, 103}, {handshake.MaxDatagramFrameSize, 65536},
+	} {
+		if n, e := p.Numeric(kv[0]); e != nil || n != kv[1] {
+			t.Fatalf("TP %x=%d expected %d err=%v", kv[0], n, kv[1], e)
+		}
+	}
+	for _, id := range []uint64{handshake.AckDelayExponent, handshake.MaxAckDelay, handshake.DisableActiveMigration, handshake.ActiveCIDLimit} {
+		if _, ok := p.Get(id); ok {
+			t.Fatalf("unexpected explicit TP %x", id)
+		}
+	}
+	if b, ok := p.Get(handshake.InitialSourceCID); !ok || len(b) != 0 {
+		t.Fatal("SCID must be present and empty")
+	}
+	v, ok := p.Get(0x11)
+	if !ok || len(v) != 12 || binary.BigEndian.Uint32(v[:4]) != 1 {
+		t.Fatal("version information", v)
+	}
+	a, b := binary.BigEndian.Uint32(v[4:8]), binary.BigEndian.Uint32(v[8:12])
+	if a != 1 {
+		a, b = b, a
+	}
+	if a != 1 || b&0x0f0f0f0f != 0x0a0a0a0a {
+		t.Fatal("version GREASE", v)
+	}
+	if x, ok := p.Get(0x3128); !ok || !bytes.Equal(x, []byte("ORIG")) {
+		t.Fatal("connection options", x)
+	}
+	grease := 0
+	for _, x := range p {
+		if x.ID >= 1<<30 && x.ID%31 == 27 && len(x.Value) <= 15 {
+			grease++
+		}
+	}
+	if grease != 1 {
+		t.Fatal("reserved GREASE parameter", grease)
+	}
+}
+
+func TestMirzaChromeTransportProfile(t *testing.T) {
+	cc, _ := certConfigs(t)
+	base := establishConfig(cc)
+	base.MTU = 1452
+	base.Congestion.Payload = 1452
+	base.ChromeParrot = true
+	for _, addr := range []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:443"), netip.MustParseAddrPort("[::1]:443")} {
+		c, e := base.withChromeProfile(addr)
+		if e != nil {
+			t.Fatal(e)
+		}
+		want := 1250
+		if addr.Addr().Is6() {
+			want = 1230
+		}
+		if c.InitialPacketSize != want {
+			t.Fatal("initial size", c.InitialPacketSize, want)
+		}
+		p := append(c.Parameters, handshake.Parameter{ID: handshake.InitialSourceCID})
+		shuffleChromeParameters(p)
+		encoded, e := p.Marshal(false)
+		if e != nil {
+			t.Fatal(e)
+		}
+		decoded, e := handshake.ParseParameters(encoded, false)
+		if e != nil {
+			t.Fatal(e)
+		}
+		checkChromeParameters(t, decoded)
+	}
+	if base.InitialPacketSize != 0 || len(base.Parameters) == 12 {
+		t.Fatal("mutated input settings")
+	}
+	base.MTU = 1200
+	base.Congestion.Payload = 1200
+	if _, e := base.withChromeProfile(netip.MustParseAddrPort("127.0.0.1:443")); e == nil {
+		t.Fatal("impossible Initial size accepted")
+	}
+	t.Log("MIRZA_CHROME_PROFILE=PASS")
+}
+
+func TestMirzaChromeTransportSocket(t *testing.T) {
+	for _, family := range []string{"udp4", "udp6"} {
+		t.Run(family, func(t *testing.T) {
+			ip := net.IPv4(127, 0, 0, 1)
+			wantSize := 1250
+			if family == "udp6" {
+				ip = net.IPv6loopback
+				wantSize = 1230
+			}
+			listen := func() *net.UDPConn {
+				c, e := net.ListenUDP(family, &net.UDPAddr{IP: ip})
+				if e != nil {
+					t.Fatal(e)
+				}
+				t.Cleanup(func() { _ = c.Close() })
+				return c
+			}
+			client, server, relay := listen(), listen(), listen()
+			cc, sc := certConfigs(t)
+			cfgC, cfgS := establishConfig(cc), establishConfig(sc)
+			cfgC.ChromeParrot = true
+			cfgC.MTU = 1452
+			cfgC.Congestion.Payload = 1452
+			start := time.Now()
+			now := func() time.Duration { return time.Since(start) }
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			type initial struct{ size, scid, dcid int }
+			first := make(chan initial, 1)
+			go func() {
+				b := make([]byte, 65536)
+				captured := false
+				for {
+					n, from, e := relay.ReadFromUDPAddrPort(b)
+					if e != nil {
+						return
+					}
+					var dst netip.AddrPort
+					if from == addrOf(client) {
+						dst = addrOf(server)
+						if !captured {
+							h, e := wire.ParseHeader(b[:n], 0)
+							if e == nil && h.Kind == wire.Initial {
+								first <- initial{n, len(h.SCID), len(h.DCID)}
+								captured = true
+							}
+						}
+					} else if from == addrOf(server) {
+						dst = addrOf(client)
+					} else {
+						continue
+					}
+					if _, e = relay.WriteToUDPAddrPort(b[:n], dst); e != nil {
+						return
+					}
+				}
+			}()
+			serverInfo, clientInfo := make(chan HandshakeInfo, 1), make(chan HandshakeInfo, 1)
+			received := make(chan string, 1)
+			peerParams := make(chan handshake.Parameters, 1)
+			sl, e := NewServerLoop(server, ServerSettings{Establish: cfgS, MaxConnections: 2, Accepted: func(info HandshakeInfo, _ *SharedSession) (SessionCallbacks, LoopHooks, error) {
+				serverInfo <- info
+				once := false
+				return SessionCallbacks{Datagram: func(b []byte) { received <- string(b) }}, LoopHooks{Work: func(q *Session, _ time.Duration) error {
+					if !once {
+						once = true
+						peerParams <- q.peer
+					}
+					return nil
+				}}, nil
+			}}, now)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer sl.Close()
+			if bad, e := NewClientLoop(client, ClientSettings{MaxConnections: 2, ChromeParrot: true, PMTU: true}, now); e == nil {
+				_ = bad.Close()
+				t.Fatal("zero CID multiplexing accepted")
+			}
+			cl, e := NewClientLoop(client, ClientSettings{MaxConnections: 1, ChromeParrot: true, PMTU: true, GSO: true, GRO: true}, now)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer cl.Close()
+			if _, e = cl.Dial(addrOf(relay), cfgS, LoopHooks{}, nil); e == nil {
+				t.Fatal("ordinary profile on zero CID socket accepted")
+			}
+			suffix := [][]byte{[]byte("chrome-profile-datagram")}
+			_, e = cl.Dial(addrOf(relay), cfgC, LoopHooks{Datagrams: func(q *Session, at time.Duration) (bool, SendResult, error) {
+				if len(suffix) == 0 {
+					return false, SendResult{}, nil
+				}
+				out, e := q.SendDatagrams(at, suffix)
+				suffix = suffix[out.Accepted:]
+				return len(suffix) > 0, out, e
+			}}, func(info HandshakeInfo, _ *SharedSession) error { clientInfo <- info; return nil })
+			if e != nil {
+				t.Fatal(e)
+			}
+			sd, cd := make(chan error, 1), make(chan error, 1)
+			go func() { sd <- sl.Run(ctx, LoopHooks{}) }()
+			go func() { cd <- cl.Run(ctx, LoopHooks{}) }()
+			defer func() { cancel(); <-sd; <-cd }()
+			select {
+			case v := <-first:
+				if v != (initial{wantSize, 0, 8}) {
+					t.Fatalf("wrong first Initial: %+v", v)
+				}
+			case <-ctx.Done():
+				t.Fatal("first packet timeout")
+			}
+			var ci, si HandshakeInfo
+			select {
+			case ci = <-clientInfo:
+			case <-ctx.Done():
+				t.Fatal("client handshake timeout")
+			}
+			select {
+			case si = <-serverInfo:
+			case <-ctx.Done():
+				t.Fatal("server handshake timeout")
+			}
+			if len(ci.LocalCID) != 0 || len(si.RemoteCID) != 0 || len(ci.OriginalDestinationCID) != 8 || !bytes.Equal(ci.OriginalDestinationCID, si.OriginalDestinationCID) || len(ci.TLS.VerifiedChains) == 0 {
+				t.Fatal("CID or TLS binding failed")
+			}
+			select {
+			case p := <-peerParams:
+				checkChromeParameters(t, p)
+			case <-ctx.Done():
+				t.Fatal("peer parameter timeout")
+			}
+			select {
+			case v := <-received:
+				if v != "chrome-profile-datagram" {
+					t.Fatal(v)
+				}
+			case <-ctx.Done():
+				t.Fatal("data transfer timeout")
+			}
+			t.Logf("MIRZA_CHROME_SOCKET=PASS family=%s initial=%d scid=0 dcid=8", family, wantSize)
+		})
+	}
+}

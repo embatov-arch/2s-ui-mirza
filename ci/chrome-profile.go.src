@@ -1,0 +1,120 @@
+//go:build linux && (amd64 || arm64)
+
+package transport
+
+// Values and wire format adapted from SagerNet/quic-go, revision
+// 086ba0c42a41c694af784a4a4fb3780485d4a572:
+// chrome_parrot.go, internal/wire/transport_parameters_chrome.go,
+// transport.go and internal/protocol/connection_id.go.
+// This profile changes only an explicit client. The normal transport and
+// all server and multiplexed-client paths retain their existing defaults.
+
+import (
+	"crypto/rand"
+	"encoding/binary"
+	"mirzaquic/purego/handshake"
+	"mirzaquic/purego/wire"
+	"net/netip"
+)
+
+const (
+	chromeIdleMillis       = 30000
+	chromeStreamWindow     = 6291456
+	chromeConnectionWindow = 15728640
+	chromeBidiStreams      = 100
+	chromeUniStreams       = 103
+	chromeInitialIPv4      = 1250
+	chromeInitialIPv6      = 1230
+	chromeReceiveSize      = 1472
+	chromeDatagramSize     = 65536
+	chromeInitialDCIDLen   = 8
+)
+
+func chromeRandomN(n uint64) uint64 {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return binary.BigEndian.Uint64(b[:]) % n
+}
+
+func chromeVersionInformation() []byte {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	for i := range b {
+		b[i] = b[i]&0xf0 | 0x0a
+	}
+	v := [2]uint32{1, binary.BigEndian.Uint32(b[:])}
+	if chromeRandomN(2) == 1 {
+		v[0], v[1] = v[1], v[0]
+	}
+	out := binary.BigEndian.AppendUint32(nil, 1)
+	for _, n := range v {
+		out = binary.BigEndian.AppendUint32(out, n)
+	}
+	return out
+}
+
+func chromeGreaseParameter() handshake.Parameter {
+	const nMin = (1<<30 - 27 + 30) / 31
+	const nMax = (1<<62 - 1 - 27) / 31
+	n := nMin + chromeRandomN(nMax-nMin)
+	val := make([]byte, chromeRandomN(16))
+	_, _ = rand.Read(val)
+	return handshake.Parameter{ID: 31*n + 27, Value: val}
+}
+
+func shuffleChromeParameters(p handshake.Parameters) {
+	for i := len(p) - 1; i > 0; i-- {
+		j := int(chromeRandomN(uint64(i + 1)))
+		p[i], p[j] = p[j], p[i]
+	}
+}
+
+// The original pins the advertised settings rather than only changing their
+// serialization. These values therefore reach both TLS and NewSession's
+// existing stream/connection flow control. Omitted values use RFC defaults.
+// The actual local CID is appended by establishing.init, then shuffled.
+func (c EstablishSettings) withChromeProfile(peer netip.AddrPort) (EstablishSettings, error) {
+	if !c.ChromeParrot {
+		return c, nil
+	}
+	if !peer.IsValid() {
+		return c, wire.ErrInvalid
+	}
+	c.InitialPacketSize = chromeInitialIPv4
+	if peer.Addr().Unmap().Is6() {
+		c.InitialPacketSize = chromeInitialIPv6
+	}
+	// Never advertise or send a profile that the caller's path cannot carry.
+	// This candidate refuses an MTU below Chrome's Initial rather than silently
+	// overriding an explicit path constraint.
+	if c.MTU < c.InitialPacketSize {
+		return c, wire.ErrInvalid
+	}
+	var p handshake.Parameters
+	for _, kv := range [][2]uint64{
+		{handshake.MaxIdleTimeout, chromeIdleMillis},
+		{handshake.MaxUDPPayloadSize, chromeReceiveSize},
+		{handshake.InitialMaxData, chromeConnectionWindow},
+		{handshake.InitialMaxStreamDataBidiLocal, chromeStreamWindow},
+		{handshake.InitialMaxStreamDataBidiRemote, chromeStreamWindow},
+		{handshake.InitialMaxStreamDataUni, chromeStreamWindow},
+		{handshake.InitialMaxStreamsBidi, chromeBidiStreams},
+		{handshake.InitialMaxStreamsUni, chromeUniStreams},
+		{handshake.MaxDatagramFrameSize, chromeDatagramSize},
+	} {
+		v, e := handshake.UintParameter(kv[0], kv[1])
+		if e != nil {
+			return c, e
+		}
+		p = append(p, v)
+	}
+	p = append(p, handshake.Parameter{ID: 0x11, Value: chromeVersionInformation()}, handshake.Parameter{ID: 0x3128, Value: []byte("ORIG")}, chromeGreaseParameter())
+	c.Parameters = p
+	return c, nil
+}
+
+func chromeClientIDs() (local, original []byte, e error) {
+	original = make([]byte, chromeInitialDCIDLen)
+	_, e = rand.Read(original)
+	return nil, original, e
+}
