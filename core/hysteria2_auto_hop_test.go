@@ -72,7 +72,7 @@ func TestMirzaHysteria2AutomaticPortHop(t *testing.T){
   for i:=1;time.Now().Before(deadline);i++{echo(i);select{case <-relay.changed:switched=true;default:};if switched{break};time.Sleep(150*time.Millisecond)}
   if !switched{t.Fatal("automatic destination-port hop did not occur")}
   relay.mu.Lock();before:=relay.received[relay.active];changedSource:=relay.changedSource;relay.mu.Unlock()
-  if changedSource{t.Fatal("unexpected replacement of the original client UDP socket")}
+  if !changedSource{t.Fatal("native client did not rotate its local UDP socket")}
   // Old port is now blocked. The same TCP stream and UDP association setup
   // must still work via the alternative; a probe alone cannot pass this test.
   for i:=100;i<104;i++{echo(i)}

@@ -1,0 +1,60 @@
+//go:build linux && (amd64 || arm64)
+
+package netbatch
+
+import (
+	"errors"
+	"net"
+	"syscall"
+)
+
+// HopBinding is just a borrowed descriptor and the existing byte hooks.
+// A Batch retains all send/receive slabs, obfuscation, scratch and statistics.
+type HopBinding struct {
+	raw         syscall.RawConn
+	read, write func(int64)
+	ecn, v4     bool
+	tos4, tos6  uint8
+}
+
+func (b *Batch) HopBinding() HopBinding {
+	return HopBinding{b.raw, b.onReadBytes, b.onWriteBytes, b.ecn, b.connectedV4, b.tos4, b.tos6}
+}
+func (b *Batch) useHopBinding(v HopBinding) {
+	b.raw, b.onReadBytes, b.onWriteBytes = v.raw, v.read, v.write
+	b.ecn, b.connectedV4, b.tos4, b.tos6 = v.ecn, v.v4, v.tos4, v.tos6
+}
+func (b *Batch) PrepareHopBinding(c *net.UDPConn, gro, pmtu bool, read, write func(int64)) (HopBinding, error) {
+	if c == nil || c.RemoteAddr() != nil || b.connectedPeer.IsValid() {
+		return HopBinding{}, errors.New("hop socket must be unconnected")
+	}
+	raw, e := c.SyscallConn()
+	if e != nil {
+		return HopBinding{}, e
+	}
+	old := b.HopBinding()
+	v := HopBinding{raw: raw, read: read, write: write}
+	b.useHopBinding(v)
+	defer b.useHopBinding(old)
+	if gro {
+		if e = raw.Control(func(fd uintptr) { _ = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_UDP, udpGRO, 1) }); e != nil {
+			return HopBinding{}, e
+		}
+	}
+	b.EnableECN()
+	if pmtu {
+		if e = b.EnablePMTU(); e != nil {
+			return HopBinding{}, e
+		}
+	}
+	if read != nil || write != nil {
+		b.RaiseMeasurementSocketBuffers()
+	}
+	return b.HopBinding(), nil
+}
+func (b *Batch) TryReceiveHop(v HopBinding, consume func(Packet)) (int, error) {
+	old := b.HopBinding()
+	b.useHopBinding(v)
+	defer b.useHopBinding(old)
+	return b.TryReceive(consume)
+}

@@ -1,0 +1,188 @@
+//go:build linux && (amd64 || arm64)
+
+package transport
+
+import (
+	"context"
+	"io"
+	"mirzaquic/purego/netbatch"
+	"mirzaquic/purego/recovery"
+	"mirzaquic/purego/wire"
+	"net"
+	"net/netip"
+	"syscall"
+)
+
+// HopSocket carries only socket ownership and accounting hooks. All sockets
+// use the one original Batch, QUIC session, owner and recovery controller.
+type HopSocket struct {
+	Socket                *net.UDPConn
+	Owner                 io.Closer
+	ReadBytes, WriteBytes func(int64)
+}
+type localHopPath struct {
+	peer          netip.AddrPort
+	local         string
+	fd            int
+	binding       netbatch.HopBinding
+	owner         io.Closer
+	writeInterest bool
+}
+type localSocketHop struct {
+	loop                         *Loop
+	open                         func(context.Context, netip.AddrPort) (HopSocket, error)
+	life                         context.Context
+	current, candidate, previous *localHopPath
+	writeFD                      int
+}
+
+func (l *Loop) initLocalHop(c ClientSettings) error {
+	if c.OpenHopSocket == nil {
+		return nil
+	}
+	if c.MaxConnections != 1 || l.socket.RemoteAddr() != nil || c.InitialHopOwner == nil {
+		return recovery.ErrState
+	}
+	h := &localSocketHop{loop: l, open: c.OpenHopSocket, life: c.HopContext, current: &localHopPath{fd: l.fd, local: l.socket.LocalAddr().String(), binding: l.shared.batch.HopBinding(), owner: c.InitialHopOwner}, writeFD: l.fd}
+	if h.life == nil {
+		return recovery.ErrState
+	}
+	l.shared.hop = h
+	l.shared.batch.SetHopRoute(h.route)
+	return nil
+}
+func (h *localSocketHop) route(peer netip.AddrPort) (netbatch.HopBinding, bool) {
+	p := h.current
+	if h.candidate != nil && peer == h.candidate.peer {
+		p = h.candidate
+	} else if h.previous != nil && peer == h.previous.peer {
+		p = h.previous
+	}
+	if p == nil {
+		return netbatch.HopBinding{}, false
+	}
+	h.writeFD = p.fd
+	return p.binding, true
+}
+func (h *localSocketHop) find(fd int) *localHopPath {
+	for _, p := range [3]*localHopPath{h.current, h.candidate, h.previous} {
+		if p != nil && p.fd == fd {
+			return p
+		}
+	}
+	return nil
+}
+func (h *localSocketHop) closePath(p *localHopPath) {
+	if p == nil {
+		return
+	}
+	_ = syscall.EpollCtl(h.loop.ep, syscall.EPOLL_CTL_DEL, p.fd, nil)
+	if p.owner != nil {
+		_ = p.owner.Close()
+	}
+	if h.writeFD == p.fd && h.current != nil {
+		h.writeFD = h.current.fd
+	}
+}
+func (h *localSocketHop) dropPrevious(q *Session) {
+	if h.previous != nil {
+		q.dropPortResponses(h.previous.peer)
+		h.closePath(h.previous)
+		h.previous = nil
+	}
+}
+func (h *localSocketHop) prepare(q *Session, peer netip.AddrPort) error {
+	if h.candidate != nil {
+		return recovery.ErrState
+	}
+	h.current.peer = q.s.peer
+	// A previous grace path is no longer needed when a new hop begins.
+	h.dropPrevious(q)
+	q.portPath.previous = netip.AddrPort{}
+	c := h.loop.shared.client
+	// Resolve once during the original dial. Reopen through that same dialer
+	// using the already resolved peer, so network binding/protection survive.
+	ctx, cancel := context.WithTimeout(h.life, q.portHop.settings.min)
+	defer cancel()
+	s, e := h.open(ctx, peer)
+	if e != nil {
+		return e
+	}
+	keep := false
+	defer func() {
+		if !keep && s.Owner != nil {
+			_ = s.Owner.Close()
+		}
+	}()
+	if s.Socket == nil || s.Owner == nil || s.Socket.RemoteAddr() != nil {
+		return recovery.ErrState
+	}
+	if s.Socket.LocalAddr().String() == h.current.local {
+		return recovery.ErrState
+	}
+	binding, e := h.loop.shared.batch.PrepareHopBinding(s.Socket, c.GRO, c.PMTU, s.ReadBytes, s.WriteBytes)
+	if e != nil {
+		return e
+	}
+	raw, e := s.Socket.SyscallConn()
+	if e != nil {
+		return e
+	}
+	fd := -1
+	var reg error
+	e = raw.Control(func(v uintptr) {
+		fd = int(v)
+		if h.find(fd) != nil {
+			reg = recovery.ErrState
+			return
+		}
+		reg = h.loop.add(fd, syscall.EPOLLIN)
+	})
+	if e != nil {
+		return e
+	}
+	if reg != nil {
+		return reg
+	}
+	h.candidate = &localHopPath{peer: peer, local: s.Socket.LocalAddr().String(), fd: fd, binding: binding, owner: s.Owner}
+	keep = true
+	return nil
+}
+func (h *localSocketHop) finish(q *Session) {
+	if h.candidate == nil {
+		return
+	}
+	if q.s.peer == h.candidate.peer {
+		h.dropPrevious(q)
+		h.previous, h.current = h.current, h.candidate
+		h.candidate = nil
+		h.writeFD = h.current.fd
+	} else {
+		q.dropPortResponses(h.candidate.peer)
+		h.closePath(h.candidate)
+		h.candidate = nil
+	}
+}
+func (q *Session) dropPortResponses(peer netip.AddrPort) {
+	for k, c := range q.s.controls {
+		if c.frame.Type == wire.FramePathResponse && c.pathPeer == peer {
+			delete(q.s.controls, k)
+		}
+	}
+}
+func (h *localSocketHop) setWritable(enable bool) error {
+	for _, p := range [3]*localHopPath{h.current, h.candidate, h.previous} {
+		if p != nil {
+			if e := h.loop.setSocketWritable(p.fd, &p.writeInterest, enable && h.writeFD == p.fd); e != nil {
+				return e
+			}
+		}
+	}
+	return nil
+}
+func (h *localSocketHop) close() {
+	h.closePath(h.candidate)
+	h.closePath(h.previous)
+	h.closePath(h.current)
+	h.candidate, h.previous, h.current = nil, nil, nil
+}
