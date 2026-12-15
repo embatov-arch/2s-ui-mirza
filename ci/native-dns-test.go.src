@@ -1,0 +1,253 @@
+//go:build with_mirzaquic_purego && linux && (amd64 || arm64)
+
+package quic
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	stdtls "crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"errors"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/url"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	mDNS "github.com/miekg/dns"
+	oldQUIC "github.com/sagernet/quic-go"
+	oldH3 "github.com/sagernet/quic-go/http3"
+	sbtls "github.com/sagernet/sing-box/common/tls"
+	dnsTransport "github.com/sagernet/sing-box/dns/transport"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+)
+
+type mirzaDNSTestTLS struct {
+	sbtls.Config
+	tc *stdtls.Config
+}
+
+func (t mirzaDNSTestTLS) STDConfig() (*stdtls.Config, error) { return t.tc, nil }
+func (t mirzaDNSTestTLS) HandshakeTimeout() time.Duration    { return 5 * time.Second }
+
+func mirzaDNSCertificate(t *testing.T, alpn string) (*stdtls.Config, *stdtls.Config) {
+	t.Helper()
+	key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if e != nil {
+		t.Fatal(e)
+	}
+	cert := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "dns.test"}, DNSNames: []string{"dns.test"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, BasicConstraintsValid: true}
+	der, e := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
+	if e != nil {
+		t.Fatal(e)
+	}
+	leaf, e := x509.ParseCertificate(der)
+	if e != nil {
+		t.Fatal(e)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	server := &stdtls.Config{Certificates: []stdtls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}}, NextProtos: []string{alpn}, MinVersion: stdtls.VersionTLS13}
+	client := &stdtls.Config{ServerName: "dns.test", RootCAs: roots, NextProtos: []string{alpn}, MinVersion: stdtls.VersionTLS13}
+	return server, client
+}
+
+// Legacy server is intentional: verify the native client against an
+// independent wire implementation, with certificate validation enabled.
+func TestMirzaNativeDNSInterop(t *testing.T) {
+	for _, alpn := range []string{"doq", "h3"} {
+		t.Run(alpn, func(t *testing.T) {
+			life, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			serverTLS, clientTLS := mirzaDNSCertificate(t, alpn)
+			pc, e := net.ListenPacket("udp", "127.0.0.1:0")
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer pc.Close()
+			tr := &oldQUIC.Transport{Conn: pc}
+			defer tr.Close()
+			listener, e := tr.Listen(serverTLS, &oldQUIC.Config{})
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer listener.Close()
+			var accepts atomic.Int32
+			slowStarted, fastStarted, releaseFast := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var slowOnce, fastOnce sync.Once
+			answer := func(q *mDNS.Msg) (*mDNS.Msg, error) {
+				if len(q.Question) != 1 || q.Id != 0 {
+					return nil, errors.New("invalid DNS request")
+				}
+				switch q.Question[0].Name {
+				case "slow.test.":
+					slowOnce.Do(func() { close(slowStarted) })
+					<-life.Done()
+					return nil, life.Err()
+				case "fast.test.":
+					fastOnce.Do(func() { close(fastStarted) })
+					select {
+					case <-releaseFast:
+					case <-life.Done():
+						return nil, life.Err()
+					}
+				}
+				a := new(mDNS.Msg)
+				a.SetReply(q)
+				a.Answer = []mDNS.RR{&mDNS.A{Hdr: mDNS.RR_Header{Name: q.Question[0].Name, Rrtype: mDNS.TypeA, Class: mDNS.ClassINET, Ttl: 60}, A: net.IPv4(192, 0, 2, 1)}}
+				return a, nil
+			}
+			if alpn == "h3" {
+				server := &oldH3.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != http.MethodPost || r.URL.Path != "/dns-query" || r.Header.Get("Content-Type") != dnsTransport.MimeType {
+						w.WriteHeader(400)
+						return
+					}
+					data, e := io.ReadAll(io.LimitReader(r.Body, 65536))
+					if e != nil {
+						w.WriteHeader(400)
+						return
+					}
+					q := new(mDNS.Msg)
+					if e = q.Unpack(data); e != nil {
+						w.WriteHeader(400)
+						return
+					}
+					a, e := answer(q)
+					if e != nil {
+						return
+					}
+					b, e := a.Pack()
+					if e != nil {
+						return
+					}
+					w.Header().Set("Content-Type", dnsTransport.MimeType)
+					_, _ = w.Write(b)
+				})}
+				defer server.Close()
+				go func() {
+					for {
+						c, e := listener.Accept(life)
+						if e != nil {
+							return
+						}
+						accepts.Add(1)
+						go func() { _ = server.ServeQUICConn(c) }()
+					}
+				}()
+			} else {
+				go func() {
+					for {
+						c, e := listener.Accept(life)
+						if e != nil {
+							return
+						}
+						accepts.Add(1)
+						go func() {
+							for {
+								s, e := c.AcceptStream(life)
+								if e != nil {
+									return
+								}
+								go func() {
+									defer s.Close()
+									q, e := dnsTransport.ReadMessage(s)
+									if e != nil {
+										return
+									}
+									a, e := answer(q)
+									if e != nil {
+										return
+									}
+									_ = dnsTransport.WriteMessage(s, 0, a)
+								}()
+							}
+						}()
+					}
+				}()
+			}
+			address := M.SocksaddrFromNet(pc.LocalAddr()).Unwrap()
+			n := newNativeDNS(life, N.SystemDialer, address, mirzaDNSTestTLS{tc: clientTLS}, alpn)
+			defer n.pool.Close()
+			var exchange func(context.Context, *mDNS.Msg) (*mDNS.Msg, error)
+			if alpn == "h3" {
+				p := &HTTP3Transport{native: n, destination: &url.URL{Scheme: "https", Host: "dns.test", Path: "/dns-query"}}
+				exchange = p.Exchange
+			} else {
+				p := &Transport{native: n}
+				exchange = p.Exchange
+			}
+			query := func(ctx context.Context, name string) error {
+				q := new(mDNS.Msg)
+				q.SetQuestion(name, mDNS.TypeA)
+				q.Id = 1234
+				r, e := exchange(ctx, q)
+				if e != nil {
+					return e
+				}
+				if r == nil || r.Id != 0 || len(r.Answer) != 1 || r.Answer[0].Header().Name != name {
+					return errors.New("bad DNS answer")
+				}
+				a, ok := r.Answer[0].(*mDNS.A)
+				if !ok || !a.A.Equal(net.IPv4(192, 0, 2, 1)) {
+					return errors.New("wrong DNS payload")
+				}
+				return nil
+			}
+			ctx, stop := context.WithTimeout(life, 5*time.Second)
+			if e = query(ctx, "warm.test."); e != nil {
+				stop()
+				t.Fatal(e)
+			}
+			stop()
+			slowCtx, stopSlow := context.WithCancel(life)
+			defer stopSlow()
+			slowResult, fastResult := make(chan error, 1), make(chan error, 1)
+			go func() { slowResult <- query(slowCtx, "slow.test.") }()
+			select {
+			case <-slowStarted:
+			case <-life.Done():
+				t.Fatal("slow request not received")
+			}
+			go func() { fastResult <- query(life, "fast.test.") }()
+			select {
+			case <-fastStarted:
+			case <-life.Done():
+				t.Fatal("concurrent request not received")
+			}
+			stopSlow()
+			select {
+			case e := <-slowResult:
+				if !errors.Is(e, context.Canceled) {
+					t.Fatalf("slow query: %v", e)
+				}
+			case <-life.Done():
+				t.Fatal("slow cancellation blocked")
+			}
+			close(releaseFast)
+			select {
+			case e := <-fastResult:
+				if e != nil {
+					t.Fatal("healthy concurrent query failed:", e)
+				}
+			case <-life.Done():
+				t.Fatal("fast response blocked")
+			}
+			if e = query(life, "reuse.test."); e != nil {
+				t.Fatal(e)
+			}
+			if accepts.Load() != 1 {
+				t.Fatalf("expected one reused QUIC connection, accepted %d", accepts.Load())
+			}
+			t.Logf("MIRZA_DNS_%s_INTEROP=PASS connections=%d cancellation_isolation=PASS", alpn, accepts.Load())
+		})
+	}
+}
