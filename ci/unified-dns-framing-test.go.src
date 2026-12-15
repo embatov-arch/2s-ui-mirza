@@ -1,0 +1,34 @@
+package transport
+
+import (
+	"bytes"
+	mDNS "github.com/miekg/dns"
+	"net"
+	"testing"
+)
+
+func TestMirzaDNSCompressedAnswerFraming(t *testing.T) {
+	q := new(mDNS.Msg)
+	q.SetQuestion("long.repeated.name.example.test.", mDNS.TypeA)
+	a := new(mDNS.Msg)
+	a.SetReply(q)
+	for i := 0; i < 32; i++ {
+		a.Answer = append(a.Answer, &mDNS.A{Hdr: mDNS.RR_Header{Name: q.Question[0].Name, Rrtype: mDNS.TypeA, Class: mDNS.ClassINET, Ttl: 60}, A: net.IPv4(192, 0, 2, 1)})
+	}
+	var b bytes.Buffer
+	if e := WriteMessage(&b, 0, a); e != nil {
+		t.Fatal(e)
+	}
+	out, e := ReadMessage(&b)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(out.Answer) != len(a.Answer) || out.Id != 0 || b.Len() != 0 {
+		t.Fatal("incorrect compressed DNS message")
+	}
+	for _, rr := range out.Answer {
+		if !rr.(*mDNS.A).A.Equal(net.IPv4(192, 0, 2, 1)) {
+			t.Fatal("corrupted answer")
+		}
+	}
+}

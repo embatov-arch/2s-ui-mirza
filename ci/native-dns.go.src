@@ -1,0 +1,231 @@
+//go:build with_mirzaquic_purego && linux && (amd64 || arm64)
+
+package quic
+
+import (
+	"context"
+	stdtls "crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"mime"
+	"net/http"
+	"net/url"
+	"strconv"
+	"time"
+
+	mDNS "github.com/miekg/dns"
+	"github.com/sagernet/sing-box/common/mirzaquic"
+	"github.com/sagernet/sing-box/common/mirzaquic/h3"
+	"github.com/sagernet/sing-box/common/tls"
+	dnsTransport "github.com/sagernet/sing-box/dns/transport"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"mirzaquic/purego/congestion"
+	"mirzaquic/purego/handshake"
+	"mirzaquic/purego/stream"
+	mq "mirzaquic/purego/transport"
+)
+
+// The DNS protocol keeps the original sing-box single-connection pool.
+// A request only owns its QUIC stream, never the socket or another scheduler.
+type nativeDNS struct {
+	life      context.Context
+	dialer    N.Dialer
+	address   M.Socksaddr
+	tlsConfig tls.Config
+	alpn      string
+	pool      *dnsTransport.ConnPool[*mirzaquic.NativePeer]
+}
+
+func newNativeDNS(ctx context.Context, d N.Dialer, address M.Socksaddr, tc tls.Config, alpn string) *nativeDNS {
+	return &nativeDNS{life: ctx, dialer: d, address: address, tlsConfig: tc, alpn: alpn,
+		pool: dnsTransport.NewConnPool(dnsTransport.ConnPoolOptions[*mirzaquic.NativePeer]{
+			Mode:    dnsTransport.ConnPoolSingle,
+			IsAlive: func(p *mirzaquic.NativePeer) bool { return p != nil && p.Context.Err() == nil },
+			Close:   func(p *mirzaquic.NativePeer, _ error) { _ = p.Close() },
+		})}
+}
+
+func (n *nativeDNS) dial(ctx context.Context) (*mirzaquic.NativePeer, error) {
+	tc, e := n.tlsConfig.STDConfig()
+	if e != nil {
+		return nil, e
+	}
+	if tc == nil || tc.InsecureSkipVerify {
+		return nil, errors.New("native DNS requires certificate verification")
+	}
+	tc = tc.Clone()
+	tc.MinVersion = stdtls.VersionTLS13
+	// ALPN is part of the application protocol. Do not silently downgrade.
+	if len(tc.NextProtos) != 1 || tc.NextProtos[0] != n.alpn {
+		return nil, fmt.Errorf("native DNS requires ALPN %s", n.alpn)
+	}
+	timeout := n.tlsConfig.HandshakeTimeout()
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	// Same J3 transport policy: path MTU probes, BBRv2, native socket and
+	// bounded memory. No protocol-specific batch size or send-rate cap.
+	const mtu = 1452
+	const budget = 384 * 1024 * 1024
+	cfg := mq.EstablishSettings{TLS: tc, Congestion: congestion.Settings{Algorithm: congestion.BBRAlgorithm, Payload: mtu, RTT: 100 * time.Millisecond, Random: rand.Uint32N}, InitialRTT: 100 * time.Millisecond, Timeout: timeout, MTU: mtu, AckRanges: 128, CryptoWindow: 65536, CryptoBudget: stream.NewBudget(1 << 20), TXBudget: stream.NewBudget(budget), RXBudget: stream.NewBudget(budget), GSO: true, GRO: true}
+	var uni, uniWindow uint64
+	if n.alpn == "h3" {
+		uni = 256
+		uniWindow = 65536
+	}
+	for _, kv := range [][2]uint64{{handshake.InitialMaxData, 64 << 20}, {handshake.InitialMaxStreamDataBidiLocal, 4 << 20}, {handshake.InitialMaxStreamDataBidiRemote, 4 << 20}, {handshake.InitialMaxStreamDataUni, uniWindow}, {handshake.InitialMaxStreamsBidi, 0}, {handshake.InitialMaxStreamsUni, uni}, {handshake.MaxUDPPayloadSize, mtu}, {handshake.MaxDatagramFrameSize, 0}, {handshake.MaxAckDelay, 25}, {handshake.MaxIdleTimeout, 60000}} {
+		v, e := handshake.UintParameter(kv[0], kv[1])
+		if e != nil {
+			return nil, e
+		}
+		cfg.Parameters = append(cfg.Parameters, v)
+	}
+	raw, e := n.dialer.DialContext(ctx, N.NetworkUDP, n.address)
+	if e != nil {
+		return nil, e
+	}
+	var peer *mirzaquic.NativePeer
+	var control *h3.Control
+	p, e := mirzaquic.DialNativePeer(ctx, n.life, raw, cfg, nil, func(p *mirzaquic.NativePeer) {
+		peer = p
+		if n.alpn == "h3" {
+			control = h3.NewControl(p)
+		}
+	}, func(id uint64) {
+		if control != nil && id&3 == 3 {
+			control.Incoming(id)
+		} else {
+			_ = peer.Close()
+		}
+	}, nil, nil)
+	if e != nil {
+		return nil, e
+	}
+	if control != nil {
+		if e = control.Start(ctx); e == nil {
+			e = control.Wait(ctx)
+		}
+		if e != nil {
+			_ = p.Close()
+			return nil, e
+		}
+	}
+	return p, nil
+}
+
+func (n *nativeDNS) exchange(ctx context.Context, message *mDNS.Msg, destination *url.URL, headers http.Header) (*mDNS.Msg, error) {
+	var err error
+	for range 2 {
+		p, _, e := n.pool.Acquire(ctx, n.dial)
+		if e != nil {
+			return nil, e
+		}
+		response, e := n.exchangeStream(ctx, p, message, destination, headers)
+		alive := p.Context.Err() == nil
+		n.pool.Release(p, alive)
+		if e == nil {
+			return response, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if alive {
+			return nil, e
+		} // Never reset healthy concurrent DNS requests.
+		err = e
+	}
+	return nil, err
+}
+
+func (n *nativeDNS) exchangeStream(ctx context.Context, p *mirzaquic.NativePeer, message *mDNS.Msg, destination *url.URL, headers http.Header) (*mDNS.Msg, error) {
+	s, e := p.Open(ctx, false, nil)
+	if e != nil {
+		return nil, e
+	}
+	defer s.Close()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = s.SetDeadline(deadline)
+	}
+	stop := context.AfterFunc(ctx, func() { _ = s.SetDeadline(time.Now()) })
+	defer stop()
+	if n.alpn == "doq" {
+		if e = dnsTransport.WriteMessage(s, 0, message); e != nil {
+			return nil, e
+		}
+		if e = s.CloseWrite(); e != nil {
+			return nil, e
+		}
+		response, e := dnsTransport.ReadMessage(s)
+		if e != nil {
+			return nil, e
+		}
+		if response.Id != 0 {
+			return nil, errors.New("DoQ response ID must be zero")
+		}
+		return response, nil
+	}
+	// Same request and wire-format DNS message as the existing DoH3 transport.
+	query := message.Copy()
+	query.Id = 0
+	query.Compress = true
+	raw, e := query.Pack()
+	if e != nil {
+		return nil, e
+	}
+	h := headers.Clone()
+	if h == nil {
+		h = make(http.Header)
+	}
+	h.Set("Content-Type", dnsTransport.MimeType)
+	h.Set("Accept", dnsTransport.MimeType)
+	h.Set("Content-Length", strconv.Itoa(len(raw)))
+	if e = h3.WriteRequest(s, http.MethodPost, destination.Host, destination.RequestURI(), h); e != nil {
+		return nil, e
+	}
+	if e = h3.WriteFrame(s, h3.DataFrame, raw); e != nil {
+		return nil, e
+	}
+	if e = s.CloseWrite(); e != nil {
+		return nil, e
+	}
+	status, rh, e := h3.ReadResponse(s)
+	if e != nil {
+		return nil, e
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("DoH3 unexpected HTTP status %d", status)
+	}
+	if ct := rh.Get("Content-Type"); ct != "" {
+		typ, _, e := mime.ParseMediaType(ct)
+		if e != nil || typ != dnsTransport.MimeType {
+			return nil, errors.New("invalid DoH3 response content-type")
+		}
+	}
+	// DNS has a 65535-byte wire-message bound, not a QUIC batching limit.
+	data, e := io.ReadAll(io.LimitReader(&h3.BodyReader{R: s}, 65536))
+	if e != nil {
+		return nil, e
+	}
+	if len(data) > 65535 {
+		return nil, errors.New("DoH3 response too large")
+	}
+	if cl := rh.Get("Content-Length"); cl != "" {
+		size, e := strconv.ParseInt(cl, 10, 64)
+		if e != nil || size != int64(len(data)) {
+			return nil, errors.New("DoH3 content-length mismatch")
+		}
+	}
+	var response mDNS.Msg
+	if e = response.Unpack(data); e != nil {
+		return nil, e
+	}
+	if response.Id != 0 {
+		return nil, errors.New("DoH3 response ID must be zero")
+	}
+	return &response, nil
+}

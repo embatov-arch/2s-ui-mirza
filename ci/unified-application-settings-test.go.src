@@ -1,0 +1,25 @@
+//go:build linux && (amd64 || arm64)
+
+package transport
+
+import (
+	"crypto/tls"
+	"mirzaquic/purego/congestion"
+	"testing"
+)
+
+func TestMirzaApplicationTLSCallback(t *testing.T) {
+	original := &tls.Config{NextProtos: []string{"h2"}, ServerName: "cert.example"}
+	original.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) { return original, nil }
+	cfg, e := NewApplicationSettings(ApplicationOptions{TLS: original, ALPN: []string{"h3"}, Algorithm: congestion.BBRAlgorithm})
+	if e != nil {
+		t.Fatal(e)
+	}
+	selected, e := cfg.TLS.GetConfigForClient(&tls.ClientHelloInfo{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(selected.NextProtos) != 1 || selected.NextProtos[0] != "h3" || selected.MinVersion != tls.VersionTLS13 || selected.ServerName != "cert.example" || original.NextProtos[0] != "h2" {
+		t.Fatal("TLS callback did not preserve native ALPN and source config")
+	}
+}

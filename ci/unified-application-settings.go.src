@@ -1,0 +1,103 @@
+//go:build linux && (amd64 || arm64)
+
+package transport
+
+import (
+	"crypto/tls"
+	"errors"
+	"math/rand/v2"
+	"mirzaquic/purego/congestion"
+	"mirzaquic/purego/handshake"
+	"mirzaquic/purego/stream"
+	"time"
+)
+
+// One transport policy. Application protocols specify only their advertised
+// streams, wire overhead and explicit user options. Budgets are shared by all
+// sessions on a server loop, not allocated anew for every accepted session.
+const ApplicationMemoryBudget uint64 = 384 << 20
+const ApplicationServerConnections = 256 // existing resource admission guard
+
+type ApplicationOptions struct {
+	TLS                                                                  *tls.Config
+	ALPN                                                                 []string
+	Algorithm                                                            congestion.Algorithm
+	Timeout, Idle                                                        time.Duration
+	StreamWindow, ConnectionWindow, IncomingBidi, IncomingUni, UniWindow uint64
+	MemoryBudget                                                         uint64
+	Datagram, DisablePMTU                                                bool
+	ObfsOverhead                                                         int
+}
+
+// Clone both the initial TLS configuration and the configuration returned by
+// its certificate callback. Preserve certificate selection, reload, and TLS
+// verification. Never mutate the shared TCP/ACME configuration.
+func applicationTLS(base *tls.Config, alpn []string) *tls.Config {
+	apply := func(c *tls.Config) *tls.Config {
+		c = c.Clone()
+		c.MinVersion = tls.VersionTLS13
+		c.NextProtos = append([]string(nil), alpn...)
+		return c
+	}
+	tc := apply(base)
+	if get := base.GetConfigForClient; get != nil {
+		tc.GetConfigForClient = func(info *tls.ClientHelloInfo) (*tls.Config, error) {
+			selected, e := get(info)
+			if e != nil || selected == nil {
+				return selected, e
+			}
+			return apply(selected), nil
+		}
+	}
+	return tc
+}
+
+func NewApplicationSettings(o ApplicationOptions) (EstablishSettings, error) {
+	if o.TLS == nil {
+		return EstablishSettings{}, errors.New("native QUIC requires TLS")
+	}
+	if len(o.ALPN) == 0 {
+		o.ALPN = o.TLS.NextProtos
+	}
+	if len(o.ALPN) == 0 {
+		return EstablishSettings{}, errors.New("native QUIC requires ALPN")
+	}
+	if o.Timeout <= 0 {
+		o.Timeout = 15 * time.Second
+	}
+	if o.Idle <= 0 {
+		o.Idle = 60 * time.Second
+	}
+	if o.MemoryBudget == 0 {
+		o.MemoryBudget = ApplicationMemoryBudget
+	}
+	if o.StreamWindow == 0 {
+		o.StreamWindow = 4 << 20
+	}
+	if o.ConnectionWindow == 0 {
+		o.ConnectionWindow = 64 << 20
+	}
+	if o.IncomingUni > 0 && o.UniWindow == 0 {
+		o.UniWindow = 65536
+	}
+	mtu := 1452 - o.ObfsOverhead
+	if o.DisablePMTU {
+		mtu = 1200
+	}
+	if mtu < 1200 {
+		return EstablishSettings{}, errors.New("invalid native QUIC MTU")
+	}
+	cfg := EstablishSettings{TLS: applicationTLS(o.TLS, o.ALPN), Congestion: congestion.Settings{Algorithm: o.Algorithm, Payload: uint64(mtu), RTT: 100 * time.Millisecond, Random: rand.Uint32N}, InitialRTT: 100 * time.Millisecond, Timeout: o.Timeout, MTU: mtu, AckRanges: 128, CryptoWindow: 65536, CryptoBudget: stream.NewBudget(1 << 20), TXBudget: stream.NewBudget(o.MemoryBudget), RXBudget: stream.NewBudget(o.MemoryBudget), GSO: true, GRO: true}
+	var dg uint64
+	if o.Datagram {
+		dg = 65535
+	}
+	for _, kv := range [][2]uint64{{handshake.InitialMaxData, o.ConnectionWindow}, {handshake.InitialMaxStreamDataBidiLocal, o.StreamWindow}, {handshake.InitialMaxStreamDataBidiRemote, o.StreamWindow}, {handshake.InitialMaxStreamDataUni, o.UniWindow}, {handshake.InitialMaxStreamsBidi, o.IncomingBidi}, {handshake.InitialMaxStreamsUni, o.IncomingUni}, {handshake.MaxUDPPayloadSize, uint64(mtu)}, {handshake.MaxDatagramFrameSize, dg}, {handshake.MaxAckDelay, 25}, {handshake.MaxIdleTimeout, uint64(max(time.Millisecond, o.Idle) / time.Millisecond)}} {
+		p, e := handshake.UintParameter(kv[0], kv[1])
+		if e != nil {
+			return cfg, e
+		}
+		cfg.Parameters = append(cfg.Parameters, p)
+	}
+	return cfg, nil
+}
