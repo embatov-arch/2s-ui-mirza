@@ -27,6 +27,9 @@ func TestMirzaHysteria2Realm(t *testing.T){
 func TestMirzaHysteria2Gecko(t *testing.T){
  testMirzaHysteria2Modes(t,[]string{"gecko","gecko-sized","realm-gecko"})
 }
+func TestMirzaHysteria2ExplicitOptions(t *testing.T){
+ testMirzaHysteria2Modes(t,[]string{"quic-options","quic-options-salamander"})
+}
 func testMirzaHysteria2Modes(t *testing.T,modes []string) {
 	target := echoServer(t)
 	cert, key := writeTestCert(t)
@@ -56,7 +59,8 @@ func testMirzaHysteria2Modes(t *testing.T,modes []string) {
 				startTestCore(t, func() map[string]any {
 					serverPort = freeUDPPort(t)
 					in := map[string]any{"type": "hysteria2", "tag": "hy2-in", "listen": "127.0.0.1", "listen_port": serverPort, "users": []any{map[string]any{"name": "u", "password": "p"}}, "up_mbps": 100, "down_mbps": 100, "tls": map[string]any{"enabled": true, "alpn": []string{"h3"}, "certificate_path": cert, "key_path": key}}
-					if mode=="salamander"||mode=="realm-salamander"{in["obfs"]=map[string]any{"type":"salamander","password":"interop"}}
+					if mode=="salamander"||mode=="realm-salamander"||mode=="quic-options-salamander"{in["obfs"]=map[string]any{"type":"salamander","password":"interop"}}
+ if mode=="quic-options"||mode=="quic-options-salamander"{in["keep_alive_period"]="200ms";in["initial_packet_size"]=1232;in["idle_timeout"]="1s"}
  if mode=="gecko"||mode=="gecko-sized"||mode=="realm-gecko"{in["obfs"]=map[string]any{"type":"gecko","password":"interop"};if mode=="gecko-sized"{in["obfs"]=map[string]any{"type":"gecko","password":"interop","min_packet_size":600,"max_packet_size":1000}}}
  if realmControl!=nil{in["realm"]=realmControl.options();in["listen"]="0.0.0.0"}
 					return map[string]any{"log": map[string]any{"disabled": true}, "inbounds": []any{in}, "outbounds": []any{map[string]any{"type": "direct", "tag": "direct"}}}
@@ -66,7 +70,8 @@ func testMirzaHysteria2Modes(t *testing.T,modes []string) {
 				startTestCore(t, func() map[string]any {
 					mixedPort = freeTCPPort(t)
 					out := map[string]any{"type": "hysteria2", "tag": "out", "disable_chrome_parrot": true, "server": "127.0.0.1", "server_port": serverPort, "password": "p", "up_mbps": 100, "down_mbps": 100, "tls": map[string]any{"enabled": true, "server_name": "t.example.com", "alpn": []string{"h3"}, "certificate_path": cert}}
-					if mode=="salamander"||mode=="realm-salamander"{out["obfs"]=map[string]any{"type":"salamander","password":"interop"}}
+					if mode=="salamander"||mode=="realm-salamander"||mode=="quic-options-salamander"{out["obfs"]=map[string]any{"type":"salamander","password":"interop"}}
+ if mode=="quic-options"||mode=="quic-options-salamander"{out["keep_alive_period"]="200ms";out["initial_packet_size"]=1232;out["idle_timeout"]="1s"}
  if mode=="gecko"||mode=="gecko-sized"||mode=="realm-gecko"{out["obfs"]=map[string]any{"type":"gecko","password":"interop"};if mode=="gecko-sized"{out["obfs"]=map[string]any{"type":"gecko","password":"interop","min_packet_size":600,"max_packet_size":1000}}}
  if realmControl!=nil{out["realm"]=realmControl.options();delete(out,"server");delete(out,"server_port")}
 					return map[string]any{"log": map[string]any{"disabled": true}, "inbounds": []any{map[string]any{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": mixedPort}}, "outbounds": []any{out}}
@@ -90,6 +95,12 @@ func testMirzaHysteria2Modes(t *testing.T,modes []string) {
 				if _, e = io.ReadFull(conn, got); e != nil || !bytes.Equal(got, payload) {
 					t.Fatalf("TCP echo mismatch: %v", e)
 				}
+                if mode=="quic-options"||mode=="quic-options-salamander"{
+                    // No application traffic across more than the configured idle interval.
+                    time.Sleep(1500*time.Millisecond)
+                    if _,e=conn.Write(payload);e!=nil{t.Fatalf("after idle write: %v",e)}
+                    if _,e=io.ReadFull(conn,got);e!=nil||!bytes.Equal(got,payload){t.Fatalf("after idle echo: %v",e)}
+                }
 				mirzaHysteria2SOCKSUDP(t, address, udpEcho.LocalAddr().(*net.UDPAddr))
  t.Logf("MIRZA_HY2_MODE=PASS mode=%s server=%s client=%s",mode,pair[0],pair[1])
 			})

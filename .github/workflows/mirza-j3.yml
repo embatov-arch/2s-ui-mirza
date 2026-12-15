@@ -103,6 +103,8 @@ jobs:
           python3 ci/integrate-realm.py .mirza-j3
           python3 ci/integrate-gecko.py .mirza-j3
           python3 ci/integrate-sing-quic-common.py .mirza-j3
+          cp ci/hysteria2-native-options-test.go.src .mirza-j3/sing-box/protocol/hysteria2/mirza_native_options_test.go
+          gofmt -w .mirza-j3/sing-box/protocol/hysteria2/mirza_native_options_test.go
           gofmt -w core/quic_close_test.go core/quicgrace/*.go core/protocol/{tuic,hysteria,hysteria2}/users.go
           python3 ci/architecture_guard.py check .mirza-j3 "$RUNNER_TEMP/j3-architecture-baseline" architecture-diff.log
       - name: Core compile and real regression tests
@@ -298,7 +300,7 @@ jobs:
           test "$(grep -c 'MIRZA_HY2_MODE=PASS mode=plain' sing-quic-framing-tests.log)" = 3
           ! grep -Eq -- '--- SKIP: TestMirzaHysteria2BidirectionalInterop' sing-quic-framing-tests.log
       - name: Native Hysteria2 inbound graceful shutdown
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
@@ -308,6 +310,22 @@ jobs:
           done
           if grep -Eq -- '--- SKIP: TestRemovingAQUICInboundTellsItsClients' native-quicgrace-tests.log; then exit 1; fi
           echo MIRZA_NATIVE_QUICGRACE=PASS
+      - name: Hysteria2 explicit native settings
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
+        working-directory: .mirza-j3/sing-box
+        run: |
+          set -Eeuo pipefail
+          TAGS=with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
+          CGO_ENABLED=0 go test -tags "$TAGS" -ldflags=-checklinkname=0 ./protocol/hysteria2 -run '^TestMirzaHysteria2NativeOptions$' -count=1 -v -timeout=90s 2>&1 | tee "$GITHUB_WORKSPACE/hy2-options-tests.log"
+          grep -F 'MIRZA_HY2_OPTIONS=PASS' "$GITHUB_WORKSPACE/hy2-options-tests.log"
+      - name: Hysteria2 configured keepalive and initial size interoperability
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
+        run: |
+          set -Eeuo pipefail
+          TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
+          CGO_ENABLED=1 go test -vet=off -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 ./core -run '^TestMirzaHysteria2ExplicitOptions$' -count=1 -v -timeout=120s 2>&1 | tee hy2-options-interop.log
+          test "$(grep -c 'MIRZA_HY2_MODE=PASS mode=quic-options' hy2-options-interop.log)" = 6
+          ! grep -Eq -- '--- SKIP: TestMirzaHysteria2ExplicitOptions' hy2-options-interop.log
       - name: Dependency audit
         if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
         run: |
@@ -349,6 +367,8 @@ jobs:
             sing-quic-common-tests.log
             sing-quic-framing-tests.log
             native-quicgrace-tests.log
+            hy2-options-tests.log
+            hy2-options-interop.log
             realm-tests.log
             realm-race-tests.log
             cloudflared-race-tests.log

@@ -52,7 +52,10 @@ cut(p,'func nativeSettings(', '\ntype NativeService[', '''func nativeSettings(tc
  cw:=q.ConnectionReceiveWindow;if cw==0{cw=hy.DefaultConnReceiveWindow}
  maxStreams:=uint64(1<<60);if q.MaxConcurrentStreams>0{maxStreams=uint64(q.MaxConcurrentStreams)}
  overhead:=0;if salamander{overhead=8}
- return transport.NewApplicationSettings(transport.ApplicationOptions{TLS:tc,ALPN:[]string{"h3"},Algorithm:congestion.BBRAlgorithm,Timeout:timeout,Idle:idle,StreamWindow:sw,ConnectionWindow:cw,IncomingBidi:maxStreams,IncomingUni:256,Datagram:!udpDisabled,DisablePMTU:q.DisablePathMTUDiscovery,ObfsOverhead:overhead})
+ cfg,e:=transport.NewApplicationSettings(transport.ApplicationOptions{TLS:tc,ALPN:[]string{"h3"},Algorithm:congestion.BBRAlgorithm,Timeout:timeout,Idle:idle,StreamWindow:sw,ConnectionWindow:cw,IncomingBidi:maxStreams,IncomingUni:256,Datagram:!udpDisabled,DisablePMTU:q.DisablePathMTUDiscovery,ObfsOverhead:overhead,KeepAlive:q.KeepAlivePeriod,InitialPacketSize:q.InitialPacketSize})
+ if e!=nil{return cfg,e}
+ if q.InitialPacketSize>cfg.MTU{return cfg,errors.New("native Hysteria2: initial_packet_size exceeds configured path MTU")}
+ return cfg,nil
 }
 ''')
 for path,name in [('math/rand/v2','rand'),('mirzaquic/purego/handshake','handshake'),('mirzaquic/purego/stream','stream')]:drop(p,path,name)

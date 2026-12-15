@@ -60,11 +60,11 @@ func NewMirzaClient(o hy2.ClientOptions) (MirzaClient, error) {
 	return hy2.NewClient(o)
 }
 func checkNativeOptions(q qtls.QUICOptions, profile string) error {
-	if q.KeepAlivePeriod > 0 {
-		return errors.New("native Hysteria2: explicit keep_alive_period is not supported yet")
+	if q.KeepAlivePeriod < 0 {
+		return errors.New("native Hysteria2: negative keep_alive_period")
 	}
-	if q.InitialPacketSize != 0 && q.InitialPacketSize != 1200 {
-		return errors.New("native Hysteria2: non-default initial_packet_size is not supported yet")
+	if q.InitialPacketSize != 0 && q.InitialPacketSize < 1200 {
+		return errors.New("native Hysteria2: initial_packet_size below QUIC minimum")
 	}
 	if profile != "" && profile != "standard" {
 		return errors.New("native Hysteria2: non-standard BBR profile is not supported yet")

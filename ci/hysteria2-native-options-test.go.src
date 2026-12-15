@@ -1,0 +1,44 @@
+//go:build with_mirzaquic_purego && linux && (amd64 || arm64)
+
+package hysteria2
+
+import (
+    "crypto/tls"
+    "testing"
+    "time"
+
+    qtls "github.com/sagernet/sing-quic/quiccommon"
+)
+
+func TestMirzaHysteria2NativeOptions(t *testing.T) {
+    for _, tc := range []struct {
+        name string
+        q qtls.QUICOptions
+        obfs bool
+        wantErr bool
+    }{
+        {name:"default"},
+        {name:"keepalive", q:qtls.QUICOptions{KeepAlivePeriod:200*time.Millisecond}},
+        {name:"initial", q:qtls.QUICOptions{InitialPacketSize:1232}},
+        {name:"both", q:qtls.QUICOptions{KeepAlivePeriod:200*time.Millisecond,InitialPacketSize:1232},obfs:true},
+        {name:"fixed-minimum",q:qtls.QUICOptions{InitialPacketSize:1200,DisablePathMTUDiscovery:true}},
+        {name:"negative-keepalive",q:qtls.QUICOptions{KeepAlivePeriod:-time.Second},wantErr:true},
+        {name:"below-minimum",q:qtls.QUICOptions{InitialPacketSize:1199},wantErr:true},
+        {name:"above-path",q:qtls.QUICOptions{InitialPacketSize:1453},wantErr:true},
+        {name:"above-obfs-path",q:qtls.QUICOptions{InitialPacketSize:1445},obfs:true,wantErr:true},
+        {name:"above-fixed-path",q:qtls.QUICOptions{InitialPacketSize:1232,DisablePathMTUDiscovery:true},wantErr:true},
+    } {
+        t.Run(tc.name,func(t *testing.T){
+            e:=checkNativeOptions(tc.q, "standard")
+            if e!=nil {
+                if !tc.wantErr { t.Fatal(e) };return
+            }
+            cfg,e:=nativeSettings(&tls.Config{},tc.q,time.Second,tc.obfs,false)
+            if tc.wantErr { if e==nil { t.Fatal("invalid options accepted") };return }
+            if e!=nil { t.Fatal(e) }
+            if cfg.KeepAlive!=tc.q.KeepAlivePeriod || cfg.InitialPacketSize!=tc.q.InitialPacketSize { t.Fatalf("settings lost: keepalive=%v initial=%d",cfg.KeepAlive,cfg.InitialPacketSize) }
+        })
+    }
+    if checkNativeOptions(qtls.QUICOptions{},"aggressive")==nil { t.Fatal("unsupported BBR profile silently accepted") }
+    t.Log("MIRZA_HY2_OPTIONS=PASS")
+}
