@@ -93,6 +93,7 @@ jobs:
           python3 ci/repair-native-udp.py .mirza-j3
           python3 ci/integrate-masque-native.py .mirza-j3
           python3 ci/integrate-networkquality-native.py .mirza-j3
+          python3 ci/integrate-cloudflared-wire.py .mirza-j3
           gofmt -w core/quic_close_test.go core/quicgrace/*.go core/protocol/{tuic,hysteria,hysteria2}/users.go
           python3 ci/architecture_guard.py check .mirza-j3 "$RUNNER_TEMP/j3-architecture-baseline" architecture-diff.log
       - name: Core compile and real regression tests
@@ -201,6 +202,12 @@ jobs:
           set -Eeuo pipefail
           TAGS=with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
           CGO_ENABLED=1 go test -race -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 -count=1 -v -timeout=5m ./common/httpclient ./dns/transport/quic ./transport/v2rayquic ./transport/http ./common/networkquality -run '^TestMirza(NativeHTTP3RoundTrip|NativeDNSInterop|V2RayQUICInterop|NativeHTTPTunnelInterop|NativeNetworkQuality)$' 2>&1 | tee "$GITHUB_WORKSPACE/native-race-audit.log"
+      - name: Explicit QUIC keepalive and idle lifecycle
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
+        working-directory: .mirza-j3/sing-box
+        run: |
+          set -Eeuo pipefail
+          CGO_ENABLED=0 go test -ldflags=-checklinkname=0 mirzaquic/purego/transport -run '^Test(MirzaExplicitKeepAlive|SessionIdleTimeoutAndCleanup)$' -count=1 -v -timeout=90s 2>&1 | tee "$GITHUB_WORKSPACE/cloudflared-wire-tests.log"
       - name: Dependency audit
         if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' }}
         run: |
@@ -234,4 +241,5 @@ jobs:
             j3-test-policy-diff.log
             native-repeat-audit.log
             native-race-audit.log
+            cloudflared-wire-tests.log
           if-no-files-found: warn

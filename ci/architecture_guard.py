@@ -19,6 +19,10 @@ roots = {
 # Changes to BBR, pacing, ACK/loss, stream storage, direct grants, the TUIC
 # owned ring, TUIC packetization, and existing StreamConn are NOT allowed.
 engine_changes = {
+    'engine/transport/establish_linux.go': 'optional initial size and explicit keepalive',
+    'engine/transport/session_linux.go': 'optional keepalive on the existing owner deadline',
+    'engine/transport/session_test.go': 'append-only explicit keepalive regression',
+    'engine/transport/send_linux.go': 'append-only normal paced PING operation',
     'engine/recovery/controller.go': 'append-only negotiated Brutal selection',
     'engine/recovery/controller_test.go': 'append-only controller-switch test',
     'engine/transport/stream_port_linux.go': 'append-only owner command for Brutal',
