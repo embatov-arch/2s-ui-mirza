@@ -1,0 +1,111 @@
+//go:build with_mirzaquic_purego && linux && (amd64 || arm64)
+
+package h3
+
+import (
+	"bytes"
+	"context"
+	"github.com/quic-go/qpack"
+	"mirzaquic/purego/wire"
+	"net/http"
+	"testing"
+)
+
+func TestMirzaExtendedConnectWire(t *testing.T) {
+	for _, tc := range []struct {
+		protocol, path string
+		extended, want bool
+	}{
+		{"", "", false, true}, {"connect-udp", "/.well-known/masque/udp/127.0.0.1/53/", true, true},
+		{"connect-ip", "/masque?x=1", true, true}, {"connect-ip", "/masque", false, false},
+	} {
+		var b bytes.Buffer
+		if e := WriteConnect(&b, "proxy.test:443", tc.path, tc.protocol, http.Header{"Capsule-Protocol": {"?1"}}); e != nil {
+			t.Fatal(e)
+		}
+		first, e := ReadVarint(&b)
+		if e != nil {
+			t.Fatal(e)
+		}
+		r, e := readRequest(context.Background(), &b, first, tc.extended)
+		if !tc.want {
+			if e == nil {
+				t.Fatal("unnegotiated extended CONNECT accepted")
+			}
+			continue
+		}
+		if e != nil {
+			t.Fatal(e)
+		}
+		if r.Method != http.MethodConnect || r.Host != "proxy.test:443" || r.ProtoMajor != 3 || r.Header.Get("Capsule-Protocol") != "?1" {
+			t.Fatal(r)
+		}
+		if tc.protocol != "" && (r.Proto != tc.protocol || r.URL.RequestURI() != tc.path) {
+			t.Fatal(r.Proto, r.URL)
+		}
+		if tc.protocol == "" && (r.URL.Scheme != "" || r.RequestURI != r.Host) {
+			t.Fatal(r.URL, r.RequestURI)
+		}
+	}
+	for _, fields := range [][]qpack.HeaderField{
+		{{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "https"}, {Name: ":authority", Value: "proxy"}, {Name: ":path", Value: "/"}, {Name: ":protocol", Value: "connect-ip"}},
+		{{Name: ":method", Value: "CONNECT"}, {Name: ":authority", Value: "proxy"}, {Name: ":protocol", Value: "connect-ip"}},
+		{{Name: ":method", Value: "CONNECT"}, {Name: ":scheme", Value: "https"}, {Name: ":authority", Value: "proxy"}, {Name: ":path", Value: "/"}, {Name: ":protocol", Value: ""}},
+	} {
+		var b bytes.Buffer
+		if e := WriteHeaders(&b, fields); e != nil {
+			t.Fatal(e)
+		}
+		first, e := ReadVarint(&b)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if _, e = readRequest(context.Background(), &b, first, true); e == nil {
+			t.Fatal("invalid extended CONNECT accepted", fields)
+		}
+	}
+}
+func TestMirzaTunnelSettingsAndQuarterStreamID(t *testing.T) {
+	for _, tc := range []struct{ server, dg bool }{{false, false}, {false, true}, {true, true}} {
+		b, e := controlSettings(tc.server, tc.dg)
+		if e != nil {
+			t.Fatal(e)
+		}
+		r := bytes.NewReader(b)
+		seen := map[uint64]uint64{}
+		for r.Len() > 0 {
+			k, e := ReadVarint(r)
+			if e != nil {
+				t.Fatal(e)
+			}
+			v, e := ReadVarint(r)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if _, ok := seen[k]; ok {
+				t.Fatal("duplicate setting", k)
+			}
+			seen[k] = v
+		}
+		if (seen[settingExtendedConnect] == 1) != tc.server || (seen[settingH3Datagram] == 1) != tc.dg || seen[6] != maxFieldSection {
+			t.Fatal(seen)
+		}
+	}
+	for _, id := range []uint64{0, 4, 252, 256, 65536, (wire.MaxVarint / 4) * 4} {
+		b, e := wire.AppendVarint(nil, id/4)
+		if e != nil {
+			t.Fatal(e)
+		}
+		b = append(b, 7, 8, 9)
+		got, payload, e := datagramStreamID(b)
+		if e != nil || got != id || !bytes.Equal(payload, []byte{7, 8, 9}) {
+			t.Fatal(id, got, payload, e)
+		}
+	}
+	b, _ := wire.AppendVarint(nil, wire.MaxVarint/4+1)
+	for _, bad := range [][]byte{nil, {0x40}, b} {
+		if _, _, e := datagramStreamID(bad); e == nil {
+			t.Fatal("bad datagram accepted", bad)
+		}
+	}
+}

@@ -1,0 +1,326 @@
+//go:build with_quic && with_mirzaquic_purego && linux && (amd64 || arm64)
+
+package http
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	stdtls "crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	oldQUIC "github.com/sagernet/quic-go"
+	oldh3 "github.com/sagernet/quic-go/http3"
+	"github.com/sagernet/sing-box/common/mirzaquic/h3"
+	sbtls "github.com/sagernet/sing-box/common/tls"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/buf"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"net/url"
+)
+
+type masqueTestTLS struct {
+	sbtls.Config
+	tc *stdtls.Config
+}
+
+func (t *masqueTestTLS) STDConfig() (*stdtls.Config, error) { return t.tc, nil }
+func (t *masqueTestTLS) HandshakeTimeout() time.Duration    { return 5 * time.Second }
+func (t *masqueTestTLS) Clone() sbtls.Config                { return &masqueTestTLS{tc: t.tc.Clone()} }
+func (t *masqueTestTLS) ServerName() string                 { return t.tc.ServerName }
+func (t *masqueTestTLS) SetServerName(s string)             { t.tc.ServerName = s }
+func (t *masqueTestTLS) SetNextProtos(p []string)           { t.tc.NextProtos = p }
+func (t *masqueTestTLS) NextProtos() []string               { return t.tc.NextProtos }
+
+type masqueCountingDialer struct {
+	N.Dialer
+	calls atomic.Int32
+}
+
+func (d *masqueCountingDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	d.calls.Add(1)
+	return d.Dialer.DialContext(ctx, network, destination)
+}
+
+func masqueTestCertificate(t *testing.T) (*stdtls.Config, *stdtls.Config) {
+	t.Helper()
+	key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if e != nil {
+		t.Fatal(e)
+	}
+	cert := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "h3.test"}, DNSNames: []string{"h3.test"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, BasicConstraintsValid: true}
+	der, e := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
+	if e != nil {
+		t.Fatal(e)
+	}
+	leaf, e := x509.ParseCertificate(der)
+	if e != nil {
+		t.Fatal(e)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	return &stdtls.Config{Certificates: []stdtls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}}, NextProtos: []string{"h3"}, MinVersion: stdtls.VersionTLS13}, &stdtls.Config{ServerName: "h3.test", RootCAs: roots, NextProtos: []string{"h3"}, MinVersion: stdtls.VersionTLS13}
+}
+
+// Test the exact upstream HTTP3 client factory and DatagramStream contract;
+// the original CONNECT-UDP capsule adapter is unchanged on both sides.
+func TestMirzaNativeHTTPTunnelInterop(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		nativeServer, nativeClient bool
+	}{
+		{"native-native", true, true}, {"native-legacy", true, false}, {"legacy-native", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			serverTLS, clientTLS := masqueTestCertificate(t)
+			sock, e := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer sock.Close()
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				protocol := r.Proto
+				if v := r.Header.Get(":protocol"); v != "" {
+					protocol = v
+				}
+				authHeader := "Proxy-Authorization"
+				if protocol == "connect-ip" {
+					authHeader = "Authorization"
+				}
+				if r.Method != http.MethodConnect || r.Header.Get(authHeader) != "Basic dTpw" {
+					w.WriteHeader(407)
+					return
+				}
+				if r.ProtoMajor != 3 {
+					w.WriteHeader(400)
+					return
+				}
+				if protocol == "connect-ip" {
+					if r.URL.RequestURI() != "/masque?x=1" {
+						w.WriteHeader(400)
+						return
+					}
+					w.Header().Set("Capsule-Protocol", "?1")
+					w.WriteHeader(200)
+					w.(http.Flusher).Flush()
+					stream, ok := HTTP3StreamFunc(r.Context(), w)
+					if !ok {
+						return
+					}
+					defer stream.Close()
+					receiveCtx, stop := context.WithTimeout(r.Context(), 5*time.Second)
+					defer stop()
+					dg, e := stream.ReceiveDatagram(receiveCtx)
+					if e != nil {
+						return
+					}
+					if e = stream.SendDatagram(dg); e != nil {
+						return
+					}
+					// The native tunnel also carries reliable capsule bytes (not UDP).
+					data := make([]byte, 8)
+					if _, e = io.ReadFull(stream, data); e != nil {
+						return
+					}
+					_, _ = stream.Write(data)
+					return
+				}
+				if protocol == "connect-udp" {
+					dst, ok := parseConnectUDPTarget(r.URL.EscapedPath())
+					if !ok {
+						w.WriteHeader(400)
+						return
+					}
+					w.Header().Set("Capsule-Protocol", "?1")
+					w.WriteHeader(200)
+					w.(http.Flusher).Flush()
+					stream, ok := HTTP3StreamFunc(r.Context(), w)
+					if !ok {
+						return
+					}
+					c := newHTTP3PacketConn(stream, dst, sock.LocalAddr())
+					defer c.Close()
+					for {
+						b := buf.NewSize(65535)
+						_, err := c.ReadPacket(b)
+						if err != nil {
+							b.Release()
+							return
+						}
+						if err = c.WritePacket(b, dst); err != nil {
+							return
+						}
+					}
+				}
+				w.WriteHeader(200)
+				w.(http.Flusher).Flush()
+				var b [4096]byte
+				for {
+					n, e := r.Body.Read(b[:])
+					if n > 0 {
+						if _, err := w.Write(b[:n]); err != nil {
+							return
+						}
+						w.(http.Flusher).Flush()
+					}
+					if e != nil {
+						return
+					}
+				}
+			})
+			if tc.nativeServer {
+				cfg, e := mirzaTunnelSettings(&masqueTestTLS{tc: serverTLS}, option.QUICOptions{}, true)
+				if e != nil {
+					t.Fatal(e)
+				}
+				s, e := h3.ServeTunnels(ctx, sock, cfg, handler, func(e error) { t.Log(e) })
+				if e != nil {
+					t.Fatal(e)
+				}
+				defer s.Close()
+			} else {
+				tr := &oldQUIC.Transport{Conn: sock}
+				defer tr.Close()
+				ln, e := tr.Listen(serverTLS, &oldQUIC.Config{EnableDatagrams: true})
+				if e != nil {
+					t.Fatal(e)
+				}
+				defer ln.Close()
+				s := &oldh3.Server{Handler: handler, EnableDatagrams: true}
+				defer s.Close()
+				go func() {
+					for {
+						p, e := ln.Accept(ctx)
+						if e != nil {
+							return
+						}
+						go func() { _ = s.ServeQUICConn(p) }()
+					}
+				}()
+			}
+			if tc.nativeClient {
+				t.Setenv("MQ_HTTP_TUNNEL_NATIVE_CLIENT", "1")
+			} else {
+				t.Setenv("MQ_HTTP_TUNNEL_NATIVE_CLIENT", "0")
+			}
+			d := &masqueCountingDialer{Dialer: N.SystemDialer}
+			var idle atomic.Bool
+			client, e := newHTTP3Client(ClientOptions{RawDialer: d, TLSConfig: &masqueTestTLS{tc: clientTLS}, Server: M.SocksaddrFromNet(sock.LocalAddr())}, "Basic dTpw", &idle)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer client.Close()
+			_, isNative := client.(*mirzaHTTP3Client)
+			if isNative != tc.nativeClient {
+				t.Fatal("wrong HTTP/3 implementation")
+			}
+			// Test CONNECT-IP request framing and the actual DATAGRAM API without
+			// allowing the higher CONNECT-UDP adapter to silently choose CAPSULE.
+			ipTunnel, e := client.OpenTunnel(ctx, tunnelRequest{protocol: "connect-ip", url: &url.URL{Path: "/masque", RawQuery: "x=1"}, originAuthorization: true})
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer ipTunnel.Close()
+			dg := []byte{0, 7, 8, 9}
+			if e = ipTunnel.SendDatagram(dg); e != nil {
+				t.Fatal("native DATAGRAM not negotiated", e)
+			}
+			dgctx, dgcancel := context.WithTimeout(ctx, 5*time.Second)
+			gotDG, e := ipTunnel.ReceiveDatagram(dgctx)
+			dgcancel()
+			if e != nil || !bytes.Equal(gotDG, dg) {
+				t.Fatal("DATAGRAM echo", gotDG, e)
+			}
+			reliable := []byte("capsules")
+			if _, e = ipTunnel.Write(reliable); e != nil {
+				t.Fatal(e)
+			}
+			echo := make([]byte, len(reliable))
+			if _, e = io.ReadFull(ipTunnel, echo); e != nil || !bytes.Equal(echo, reliable) {
+				t.Fatal("reliable stream echo", e)
+			}
+			_ = ipTunnel.Close()
+			dst := M.ParseSocksaddr("127.0.0.1:53")
+			tcp, e := client.DialContext(ctx, dst)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer tcp.Close()
+			_ = tcp.SetDeadline(time.Now().Add(5 * time.Second))
+			want := bytes.Repeat([]byte("mirza TCP"), 512)
+			if _, e = tcp.Write(want); e != nil {
+				t.Fatal(e)
+			}
+			got := make([]byte, len(want))
+			if _, e = io.ReadFull(tcp, got); e != nil || !bytes.Equal(got, want) {
+				t.Fatal("TCP echo", e)
+			}
+			open := func() *http3PacketConn {
+				t.Helper()
+				u := connectUDPURL(dst)
+				s, e := client.OpenTunnel(ctx, tunnelRequest{protocol: "connect-udp", url: &url.URL{Path: u.Path, RawPath: u.RawPath}, destination: dst})
+				if e != nil {
+					t.Fatal(e)
+				}
+				c := newHTTP3PacketConn(s, dst, nil)
+				_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+				return c
+			}
+			c1, c2 := open(), open()
+			defer c1.Close()
+			defer c2.Close()
+			send := func(c *http3PacketConn, b []byte) {
+				t.Helper()
+				p := buf.NewSize(len(b) + CapsuleHeadroom)
+				p.Resize(CapsuleHeadroom, 0)
+				_, _ = p.Write(b)
+				if e := c.WritePacket(p, dst); e != nil {
+					t.Fatal(e)
+				}
+			}
+			receive := func(c *http3PacketConn, want []byte) {
+				t.Helper()
+				b := buf.NewSize(65535)
+				defer b.Release()
+				if _, e := c.ReadPacket(b); e != nil || !bytes.Equal(b.Bytes(), want) {
+					t.Fatal("UDP echo", e, b.Len(), len(want))
+				}
+			}
+			a, b := []byte("first tunnel"), []byte("second tunnel")
+			send(c1, a)
+			send(c2, b)
+			receive(c2, b)
+			receive(c1, a)
+			// Oversized datagrams must use the existing reliable CAPSULE fallback.
+			// 2500 bytes exceed the current QUIC MTU of both implementations.
+			big := bytes.Repeat([]byte{0x5a}, 2500)
+			send(c2, big)
+			receive(c2, big)
+			_ = c1.Close()
+			send(c2, b)
+			receive(c2, b)
+			if d.calls.Load() != 1 {
+				t.Fatal("session not reused", d.calls.Load())
+			}
+			t.Log("MIRZA_HTTP_TUNNEL_INTEROP=PASS tcp=PASS udp=PASS capsule=PASS isolation=PASS connection_reuse=PASS")
+		})
+	}
+}
+func TestMirzaTunnelRejectsUnsupportedInitialSize(t *testing.T) {
+	if e := validateMirzaTunnelOptions(option.QUICOptions{InitialPacketSize: 1280}); e == nil {
+		t.Fatal("custom initial_packet_size silently discarded")
+	}
+}

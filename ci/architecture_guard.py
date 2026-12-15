@@ -36,6 +36,7 @@ new_files = {
     'shared/core/h3/h3_linux.go', 'shared/core/h3/h3_test.go',
     'shared/core/h3/native_settings_linux.go', 'shared/core/h3/native_server_linux.go',
     'shared/core/h3/roundtrip_linux.go',
+    'shared/core/h3/tunnel_linux.go', 'shared/core/h3/tunnel_test.go',
 }
 def scan():
     out = {}

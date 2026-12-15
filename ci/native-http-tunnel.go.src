@@ -1,0 +1,236 @@
+//go:build with_quic && with_mirzaquic_purego && linux && (amd64 || arm64)
+
+package http
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/connpool"
+	"github.com/sagernet/sing-box/common/listener"
+	"github.com/sagernet/sing-box/common/mirzaquic/h3"
+	"github.com/sagernet/sing-box/common/tls"
+	"github.com/sagernet/sing-box/option"
+	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"mirzaquic/purego/congestion"
+	"mirzaquic/purego/transport"
+)
+
+func init() {
+	mirzaTunnelClient = newMirzaTunnelClient
+	mirzaTunnelListener = serveMirzaTunnels
+	mirzaTunnelStream = mirzaTunnelForWriter
+}
+
+// A custom initial size or keepalive is not supported by the current pinned
+// J3 engine. Do not silently drop such settings or change them in MASQUE.
+func validateMirzaTunnelOptions(o option.QUICOptions) error {
+	if o.InitialPacketSize != 0 && o.InitialPacketSize != 1200 {
+		return errors.New("native HTTP/3 tunnel: custom initial_packet_size not implemented in J3")
+	}
+	if time.Duration(o.KeepAlivePeriod) > 0 {
+		return errors.New("native HTTP/3 tunnel: keep_alive_period not implemented in J3")
+	}
+	return nil
+}
+func mirzaTunnelSettings(tc tls.Config, o option.QUICOptions, server bool) (transport.EstablishSettings, error) {
+	if tc == nil {
+		return transport.EstablishSettings{}, errors.New("HTTP/3 requires TLS")
+	}
+	if e := validateMirzaTunnelOptions(o); e != nil {
+		return transport.EstablishSettings{}, e
+	}
+	conf, e := tc.STDConfig()
+	if e != nil {
+		return transport.EstablishSettings{}, e
+	}
+	if conf == nil || conf.InsecureSkipVerify {
+		return transport.EstablishSettings{}, errors.New("native HTTP/3 tunnel requires certificate verification")
+	}
+	var streams uint64
+	if server {
+		streams = 1 << 60
+	}
+	if o.MaxConcurrentStreams > 0 {
+		streams = uint64(o.MaxConcurrentStreams)
+	}
+	return transport.NewApplicationSettings(transport.ApplicationOptions{TLS: conf, ALPN: []string{"h3"}, Algorithm: congestion.BBRAlgorithm, Timeout: tc.HandshakeTimeout(), Idle: time.Duration(o.IdleTimeout), StreamWindow: o.StreamReceiveWindow.Value(), ConnectionWindow: o.ConnectionReceiveWindow.Value(), IncomingBidi: streams, IncomingUni: 256, Datagram: true, DisablePMTU: o.DisablePathMTUDiscovery})
+}
+
+type mirzaHTTP3Client struct {
+	options                  ClientOptions
+	authorization, authority string
+	headers                  http.Header
+	closeIdle                *atomic.Bool
+	pool                     *connpool.ConnPool[*h3.Control]
+}
+
+func newMirzaTunnelClient(options ClientOptions, authorization string, closeIdle *atomic.Bool) (http3Client, error) {
+	if options.TLSConfig == nil {
+		return nil, errors.New("HTTP/3 requires TLS")
+	}
+	if e := validateMirzaTunnelOptions(options.HTTP3Options); e != nil {
+		return nil, e
+	}
+	if options.RawDialer == nil {
+		options.RawDialer = N.SystemDialer
+	}
+	authority := options.Server.String()
+	if options.Authority != "" {
+		authority = options.Authority
+	}
+	headers := options.Headers.Clone()
+	if host := headers.Get("Host"); host != "" {
+		authority = host
+	}
+	headers.Del("Host")
+	c := &mirzaHTTP3Client{options: options, authorization: authorization, authority: authority, headers: headers, closeIdle: closeIdle}
+	c.pool = connpool.NewConnPool(connpool.ConnPoolOptions[*h3.Control]{Mode: connpool.ConnPoolSingle, IsAlive: func(p *h3.Control) bool { return p != nil && p.Peer.Context.Err() == nil }, Close: func(p *h3.Control, _ error) { _ = p.Peer.Close() }})
+	return c, nil
+}
+func (c *mirzaHTTP3Client) dial(ctx context.Context) (*h3.Control, error) {
+	cfg, e := mirzaTunnelSettings(c.options.TLSConfig, c.options.HTTP3Options, false)
+	if e != nil {
+		return nil, e
+	}
+	timeout := c.options.TLSConfig.HandshakeTimeout()
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	setup, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	raw, e := c.options.RawDialer.DialContext(adapter.ContextForMultiplexSession(setup), N.NetworkUDP, c.options.Server)
+	if e != nil {
+		return nil, e
+	}
+	return h3.DialTunnelClient(setup, context.WithoutCancel(ctx), raw, cfg)
+}
+func (c *mirzaHTTP3Client) open(ctx context.Context, authority, path, protocol string, header http.Header) (*h3.Tunnel, error) {
+	peer, _, e := c.pool.Acquire(ctx, c.dial)
+	if e != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, E.Cause1(ErrHTTP3Unavailable, e)
+	}
+	keep := adapter.KeepSessionFromContext(ctx)
+	release := func() {
+		c.pool.Release(peer, peer.Peer.Context.Err() == nil)
+		if !keep && c.closeIdle != nil && c.closeIdle.Load() {
+			c.pool.CloseIdle()
+		}
+	}
+	t, status, rh, e := peer.OpenConnect(ctx, authority, path, protocol, header, release)
+	if errors.Is(e, h3.ErrExtendedConnectUnsupported) {
+		return nil, errHTTP3ExtendedConnectUnsupported
+	}
+	if e != nil {
+		return nil, e
+	}
+	if status != http.StatusOK {
+		return nil, statusError(&http.Response{StatusCode: status, Status: fmt.Sprintf("%d %s", status, http.StatusText(status)), Header: rh})
+	}
+	return t, nil
+}
+func (c *mirzaHTTP3Client) DialContext(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
+	t, e := c.open(ctx, destination.String(), "", "", buildRequestHeader(c.headers, c.authorization, false))
+	if e != nil {
+		return nil, e
+	}
+	return &mirzaTCPConnect{Tunnel: t, destination: destination}, nil
+}
+
+type mirzaTCPConnect struct {
+	*h3.Tunnel
+	destination M.Socksaddr
+}
+
+func (c *mirzaTCPConnect) RemoteAddr() net.Addr { return c.destination }
+func (c *mirzaHTTP3Client) OpenTunnel(ctx context.Context, request tunnelRequest) (DatagramStream, error) {
+	h := buildRequestHeader(c.headers, c.authorization, request.originAuthorization)
+	h.Set("Capsule-Protocol", "?1")
+	t, e := c.open(ctx, c.authority, request.url.RequestURI(), request.protocol, h)
+	if e != nil {
+		return nil, e
+	}
+	return &mirzaDatagramStream{Tunnel: t}, nil
+}
+func (c *mirzaHTTP3Client) CloseIdleConnections() { c.pool.CloseIdle() }
+func (c *mirzaHTTP3Client) ResetConnection()      { c.pool.Reset() }
+func (c *mirzaHTTP3Client) Close() error          { c.pool.Reset(); return nil }
+
+type mirzaDatagramStream struct{ *h3.Tunnel }
+
+func (s *mirzaDatagramStream) OwnedDatagrams() bool { return true }
+
+func (s *mirzaDatagramStream) SendDatagram(b []byte) error {
+	e := s.Tunnel.SendDatagram(b)
+	if errors.Is(e, h3.ErrDatagramsUnsupported) {
+		return ErrDatagramUnsupported
+	}
+	var tooLarge *h3.DatagramTooLarge
+	if errors.As(e, &tooLarge) {
+		return &DatagramTooLargeError{MaxPayloadSize: tooLarge.MaxPayload}
+	}
+	return e
+}
+func mirzaTunnelForWriter(w http.ResponseWriter) (DatagramStream, bool) {
+	t, ok := h3.NativeTunnel(w)
+	if !ok {
+		return nil, false
+	}
+	return &mirzaDatagramStream{Tunnel: t}, true
+}
+
+type mirzaTunnelListenerCloser struct {
+	server *h3.Server
+	socket *net.UDPConn
+	once   sync.Once
+	err    error
+}
+
+func (s *mirzaTunnelListenerCloser) Close() error {
+	s.once.Do(func() {
+		s.err = s.server.Close()
+		e := s.socket.Close()
+		if s.err == nil && !errors.Is(e, net.ErrClosed) {
+			s.err = e
+		}
+	})
+	return s.err
+}
+func serveMirzaTunnels(ctx context.Context, l logger.Logger, ls *listener.Listener, handler http.Handler, tc tls.ServerConfig, o option.QUICOptions) (io.Closer, error) {
+	cfg, e := mirzaTunnelSettings(tc, o, true)
+	if e != nil {
+		return nil, e
+	}
+	raw, e := ls.ListenUDP()
+	if e != nil {
+		return nil, e
+	}
+	socket, ok := any(raw).(*net.UDPConn)
+	if !ok {
+		_ = raw.Close()
+		return nil, errors.New("native HTTP/3 tunnel requires original UDP socket")
+	}
+	s, e := h3.ServeTunnels(ctx, socket, cfg, handler, func(e error) { l.Error("native HTTP/3 tunnel: ", e) })
+	if e != nil {
+		_ = raw.Close()
+		return nil, e
+	}
+	return &mirzaTunnelListenerCloser{server: s, socket: socket}, nil
+}
+
+var _ http3Client = (*mirzaHTTP3Client)(nil)
+var _ DatagramStream = (*mirzaDatagramStream)(nil)
