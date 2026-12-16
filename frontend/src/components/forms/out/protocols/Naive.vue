@@ -6,10 +6,10 @@
     <Field :label="$t('types.pw')" :mb="0">
       <input class="input mono" type="password" v-model="data.password" />
     </Field>
-    <Field :label="$t('types.naive.insecureConcurrency')" :mb="0">
-      <input class="input mono" type="number" min="0" v-model.number="insecureConcurrency" />
+    <Field v-if="!data.quic || insecureConcurrency > 1" :label="$t('types.naive.insecureConcurrency')" :mb="0">
+      <input class="input mono" type="number" min="0" :max="data.quic ? 1 : undefined" v-model.number="insecureConcurrency" />
     </Field>
-    <Field v-if="data.quic" :label="$t('types.naive.quicCongestion') + ' (Cronet)'" :mb="0">
+    <Field v-if="data.quic" :label="$t('types.naive.quicCongestion') + ' (Mirza QUIC)'" :mb="0">
       <Select v-model="quicCongestion">
         <option value="">{{ $t('none') }}</option>
         <option v-for="c in outCngs" :key="c.value" :value="c.value">{{ c.title }}</option>
@@ -18,7 +18,7 @@
   </div>
   <div style="display: flex; gap: 20px; flex-wrap: wrap; margin-bottom: 15px;">
     <SwitchLabel v-model="udpOverTcp" :label="$t('types.naive.udpOverTcp')" />
-    <SwitchLabel v-model="quic" :label="$t('types.naive.quic') + ' (Cronet, not Mirza)'" />
+    <SwitchLabel v-model="quic" :label="$t('types.naive.quic') + ' (Mirza QUIC)'" />
   </div>
   <Headers :data="extraHeaders" />
 </template>
@@ -33,8 +33,7 @@ import Headers from '../Headers.vue'
 const props = defineProps<{ data: any }>()
 
 const outCngs = [
-  { title: 'BBR', value: 'bbr' },
-  { title: 'BBR2', value: 'bbr2' },
+  { title: 'BBRv2', value: 'bbr2' },
   { title: 'Cubic', value: 'cubic' },
   { title: 'Reno', value: 'reno' },
 ]
@@ -54,7 +53,7 @@ const quic = computed({
   set: (v: boolean) => { props.data.quic = v },
 })
 const quicCongestion = computed({
-  get: () => props.data.quic_congestion_control ?? '',
+  get: () => props.data.quic_congestion_control === 'bbr' ? 'bbr2' : (props.data.quic_congestion_control ?? ''),
   set: (v: string) => {
     if (v == '') delete props.data.quic_congestion_control
     else props.data.quic_congestion_control = v

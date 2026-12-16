@@ -1,0 +1,129 @@
+//go:build with_naive_outbound && with_mirzaquic_purego && linux && (amd64 || arm64)
+
+package naive
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"time"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/connpool"
+	"github.com/sagernet/sing-box/common/mirzaquic/h3"
+	sbtls "github.com/sagernet/sing-box/common/tls"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"mirzaquic/purego/congestion"
+	"mirzaquic/purego/transport"
+)
+
+// The only QUIC path for Naive: shared H3 CONNECT, connection pool and
+// existing Naive padding. TCP still uses the original Cronet implementation.
+type nativeNaiveClient struct {
+	life                     context.Context
+	dialer                   N.Dialer
+	server                   M.Socksaddr
+	tls                      sbtls.Config
+	algorithm                congestion.Algorithm
+	streamWindow, connWindow uint64
+	headers                  http.Header
+	pool                     *connpool.ConnPool[*h3.Control]
+}
+
+func newNativeNaiveClient(ctx context.Context, logger logger.ContextLogger, d N.Dialer, o option.NaiveOutboundOptions) (*nativeNaiveClient, error) {
+	// This legacy Cronet-specific setting does not have a native equivalent.
+	// Do not silently drop it or create several artificial connection groups.
+	if o.InsecureConcurrency != 0 && o.InsecureConcurrency != 1 {
+		return nil, errors.New("Mirza Naive QUIC: insecure_concurrency other than 0 or 1 is unsupported")
+	}
+	var alg congestion.Algorithm
+	switch o.QUICCongestionControl {
+	case "", "bbr", "bbr2":
+		alg = congestion.BBRAlgorithm
+	case "cubic":
+		alg = congestion.CubicAlgorithm
+	case "reno":
+		alg = congestion.RenoAlgorithm
+	default:
+		return nil, fmt.Errorf("unknown native Naive QUIC controller %q", o.QUICCongestionControl)
+	}
+	server := o.ServerOptions.Build()
+	tc, e := sbtls.NewClient(ctx, logger, server.AddrString(), *o.TLS)
+	if e != nil {
+		return nil, e
+	}
+	conf, e := sbtls.STDConfigForQUIC(ctx, tc)
+	if e != nil {
+		return nil, e
+	}
+	if conf == nil || (conf.InsecureSkipVerify && conf.VerifyPeerCertificate == nil && conf.VerifyConnection == nil) {
+		return nil, errors.New("Mirza Naive QUIC requires verified TLS")
+	}
+	headers := make(http.Header)
+	for k, values := range o.ExtraHeaders.Build() {
+		for _, v := range values {
+			headers.Add(k, v)
+		}
+	}
+	// The CONNECT destination must come from routing, never from extra headers.
+	headers.Del("Host")
+	headers.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(o.Username+":"+o.Password)))
+	c := &nativeNaiveClient{life: ctx, dialer: d, server: server, tls: tc, algorithm: alg, streamWindow: o.ReceiveWindow.Value(), connWindow: o.QUICSessionReceiveWindow.Value(), headers: headers}
+	c.pool = connpool.NewConnPool(connpool.ConnPoolOptions[*h3.Control]{Mode: connpool.ConnPoolSingle, IsAlive: func(p *h3.Control) bool { return p != nil && p.Peer.Context.Err() == nil }, Close: func(p *h3.Control, _ error) { _ = p.Peer.Close() }})
+	return c, nil
+}
+
+func (c *nativeNaiveClient) dial(ctx context.Context) (*h3.Control, error) {
+	conf, e := sbtls.STDConfigForQUIC(ctx, c.tls)
+	if e != nil {
+		return nil, e
+	}
+	timeout := c.tls.HandshakeTimeout()
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	cfg, e := transport.NewApplicationSettings(transport.ApplicationOptions{TLS: conf, ALPN: []string{"h3"}, Algorithm: c.algorithm, Timeout: timeout, StreamWindow: c.streamWindow, ConnectionWindow: c.connWindow, IncomingUni: 256})
+	if e != nil {
+		return nil, e
+	}
+	setup, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	raw, e := c.dialer.DialContext(adapter.ContextForMultiplexSession(setup), N.NetworkUDP, c.server)
+	if e != nil {
+		return nil, e
+	}
+	return h3.DialConnectClient(setup, c.life, raw, cfg)
+}
+func (c *nativeNaiveClient) open(ctx context.Context, dst M.Socksaddr, idle func() bool) (net.Conn, error) {
+	peer, _, e := c.pool.Acquire(ctx, c.dial)
+	if e != nil {
+		return nil, e
+	}
+	keep := adapter.KeepSessionFromContext(ctx)
+	release := func() {
+		c.pool.Release(peer, peer.Peer.Context.Err() == nil)
+		if !keep && idle() {
+			c.pool.CloseIdle()
+		}
+	}
+	headers := c.headers.Clone()
+	headers.Set("Padding", generatePaddingHeader())
+	t, status, rh, e := peer.OpenConnect(ctx, dst.String(), "", "", headers, release)
+	if e != nil {
+		return nil, e
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("Naive HTTP/3 CONNECT: status %d", status)
+	}
+	if rh.Get("Padding") == "" {
+		_ = t.Close()
+		return nil, errors.New("Naive HTTP/3 CONNECT: missing padding negotiation")
+	}
+	return &naiveConn{Conn: t}, nil
+}

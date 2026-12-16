@@ -116,9 +116,13 @@ with tempfile.TemporaryDirectory(prefix='mirza-e2e-') as tmp:
         threading.Thread(target=echo,daemon=True).start()
         cases=[('tuic',False,False,'bbr',False),('hysteria2',False,False,'bbr',False),('hysteria2',True,False,'bbr',False),('tuic',False,False,'cubic',False),('tuic',False,False,'new_reno',False),('tuic',False,False,'bbr',True)]
         if a.transport_options:cases.append(('tuic',False,True,'bbr',False))
+        cases.extend([('naive',False,False,'bbr',False),('naive',False,False,'bbr',True)])
         for mode,obfs,explicit,cc,uot in cases:
             label=mode+('-salamander' if obfs else '')+('-options' if explicit else '')+('-'+cc if cc!='bbr' else '')+('-uot' if uot else ''); print('TEST',label,flush=True)
-            qp=port(socket.SOCK_DGRAM); sp=port(); dirs=[]
+            # For Naive only, uot selects TCP rather than QUIC; both use UoT.
+            naive_tcp=mode=='naive' and uot
+            if mode=='naive': label='naive-tcp' if naive_tcp else 'naive-quic'
+            qp=port(socket.SOCK_STREAM if naive_tcp else socket.SOCK_DGRAM); sp=port(); dirs=[]
             for server in (True,False):
                 p=root/(label+('-server' if server else '-client'));prepare(p);dirs.append(p)
                 (p/'db').mkdir()
@@ -130,15 +134,22 @@ with tempfile.TemporaryDirectory(prefix='mirza-e2e-') as tmp:
                     tls={'enabled':True,'alpn':['h3'],'certificate_path':str(cert)}
                     user={'name':'test','password':'test'}
                     if mode=='tuic': user['uuid']=uid
+                    if mode=='naive': user={'username':'test','password':'test'}
                     if server:
                         typ=mode;opts={'listen':'127.0.0.1','listen_port':qp,'tls':{**tls,'key_path':str(key)}}
                         if mode=='tuic':opts['congestion_control']=cc
+                        if mode=='naive':
+                            opts['network']='tcp' if naive_tcp else 'udp'
+                            if naive_tcp: opts['tls']['alpn']=['h2','http/1.1']
                         if explicit:opts.update(idle_timeout='5s',keep_alive_period='300ms',initial_packet_size=1280,disable_path_mtu_discovery=True,max_concurrent_streams=19)
                         if obfs:opts['obfs']={'type':'salamander','password':'audit-test'}
                         c.execute('insert into outbounds(type,tag,options) values(?,?,?)',('direct','direct',b'{}'))
                     else:
                         typ='mixed';opts={'listen':'127.0.0.1','listen_port':sp}
                         o={'server':'127.0.0.1','server_port':qp,'password':'test','tls':{**tls,'server_name':'t.example.com'}}
+                        if mode=='naive':
+                            del o['tls']['alpn']
+                            o.update(username='test',quic=not naive_tcp,udp_over_tcp={'enabled':True})
                         if mode=='tuic':
                             o.update(uuid=uid,congestion_control=cc)
                             if uot:o['udp_over_stream']=True
@@ -155,7 +166,10 @@ with tempfile.TemporaryDirectory(prefix='mirza-e2e-') as tmp:
             try:
                 with running(dirs[0],label+'-server') as (srv,sl),running(dirs[1],label+'-client') as (cli,cl):
                     wait_log(srv,sl,'INFO - sing-box started');wait_log(cli,cl,'INFO - sing-box started')
-                    wait_log(srv,sl,'MIRZAQUIC_NATIVE_SERVER=OK' if mode=='tuic' else 'MIRZA_HYSTERIA2_NATIVE_INBOUND')
+                    if mode!='naive':wait_log(srv,sl,'MIRZAQUIC_NATIVE_SERVER=OK' if mode=='tuic' else 'MIRZA_HYSTERIA2_NATIVE_INBOUND')
+                    if mode=='naive':
+                        wait_log(cli,cl,'NaiveProxy started' if naive_tcp else 'MIRZA_NAIVE_QUIC_OUTBOUND=OK')
+                        if not naive_tcp: assert 'NaiveProxy started' not in cl.read_text(errors='replace')
                     curl=['curl','-fsS','--noproxy','','--socks5',f'127.0.0.1:{sp}','--max-time','20']
                     got=subprocess.check_output([*curl,f'http://127.0.0.1:{http.server_port}/'],env=env(dirs[1]));assert got==payload,(label,len(got))
                     print('TCP HTTP PASS',len(got),flush=True)
