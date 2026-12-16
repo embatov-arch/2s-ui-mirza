@@ -1,0 +1,61 @@
+//go:build linux && (amd64 || arm64)
+
+package transport
+
+import (
+ "context"
+ "crypto/ecdsa"
+ "crypto/elliptic"
+ "crypto/rand"
+ "crypto/sha256"
+ "crypto/tls"
+ "crypto/x509"
+ "errors"
+ "math/big"
+ "net/netip"
+ "sync/atomic"
+ "testing"
+ "time"
+)
+
+// Exercise the real QUIC handshake, not merely the config predicate.
+func TestAuditPinnedCertificate(t *testing.T){
+ key,e:=ecdsa.GenerateKey(elliptic.P256(),rand.Reader);if e!=nil{t.Fatal(e)}
+ leaf:=&x509.Certificate{SerialNumber:big.NewInt(1),NotBefore:time.Now().Add(-time.Hour),NotAfter:time.Now().Add(time.Hour),KeyUsage:x509.KeyUsageDigitalSignature,ExtKeyUsage:[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},DNSNames:[]string{"mirza-audit.test"}}
+ der,e:=x509.CreateCertificate(rand.Reader,leaf,leaf,&key.PublicKey,key);if e!=nil{t.Fatal(e)}
+ parsed,e:=x509.ParseCertificate(der);if e!=nil{t.Fatal(e)}
+ pin:=sha256.Sum256(parsed.RawSubjectPublicKeyInfo)
+ for _,kind:=range []string{"valid-pin","wrong-pin","verify-connection","no-verifier"}{
+  t.Run(kind,func(t *testing.T){
+   cc:=&tls.Config{ServerName:"mirza-audit.test",NextProtos:[]string{"perf"},InsecureSkipVerify:true}
+   sc:=&tls.Config{NextProtos:[]string{"perf"},Certificates:[]tls.Certificate{{Certificate:[][]byte{der},PrivateKey:key}}}
+   var called atomic.Bool
+   if kind=="verify-connection"{
+    cc.VerifyConnection=func(state tls.ConnectionState)error{called.Store(true);if len(state.PeerCertificates)==0||sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo)!=pin{return errors.New("pin mismatch")};return nil}
+   }else if kind!="no-verifier"{
+    cc.VerifyPeerCertificate=func(raw [][]byte,_ [][]*x509.Certificate)error{called.Store(true);if len(raw)==0{return errors.New("no cert")};p,e:=x509.ParseCertificate(raw[0]);if e!=nil{return e};if kind=="wrong-pin"||sha256.Sum256(p.RawSubjectPublicKeyInfo)!=pin{return errors.New("pin mismatch")};return nil}
+   }
+   cfgC,cfgS:=establishConfig(cc),establishConfig(sc)
+   cfgC.Timeout=4*time.Second;cfgS.Timeout=4*time.Second
+   if kind=="no-verifier"{if e:=cfgC.validate(false);e==nil{t.Fatal("unverified insecure accepted")};return}
+   c,s:=udpSocket(t),udpSocket(t)
+   ctx,cancel:=context.WithTimeout(context.Background(),6*time.Second);defer cancel()
+   start:=time.Now();now:=func()time.Duration{return time.Since(start)}
+   server:=make(chan error,1)
+   serverDone:=make(chan struct{})
+   go func(){
+    defer close(serverDone)
+    l,_,e:=Establish(ctx,s,netip.AddrPort{},cfgS,now)
+    server<-e
+    if e==nil{defer l.Close();<-ctx.Done()}
+   }()
+   defer func(){cancel();<-serverDone}()
+   l,_,e:=Establish(ctx,c,addrOf(s),cfgC,now)
+   if e==nil{defer l.Close()}
+   if kind=="wrong-pin"{cancel();<-server;if e==nil||!called.Load(){t.Fatal("wrong pin not rejected",e,called.Load())};return}
+   if e!=nil{cancel();<-server;t.Fatal(e)}
+   if e=<-server;e!=nil{t.Fatal(e)}
+   if !called.Load(){t.Fatal("custom verifier not invoked")}
+  })
+ }
+}

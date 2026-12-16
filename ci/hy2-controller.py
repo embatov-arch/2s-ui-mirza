@@ -101,6 +101,7 @@ s=regex(
     s,
     r"^[ \t]*data[ \t]+chan \*udpMessage[ \t]*$",
     """ inbox *transport.DatagramInbox[*udpMessage]
+ invalidTX atomic.Uint64
  readBatchMessages []*udpMessage
  readBatchBuffers []*buf.Buffer
  readBatchDestinations []M.Socksaddr"""
@@ -175,7 +176,7 @@ func (c *udpPacketConn) inputPacket(m *udpMessage){
 
  // Charge payload, address metadata and descriptor overhead.
  // No application-defined packet-count limit.
- cost:=uint64(m.data.Len()+len(m.destination)+128)
+ cost:=uint64(m.data.RawCap()+len(m.destination)+128)
 
  if !c.inbox.Push(m,cost){
   m.releaseMessage()
@@ -194,8 +195,8 @@ func (c *udpPacketConn) Close()error{
 
   if os.Getenv("MQ_HY2_RX_STATS")=="1"{
    fmt.Fprintf(os.Stderr,
-    "MQHY2_RX accepted=%d dropped=%d peak=%d peak_bytes=%d\\n",
-    stats.Accepted,stats.Dropped,stats.Peak,stats.PeakBytes)
+    "MQHY2_RX accepted=%d dropped=%d peak=%d peak_bytes=%d invalid_tx=%d\\n",
+    stats.Accepted,stats.Dropped,stats.Peak,stats.PeakBytes,c.invalidTX.Load())
   }
 
   c.onDestroy()
@@ -226,11 +227,11 @@ func(c *udpPacketConn) appendNativeParts(
  headerLen:=8+protocol.UVariantLen(uint64(len(dst)))+len(dst)
  payloadMTU:=mtu-headerLen
 
- if payloadMTU<=0{return E.New("native Hysteria2 payload limit")}
+ if payloadMTU<=0{return syscall.EMSGSIZE}
 
  count:=max(1,(len(data)+payloadMTU-1)/payloadMTU)
 
- if count>255{return E.New("native Hysteria2 too many fragments")}
+ if count>255{return syscall.EMSGSIZE}
 
  storage:=make([]byte,count*headerLen)
 
@@ -307,19 +308,24 @@ func(c *udpPacketConn) WritePacketBatch(
  for i,b:=range buffers{
   dst:=destinations[i]
 
-  if b.Len()>protocol.MaxUDPSize{return syscall.EMSGSIZE}
+  if b.Len()>protocol.MaxUDPSize{c.invalidTX.Add(1);continue}
 
   if !dst.IsIP() && len(dst.Fqdn)>255{
-   return E.New("fqdn too long")
+   c.invalidTX.Add(1)
+   continue
   }
 
   id:=uint16(c.packetId.Add(1)%math.MaxUint16)
 
   if e:=c.appendNativeParts(
    id,dst.String(),b.Bytes(),&headers,&payloads,
-  );e!=nil{return e}
+  );e!=nil{
+   if e==syscall.EMSGSIZE{c.invalidTX.Add(1);continue}
+   return e
+  }
  }
 
+ if len(headers)==0{return nil}
  return c.sendNativeParts(headers,payloads)
 }
 ''')

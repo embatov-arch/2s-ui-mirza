@@ -1,0 +1,35 @@
+package hysteria2
+
+import (
+ "context"
+ "net"
+ "strings"
+ "testing"
+
+ "github.com/sagernet/sing/common/buf"
+ M "github.com/sagernet/sing/common/metadata"
+)
+
+type auditBatchSender struct{ received []string }
+func(s *auditBatchSender)LocalAddr()net.Addr{return &net.UDPAddr{}}
+func(s *auditBatchSender)SendDatagram([]byte)error{return nil}
+func(s *auditBatchSender)SendDatagramParts(headers,payloads [][]byte)error{
+ for i,h:=range headers{
+  wire:=append(append([]byte(nil),h...),payloads[i]...)
+  m,e:=DecodeNativeUDP(wire);if e!=nil{return e}
+  s.received=append(s.received,string(m.data.Bytes()));m.ReleaseNative()
+ }
+ return nil
+}
+func TestAuditBatchSkipsInvalidPacket(t *testing.T){
+ sender:=new(auditBatchSender)
+ c:=NewNativeUDPPacketConn(context.Background(),sender,7,func()(int,error){return 1400,nil},func(){})
+ defer c.Close()
+ buffers:=make([]*buf.Buffer,3)
+ for i,v:=range []string{"first","bad","last"}{buffers[i]=buf.NewSize(len(v));_,_=buffers[i].Write([]byte(v))}
+ valid:=M.ParseSocksaddr("127.0.0.1:53")
+ invalid:=M.Socksaddr{Fqdn:strings.Repeat("a",256),Port:53}
+ if e:=c.WritePacketBatch(buffers,[]M.Socksaddr{valid,invalid,valid});e!=nil{t.Fatal(e)}
+ if len(sender.received)!=2||sender.received[0]!="first"||sender.received[1]!="last"||c.invalidTX.Load()!=1{t.Fatal(sender.received,c.invalidTX.Load())}
+ if c.NativeDone(){t.Fatal("association closed by local invalid packet")}
+}

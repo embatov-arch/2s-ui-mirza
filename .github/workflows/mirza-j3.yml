@@ -1,7 +1,7 @@
 name: Mirza J3 Native Transport Audit
 on:
   push:
-    branches: [integrate/networkquality-audit]
+    branches: [integrate/networkquality-audit, mirza/audit-fixes]
   workflow_dispatch:
     inputs:
       full_audit:
@@ -130,17 +130,54 @@ jobs:
           python3 ci/remove-legacy-quic.py .mirza-j3
           python3 ci/repair-clean-panel.py .mirza-j3
           python3 ci/hy2-controller.py .mirza-j3
+          python3 ci/audit-core-fix.py .mirza-j3
 
           test ! -d .mirza-j3/trace-deps/quic-go
           test ! -d .mirza-j3/trace-deps/sing-quic
 
+      - name: Build and verify standalone core only
+        if: ${{ contains(github.event.head_commit.message, '[core-audit]') }}
+        run: |
+          set -Eeuo pipefail
+          TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
+          mkdir -p dist
+          cd .mirza-j3/sing-box
+          CGO_ENABLED=1 go build -p=2 -tags "$TAGS" \
+            -ldflags='-w -s -checklinkname=0' \
+            -o "$GITHUB_WORKSPACE/dist/sing-box-mirza" ./cmd/sing-box
+          CGO_ENABLED=1 go test -race -p=2 -tags "$TAGS" \
+            -ldflags=-checklinkname=0 -count=1 -v -timeout=5m \
+            ./common/hysteria2wire mirzaquic/purego/transport \
+            -run '^(TestAudit|TestDatagramInbox|TestMirzaNativeUDP|TestEstablishAndTransfer$)' \
+            2>&1 | tee "$GITHUB_WORKSPACE/dist/core-race.log"
+          cd "$GITHUB_WORKSPACE/dist"
+          go version -m sing-box-mirza | tee core-build-info.txt
+          if grep -E 'github\.com/(sagernet/(quic-go|sing-quic)|quic-go/quic-go)[[:space:]]' core-build-info.txt; then
+            echo LEGACY_LINKED_MODULE_FOUND; exit 1
+          fi
+          sha256sum sing-box-mirza > SHA256SUMS
+          echo MIRZA_CORE_ONLY_BUILD=PASS
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ success() && contains(github.event.head_commit.message, '[core-audit]') }}
+        with:
+          name: mirza-audit-core-linux-amd64
+          path: |
+            dist/sing-box-mirza
+            dist/SHA256SUMS
+            dist/core-*.txt
+            dist/core-*.log
+          retention-days: 14
+
       - uses: actions/setup-node@v7
+        if: ${{ !contains(github.event.head_commit.message, '[core-audit]') }}
         with:
           node-version: "25"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
       - name: Build complete frontend and subscriber dashboard
+        if: ${{ !contains(github.event.head_commit.message, '[core-audit]') }}
         run: |
           set -Eeuo pipefail
 
@@ -162,6 +199,7 @@ jobs:
           echo MIRZA_REAL_FRONTEND=BUILT
 
       - name: Build complete Mirza panel and standalone core
+        if: ${{ !contains(github.event.head_commit.message, '[core-audit]') }}
         id: build_panel
         run: |
           set -Eeuo pipefail
@@ -229,6 +267,7 @@ jobs:
           echo MIRZA_COMPLETE_PANEL_BUILD=PASS
 
       - name: Verify the corrected configuration and native protocols
+        if: ${{ !contains(github.event.head_commit.message, '[core-audit]') }}
         run: |
           set -Eeuo pipefail
 
@@ -268,7 +307,7 @@ jobs:
           echo MIRZA_PANEL_TARGETED_REGRESSION=PASS
 
       - uses: actions/upload-artifact@v7
-        if: always()
+        if: ${{ always() && !contains(github.event.head_commit.message, '[core-audit]') }}
         with:
           name: mirza-panel-linux-amd64
           retention-days: 14
@@ -778,5 +817,106 @@ jobs:
         if: always()
         with:
           name: mirza-cpu-audit-report
+          path: report/
+          retention-days: 14
+
+  core-compare:
+    needs: linux-amd64
+    if: ${{ !cancelled() && needs.linux-amd64.result == 'success' && contains(github.event.head_commit.message, '[core-audit]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: mirza-panel-linux-amd64
+          run-id: 49760387163
+          github-token: ${{ github.token }}
+          path: old-core
+      - uses: actions/download-artifact@v8
+        with:
+          name: mirza-audit-core-linux-amd64
+          path: new-core
+      - uses: actions/checkout@v7
+        with:
+          repository: embatov-arch/SFA-Mieru
+          ref: 4e9391dc7ab5ddd6ab5a62898d5baf42b3b9b112
+          path: .bench-source
+      - name: Compare old and new native cores on the same host
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iperf3 iproute2 openssl
+          test -c /dev/net/tun
+          mkdir -p report .bench-source/dist
+          (cd old-core; sha256sum -c SHA256SUMS)
+          (cd new-core; sha256sum -c SHA256SUMS)
+          chmod +x old-core/sing-box-mirza new-core/sing-box-mirza
+          python3 ci/prepare-native-benchmark.py .bench-source
+          python3 ci/prepare-udp-audit.py .bench-source
+          python3 ci/prepare-cpu-audit.py .bench-source
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('.bench-source/ci/cpu-default-baseline.py')
+          s=p.read_text()
+          for a,b in (('RATES=(10,50,100,1000);','RATES=(10,50,100,1000,3000);'),('len(allrows)!=8','len(allrows)!=10'),('{len(allrows)}/8','{len(allrows)}/10')):
+              assert s.count(a)==1,(a,s.count(a));s=s.replace(a,b)
+          compile(s,str(p),'exec');p.write_text(s)
+          PY
+          failed=0
+          for proxy in tuic hysteria2; do
+            if test "$proxy" = tuic; then order='old new'; else order='new old'; fi
+            for variant in $order; do
+              cp "$variant-core/sing-box-mirza" .bench-source/dist/sing-box-trace
+              cmp "$variant-core/sing-box-mirza" .bench-source/dist/sing-box-trace
+              revision=76b4d28787def7cf9e8504cefdae412e3ec3e730
+              if test "$variant" = new; then revision="$GITHUB_SHA"; fi
+              if ! sudo env PATH="$PATH" MIRZA_BENCH_PROTOCOL="$proxy" MIRZA_BENCH_COMMIT="$revision" \
+                python3 .bench-source/ci/cpu-default-baseline.py 2>&1 | tee "report/$proxy-$variant.log"; then failed=1; fi
+              src=".bench-source/cpu-results-$proxy-default-baseline"
+              if test -d "$src"; then
+                sudo chown -R "$(id -u):$(id -g)" "$src"
+                rm -f "$src"/*.pem "$src"/server.json "$src"/client.json
+                mv "$src" "report/$proxy-$variant"
+              fi
+            done
+          done
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+          rows=[]
+          for proxy in ('tuic','hysteria2'):
+              for variant in ('old','new'):
+                  p=Path('report')/f'{proxy}-{variant}'/'all.json'
+                  if p.exists():
+                      for r in json.loads(p.read_text()):rows.append(dict(r,build=variant))
+          Path('report/compare-all.json').write_text(json.dumps(rows,indent=2))
+          for proxy in ('tuic','hysteria2'):
+              for rate in (10,50,100,1000,3000):
+                  for direction in ('up','down'):
+                      o={}
+                      for r in rows:
+                          if (r['proxy'],r['target_mbps'],r['direction'])!=(proxy,rate,direction):continue
+                          o[r['build']]={
+                              'received_mbps':round(r['received_mbps'],3),'loss_pct':r['loss_pct'],
+                              'client_cpu':r['client']['cpu_core_pct'],'server_cpu':r['server']['cpu_core_pct'],
+                              'client_cpu_per_gbit':r['client']['cpu_seconds_per_gbit'],'server_cpu_per_gbit':r['server']['cpu_seconds_per_gbit'],
+                              'idle':r.get('idle_after_traffic'),'kernel':r['udp_kernel_delta']}
+                      print('CORE_AB '+json.dumps(dict(proxy=proxy,rate=rate,direction=direction,**o)))
+          assert len(rows)==40,len(rows)
+          print('MIRZA_CORE_AB_MEASUREMENTS=40')
+          PY
+          test "$failed" = 0
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mirza-audit-core-comparison
           path: report/
           retention-days: 14

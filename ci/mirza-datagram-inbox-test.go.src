@@ -5,6 +5,7 @@ package transport
 import (
  "context"
  "testing"
+ "time"
 )
 
 func TestDatagramInboxSharedBudget(t *testing.T){
@@ -37,4 +38,44 @@ func TestDatagramInboxSharedBudget(t *testing.T){
 
  if released!=21{t.Fatal("incorrect ownership",released)}
  if b.used.Load()!=0{t.Fatal("receive budget leak")}
+}
+
+func TestDatagramInboxWrapAndGrow(t *testing.T){
+ b:=&DatagramReceiveBudget{limit:100000}
+ q:=NewDatagramInbox[int](b,func(int){t.Error("unexpected release")})
+ defer q.Close()
+ for i:=0;i<128;i++{if !q.Push(i,1){t.Fatal("push",i)}}
+ scratch:=make([]int,32)
+ for i:=0;i<64;i++{
+  n,e:=q.Read(context.Background(),nil,scratch[:1])
+  if e!=nil || n!=1 || scratch[0]!=i{t.Fatal(i,n,e,scratch[0])}
+  if !q.Push(i+128,1){t.Fatal("wrap push",i)}
+ }
+ if len(q.entries)!=128{t.Fatal("ring grew on steady occupancy",len(q.entries))}
+ for i:=192;i<320;i++{if !q.Push(i,1){t.Fatal("grow",i)}}
+ for i:=64;i<320;i++{
+  n,e:=q.Read(context.Background(),nil,scratch[:1])
+  if e!=nil || n!=1 || scratch[0]!=i{t.Fatal(i,n,e,scratch[0])}
+ }
+ if b.used.Load()!=0{t.Fatal("budget leak")}
+}
+
+func TestDatagramInboxConcurrent(t *testing.T){
+ b:=&DatagramReceiveBudget{limit:10000}
+ q:=NewDatagramInbox[int](b,func(int){})
+ defer q.Close()
+ ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second)
+ defer cancel()
+ done:=make(chan bool,1)
+ go func(){
+  for i:=0;i<4096;i++{if !q.Push(i,1){done<-false;cancel();return}}
+  done<-true
+ }()
+ var scratch [31]int
+ for want:=0;want<4096;{
+  n,e:=q.Read(ctx,nil,scratch[:])
+  if e!=nil{t.Fatal(e)}
+  for _,v:=range scratch[:n]{if v!=want{t.Fatal(want,v)};want++}
+ }
+ if !<-done || b.used.Load()!=0{t.Fatal("concurrent admission or ownership")}
 }
