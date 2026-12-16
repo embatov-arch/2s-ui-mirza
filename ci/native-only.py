@@ -503,10 +503,14 @@ write(p,s)
 # Gin: remove its unused embedded QUIC server.
 # Keep the entire ordinary HTTP router unchanged.
 mod = json.loads(sp.check_output([
-    "go","list","-m","-json","github.com/gin-gonic/gin"
+    "go","mod","download","-json","github.com/gin-gonic/gin"
 ],text=True,cwd=panel))
 
+if mod.get("Error") or not mod.get("Dir"):
+    raise RuntimeError(f"Gin source download failed: {mod}")
+
 src = Path(mod["Dir"])
+print("MIRZA_GIN_SOURCE_READY", src, flush=True)
 dst = root/"trace-deps/gin-native"
 
 assert src.is_dir()
