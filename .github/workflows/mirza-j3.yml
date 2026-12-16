@@ -1,7 +1,7 @@
 name: Mirza Linux Panel Release Candidate
 on:
   push:
-    branches: [mirza/release-candidate, mirza/audit-artifact-e2e-20261216, mirza/transport-audit-v2-20261216, mirza/unified-native-v5-20261216, mirza/path-recovery-v6-20261216]
+    branches: [mirza/release-candidate, mirza/audit-artifact-e2e-20261216, mirza/transport-audit-v2-20261216, mirza/unified-native-v5-20261216, mirza/path-recovery-v6-20261216, mirza/common-recovery-v7-20261216]
   workflow_dispatch:
 permissions:
   contents: read
@@ -132,6 +132,7 @@ jobs:
           python3 ci/audit-tuic-options.py .mirza-j3
           python3 ci/naive-native-v5.py .mirza-j3
           python3 ci/path-recovery-v6.py .mirza-j3
+          python3 ci/common-recovery-v7.py .mirza-j3
 
           test ! -d .mirza-j3/trace-deps/quic-go
           test ! -d .mirza-j3/trace-deps/sing-quic
@@ -275,8 +276,12 @@ jobs:
               -ldflags=-checklinkname=0 -count=1 -v -timeout=3m \
               mirzaquic/purego/transport mirzaquic/purego/tuicbridge \
               mirzaquic/purego/netbatch \
-              -run '^(TestMirzaExplicitKeepAlive|TestAuditSharedDatagramCodec|TestAuditPinnedCertificate|TestBatchGSOSafeFallback|TestMirzaV6AsyncReceiveEMSGSIZE|TestMirzaV6ScalarSendEMSGSIZE|TestMirzaV6PathSearchAfterError|TestMirzaV6ActivePathRaise|TestMirzaV6PeerCloseReason)$'
+              -run '^(TestMirzaExplicitKeepAlive|TestAuditSharedDatagramCodec|TestAuditPinnedCertificate|TestBatchGSOSafeFallback|TestMirzaV6AsyncReceiveEMSGSIZE|TestMirzaV6ScalarSendEMSGSIZE|TestMirzaV6PathSearchAfterError|TestMirzaV6ActivePathRaise|TestMirzaV6PeerCloseReason|TestMirzaV7MalformedReceiveSuffix|TestMirzaV7ReliableTransientSend|TestMirzaV7ReceiveLimitIndependent)$'
           ) 2>&1
+          (
+            cd .mirza-j3/sing-box
+            CGO_ENABLED=1 go test -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 -count=1 -timeout=3m ./common/connpool -run '^TestMirzaV7SharedDial'
+          )
           echo MIRZA_PANEL_TARGETED_REGRESSION=PASS
 
       - name: Package clean release
@@ -344,6 +349,28 @@ jobs:
             --client-netns "$NS" --server-address 198.18.96.1 --client-address 198.18.96.2 \
             --logs "$RUNNER_TEMP/mirza-e2e-logs/veth1280" 2>&1 | tee "$RUNNER_TEMP/mirza-e2e-logs/veth1280/results.txt"
           echo MIRZA_REAL_VETH_MTU1280_PASS
+
+      - name: Test release against independently built original sing-box in both directions
+        run: |
+          set -Eeuo pipefail
+          TMP=$(mktemp -d "$RUNNER_TEMP/mirza-interop.XXXXXX")
+          trap 'rm -rf "$TMP"' EXIT
+          mkdir -p "$TMP/reference" "$TMP/release"
+          git -C .mirza-j3/sing-box archive fcb5e9cd7eff1c0db45843c2e446783df2f7683e | tar -xf - -C "$TMP/reference"
+          (
+            cd "$TMP/reference"
+            CGO_ENABLED=1 go build -p=2 -mod=mod -tags with_quic,with_naive_outbound,with_utls,with_purego,tfogo_checklinkname0 -ldflags=-checklinkname=0 -o "$TMP/reference-box" ./cmd/sing-box
+          )
+          go version -m "$TMP/reference-box" | tee "$RUNNER_TEMP/mirza-e2e-logs/reference-build.txt"
+          grep -F 'github.com/sagernet/quic-go' "$RUNNER_TEMP/mirza-e2e-logs/reference-build.txt"
+          (cd dist && sha256sum -c SHA256SUMS)
+          tar -xzf dist/s-ui-mirza-linux-amd64.tar.gz -C "$TMP/release"
+          for side in client server; do
+            python3 ci/audit-artifact-e2e.py "$TMP/release/s-ui/sui" --internet \
+              --reference "$TMP/reference-box" --reference-side "$side" \
+              --logs "$RUNNER_TEMP/mirza-e2e-logs/reference-$side" 2>&1 | tee "$RUNNER_TEMP/mirza-e2e-logs/reference-$side.txt"
+          done
+          echo MIRZA_ORIGINAL_INTEROP_BOTH_DIRECTIONS=PASS
 
       - name: Upload artifact E2E logs even on failure
         if: ${{ always() }}

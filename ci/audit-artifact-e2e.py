@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the packaged S-UI executable, not an independently built test core."""
-import argparse, contextlib, http.server, json, os, pathlib, shutil, socket, sqlite3, struct, subprocess, tempfile, threading, time
+import argparse, concurrent.futures, contextlib, http.server, json, os, pathlib, shutil, socket, sqlite3, struct, subprocess, tempfile, threading, time
 
 ap=argparse.ArgumentParser()
 ap.add_argument('binary', type=pathlib.Path)
@@ -10,7 +10,9 @@ ap.add_argument('--logs', type=pathlib.Path, default=pathlib.Path('mirza-e2e-log
 ap.add_argument('--client-netns',default='')
 ap.add_argument('--server-address',default='127.0.0.1')
 ap.add_argument('--client-address',default='127.0.0.1')
-a=ap.parse_args(); binary=a.binary.resolve(); logs=a.logs.resolve(); logs.mkdir(parents=True,exist_ok=True)
+ap.add_argument('--reference',type=pathlib.Path)
+ap.add_argument('--reference-side',choices=['client','server'])
+a=ap.parse_args(); assert bool(a.reference)==bool(a.reference_side); binary=a.binary.resolve(); logs=a.logs.resolve(); logs.mkdir(parents=True,exist_ok=True)
 assert binary.is_file(), binary
 uid='b831381d-6324-4d53-ad4f-8cda48b30811'; payload=os.urandom(1024*1024)
 reserved=set(); failures=[]
@@ -40,7 +42,7 @@ def env(p): return {'PATH':os.environ.get('PATH','/usr/bin:/bin'),'HOME':str(p),
 @contextlib.contextmanager
 def running(p,name):
     path=logs/(name+'.log')
-    cmd=[str(p/'sui')]
+    cmd=[str(a.reference.resolve()),'run','-c',str(p/'reference.json')] if (p/'reference.json').exists() else [str(p/'sui')]
     if os.getuid()==0:
         cmd=['setpriv','--reuid=nobody','--regid=nogroup','--clear-groups','--no-new-privs',*cmd]
     if a.client_netns and name.endswith('-client'):
@@ -123,6 +125,7 @@ with tempfile.TemporaryDirectory(prefix='mirza-e2e-') as tmp:
         cases=[('tuic',False,False,'bbr',False),('hysteria2',False,False,'bbr',False),('hysteria2',True,False,'bbr',False),('tuic',False,False,'cubic',False),('tuic',False,False,'new_reno',False),('tuic',False,False,'bbr',True)]
         if a.transport_options:cases.append(('tuic',False,True,'bbr',False))
         cases.extend([('naive',False,False,'bbr',False),('naive',False,False,'bbr',True)])
+        if a.reference: cases=[('tuic',False,False,'bbr',False),('hysteria2',False,False,'bbr',False),('hysteria2',True,False,'bbr',False),('naive',False,False,'bbr',False)]
         for mode,obfs,explicit,cc,uot in cases:
             label=mode+('-salamander' if obfs else '')+('-options' if explicit else '')+('-'+cc if cc!='bbr' else '')+('-uot' if uot else ''); print('TEST',label,flush=True)
             # For Naive only, uot selects TCP rather than QUIC; both use UoT.
@@ -165,21 +168,31 @@ with tempfile.TemporaryDirectory(prefix='mirza-e2e-') as tmp:
                         c.execute('insert into outbounds(type,tag,options) values(?,?,?)',(mode,'proxy',blob(o)))
                     cur=c.execute('insert into inbounds(type,tag,enable,options,addrs,out_json) values(?,?,?,?,?,?)',(typ,'probe-in',1,blob(opts),b'[]',b'{}'))
                     if server:c.execute('insert into clients(enable,name,config,inbounds,links,volume,expiry,up,down) values(?,?,?,?,?,?,?,?,?)',(1,'test',blob({mode:user}),blob([cur.lastrowid]),b'[]',0,0,0,0))
+                if a.reference_side==('server' if server else 'client'):
+                    inbound={'type':typ,'tag':'probe-in',**opts}
+                    if server: inbound['users']=[user]
+                    outbound={'type':'direct','tag':'direct'} if server else {'type':mode,'tag':'proxy',**o}
+                    cfg={'log':{'level':'debug'},'inbounds':[inbound],'outbounds':[outbound],'route':{'final':'direct' if server else 'proxy'}}
+                    (p/'reference.json').write_text(json.dumps(cfg))
                 if os.getuid()==0:
                     import pwd
                     u=pwd.getpwnam('nobody')
                     for f in [p/'db',*(p/'db').iterdir()]:os.chown(f,u.pw_uid,u.pw_gid)
             try:
                 with running(dirs[0],label+'-server') as (srv,sl),running(dirs[1],label+'-client') as (cli,cl):
-                    wait_log(srv,sl,'INFO - sing-box started');wait_log(cli,cl,'INFO - sing-box started')
-                    if mode!='naive':wait_log(srv,sl,'MIRZAQUIC_NATIVE_SERVER=OK' if mode=='tuic' else 'MIRZA_HYSTERIA2_NATIVE_INBOUND')
-                    if mode=='naive':
+                    wait_log(srv,sl,'sing-box started');wait_log(cli,cl,'sing-box started')
+                    if mode!='naive' and a.reference_side!='server':wait_log(srv,sl,'MIRZAQUIC_NATIVE_SERVER=OK' if mode=='tuic' else 'MIRZA_HYSTERIA2_NATIVE_INBOUND')
+                    if mode=='naive' and a.reference_side!='client':
                         wait_log(cli,cl,'NaiveProxy started' if naive_tcp else 'MIRZA_NAIVE_QUIC_OUTBOUND=OK')
                         if not naive_tcp: assert 'NaiveProxy started' not in cl.read_text(errors='replace')
                     curl=['curl','-fsS','--noproxy','','--socks5',f'{a.client_address}:{sp}','--max-time','20']
                     got=subprocess.check_output([*curl,f'http://127.0.0.1:{http.server_port}/'],env=env(dirs[1]));assert got==payload,(label,len(got))
                     print('TCP HTTP PASS',len(got),flush=True)
-                    udp_probe(sp,udp_port)
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+                        jobs=[executor.submit(subprocess.check_output,[*curl,f'http://127.0.0.1:{http.server_port}/'],env=env(dirs[1])) for _ in range(3)]
+                        udp_probe(sp,udp_port)
+                        for job in jobs: assert job.result()==payload,(label,'concurrent TCP')
+                    print('TCP/UDP CONCURRENT PASS',label,flush=True)
                     if a.internet:
                         # --socks5 resolves the hostname on the runner; the HTTPS/TLS connection itself is relayed.
                         try:
@@ -187,7 +200,7 @@ with tempfile.TemporaryDirectory(prefix='mirza-e2e-') as tmp:
                             print('EXTERNAL HTTPS PASS',len(result),flush=True)
                         except (subprocess.CalledProcessError,AssertionError) as e:
                             failures.append((label,'internet',type(e).__name__));print('EXTERNAL HTTPS FAIL',label,flush=True)
-                    if mode=='tuic':wait_log(cli,cl,'MIRZAQUIC_PUREGO_SESSION=OK')
+                    if mode=='tuic' and a.reference_side!='client':wait_log(cli,cl,'MIRZAQUIC_PUREGO_SESSION=OK')
                     assert f'outbound/{mode}[proxy]' in cl.read_text(errors='replace')
             except (RuntimeError, OSError, subprocess.SubprocessError, AssertionError, EOFError) as e:
                 failures.append((label,'startup-or-transfer',type(e).__name__))
