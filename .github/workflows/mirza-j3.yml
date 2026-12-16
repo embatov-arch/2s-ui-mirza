@@ -138,11 +138,40 @@ jobs:
           test ! -d .mirza-j3/trace-deps/quic-go
           test ! -d .mirza-j3/trace-deps/sing-quic
 
+      - name: Prepare and verify native Cronet
+        run: |
+          set -Eeuo pipefail
+          VERSION=$(cat .mirza-j3/sing-box/.github/CRONET_GO_VERSION)
+          CRONET="$RUNNER_TEMP/cronet-go-lib"
+          git init "$CRONET"
+          git -C "$CRONET" remote add origin https://github.com/SagerNet/cronet-go.git
+          git -C "$CRONET" sparse-checkout set --no-cone /lib/linux_amd64/libcronet.so
+          git -C "$CRONET" fetch --depth=1 --filter=blob:none origin "$VERSION"
+          git -C "$CRONET" checkout FETCH_HEAD
+          mkdir -p dist
+          install -m 755 "$CRONET/lib/linux_amd64/libcronet.so" dist/libcronet.so
+          file dist/libcronet.so
+          ldd dist/libcronet.so | tee dist/cronet-ldd.txt
+          if grep -F 'not found' dist/cronet-ldd.txt; then exit 1; fi
+          cat > "$RUNNER_TEMP/cronet-check.go" <<'GO'
+          package main
+          import ("log"; "os"; "github.com/sagernet/cronet-go")
+          func main() {
+            if err := cronet.LoadLibrary(os.Args[1]); err != nil { log.Fatal(err) }
+          }
+          GO
+          (
+            cd .mirza-j3/sing-box
+            CGO_ENABLED=1 go run -tags with_purego "$RUNNER_TEMP/cronet-check.go" "$GITHUB_WORKSPACE/dist/libcronet.so"
+          )
+          echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/dist" >> "$GITHUB_ENV"
+          echo MIRZA_CRONET_LOAD=PASS
+
       - name: Build and verify standalone core only
         if: ${{ contains(github.event.head_commit.message, '[core-audit]') }}
         run: |
           set -Eeuo pipefail
-          TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
+          TAGS=with_quic,with_naive_outbound,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
           mkdir -p dist
           cd .mirza-j3/sing-box
           CGO_ENABLED=1 go build -p=2 -tags "$TAGS" \
@@ -158,7 +187,7 @@ jobs:
           if grep -E 'github\.com/(sagernet/(quic-go|sing-quic)|quic-go/quic-go)[[:space:]]' core-build-info.txt; then
             echo LEGACY_LINKED_MODULE_FOUND; exit 1
           fi
-          sha256sum sing-box-mirza > SHA256SUMS
+          sha256sum sing-box-mirza libcronet.so > SHA256SUMS
           echo MIRZA_CORE_ONLY_BUILD=PASS
 
       - uses: actions/upload-artifact@v7
@@ -167,6 +196,7 @@ jobs:
           name: mirza-audit-core-linux-amd64
           path: |
             dist/sing-box-mirza
+            dist/libcronet.so
             dist/SHA256SUMS
             dist/core-*.txt
             dist/core-*.log
@@ -207,7 +237,7 @@ jobs:
         run: |
           set -Eeuo pipefail
 
-          TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
+          TAGS=with_quic,with_naive_outbound,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
 
           mkdir -p dist/s-ui
 
@@ -255,6 +285,9 @@ jobs:
               dist/dependency-audit.txt
           done
 
+          grep -F 'github.com/sagernet/cronet-go' dist/panel-build-info.txt
+          grep -F 'github.com/sagernet/cronet-go' dist/core-build-info.txt
+          cp dist/libcronet.so dist/s-ui/
           cp s-ui.service s-ui.openrc s-ui.sh dist/s-ui/
 
           (
@@ -264,7 +297,7 @@ jobs:
 
             sha256sum \
               s-ui-mirza-linux-amd64.tar.gz \
-              sing-box-mirza > SHA256SUMS
+              sing-box-mirza libcronet.so > SHA256SUMS
           )
 
           echo MIRZA_COMPLETE_PANEL_BUILD=PASS
@@ -274,7 +307,7 @@ jobs:
         run: |
           set -Eeuo pipefail
 
-          TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
+          TAGS=with_quic,with_naive_outbound,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
 
           python3 ci/prepare-clean-regression.py .mirza-j3
 
@@ -317,6 +350,7 @@ jobs:
           path: |
             dist/s-ui-mirza-linux-amd64.tar.gz
             dist/sing-box-mirza
+            dist/libcronet.so
             dist/SHA256SUMS
             dist/*.txt
             dist/*.log
