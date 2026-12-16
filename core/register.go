@@ -2,14 +2,12 @@ package core
 
 import (
 	suiAnytls "github.com/shenaba/2s-ui/core/protocol/anytls"
-	suiHysteria "github.com/shenaba/2s-ui/core/protocol/hysteria"
 	suiHysteria2 "github.com/shenaba/2s-ui/core/protocol/hysteria2"
 	suiMieru "github.com/shenaba/2s-ui/core/protocol/mieru"
 	suiNaive "github.com/shenaba/2s-ui/core/protocol/naive"
 	suiTrojan "github.com/shenaba/2s-ui/core/protocol/trojan"
 	suiTuic "github.com/shenaba/2s-ui/core/protocol/tuic"
 	suiVless "github.com/shenaba/2s-ui/core/protocol/vless"
-	suiVmess "github.com/shenaba/2s-ui/core/protocol/vmess"
 
 	sbCertificate "github.com/sagernet/sing-box/adapter/certificate"
 	"github.com/sagernet/sing-box/adapter/endpoint"
@@ -30,7 +28,6 @@ import (
 	"github.com/sagernet/sing-box/protocol/direct"
 	"github.com/sagernet/sing-box/protocol/group"
 	"github.com/sagernet/sing-box/protocol/http"
-	"github.com/sagernet/sing-box/protocol/hysteria"
 	"github.com/sagernet/sing-box/protocol/hysteria2"
 	"github.com/sagernet/sing-box/protocol/mixed"
 	"github.com/sagernet/sing-box/protocol/redirect"
@@ -44,7 +41,6 @@ import (
 	"github.com/sagernet/sing-box/protocol/tuic"
 	"github.com/sagernet/sing-box/protocol/tun"
 	"github.com/sagernet/sing-box/protocol/vless"
-	"github.com/sagernet/sing-box/protocol/vmess"
 	"github.com/sagernet/sing-box/protocol/wireguard"
 	"github.com/sagernet/sing-box/service/api"
 	"github.com/sagernet/sing-box/service/ccm"
@@ -69,7 +65,6 @@ func InboundRegistry() *inbound.Registry {
 
 	shadowsocks.RegisterInbound(registry)
 	snell.RegisterInbound(registry)
-	suiVmess.RegisterInbound(registry)
 	suiTrojan.RegisterInbound(registry)
 	suiNaive.RegisterInbound(registry)
 	shadowtls.RegisterInbound(registry)
@@ -77,7 +72,6 @@ func InboundRegistry() *inbound.Registry {
 	suiAnytls.RegisterInbound(registry)
 	suiMieru.RegisterInbound(registry)
 
-	suiHysteria.RegisterInbound(registry)
 	suiTuic.RegisterInbound(registry)
 	suiHysteria2.RegisterInbound(registry)
 
@@ -101,7 +95,6 @@ func OutboundRegistry() *outbound.Registry {
 	http.RegisterOutbound(registry)
 	shadowsocks.RegisterOutbound(registry)
 	snell.RegisterOutbound(registry)
-	vmess.RegisterOutbound(registry)
 	trojan.RegisterOutbound(registry)
 	registerNaiveOutbound(registry)
 	tor.RegisterOutbound(registry)
@@ -110,7 +103,6 @@ func OutboundRegistry() *outbound.Registry {
 	vless.RegisterOutbound(registry)
 	anytls.RegisterOutbound(registry)
 
-	hysteria.RegisterOutbound(registry)
 	tuic.RegisterOutbound(registry)
 	hysteria2.RegisterOutbound(registry)
 

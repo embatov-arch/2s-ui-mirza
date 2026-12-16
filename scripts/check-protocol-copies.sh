@@ -112,13 +112,11 @@ LOCAL_DIRS="mieru"
 expect_diff() {
   case "$1" in
     anytls/inbound.go) echo 7 ;;
-    hysteria/inbound.go) echo 31 ;;
     hysteria2/inbound.go) echo 31 ;;
     naive/inbound.go) echo 2 ;;
     trojan/inbound.go) echo 35 ;;
     tuic/inbound.go) echo 29 ;;
     vless/inbound.go) echo 39 ;;
-    vmess/inbound.go) echo 37 ;;
     *) echo 0 ;;
   esac
 }

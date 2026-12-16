@@ -2,13 +2,11 @@ package core
 
 import (
 	suiAnytls "github.com/shenaba/2s-ui/core/protocol/anytls"
-	suiHysteria "github.com/shenaba/2s-ui/core/protocol/hysteria"
 	suiHysteria2 "github.com/shenaba/2s-ui/core/protocol/hysteria2"
 	suiMieru "github.com/shenaba/2s-ui/core/protocol/mieru"
 	suiTrojan "github.com/shenaba/2s-ui/core/protocol/trojan"
 	suiTuic "github.com/shenaba/2s-ui/core/protocol/tuic"
 	suiVless "github.com/shenaba/2s-ui/core/protocol/vless"
-	suiVmess "github.com/shenaba/2s-ui/core/protocol/vmess"
 
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/shadowsocks"
@@ -33,20 +31,12 @@ func (c *Core) UpdateInboundUsers(config []byte) (bool, error) {
 		if in, ok := inb.(*suiVless.Inbound); ok {
 			return true, in.UpdateUsers(options.Users)
 		}
-	case *option.VMessInboundOptions:
-		if in, ok := inb.(*suiVmess.Inbound); ok {
-			return true, in.UpdateUsers(options.Users)
-		}
 	case *option.TrojanInboundOptions:
 		if in, ok := inb.(*suiTrojan.Inbound); ok {
 			return true, in.UpdateUsers(options.Users)
 		}
 	case *option.TUICInboundOptions:
 		if in, ok := inb.(*suiTuic.Inbound); ok {
-			return true, in.UpdateUsers(options.Users)
-		}
-	case *option.HysteriaInboundOptions:
-		if in, ok := inb.(*suiHysteria.Inbound); ok {
 			return true, in.UpdateUsers(options.Users)
 		}
 	case *option.Hysteria2InboundOptions:

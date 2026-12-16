@@ -196,24 +196,6 @@ func (c *udpPacketConn) InputNativePacket(data []byte) error {
     return nil
 }
 '''
-# Both standalone and panel inbounds use the one native Hysteria service.
-p=core/'protocol/hysteria/mirza_native.go'
-new(p,(panel/'ci/native-hysteria.go.src').read_text())
-p=core/'protocol/hysteria/inbound.go'
-replace(p,'*hysteria.Service[int]','*NativeService[int]')
-replace(p,'hysteria.NewService[int](', 'NewNativeService[int](')
-p=panel/'core/protocol/hysteria/inbound.go'
-replace(p,'"github.com/sagernet/sing-quic/hysteria"','sbhysteria "github.com/sagernet/sing-box/protocol/hysteria"\n "github.com/sagernet/sing-quic/hysteria"')
-replace(p,'*hysteria.Service[string]','*sbhysteria.NativeService[string]')
-replace(p,'hysteria.NewService[string](','sbhysteria.NewNativeService[string](')
-replace(p,'TLSConfig:     gracefulTLS(tlsConfig),','TLSConfig:     tlsConfig,')
-s=get(p);files[p]='// Panel Hysteria uses the shared native sing-box service.\n'+s[s.index('package hysteria'):]
-p=panel/'core/protocol/hysteria/users.go'
-replace(p,'return h.sessions().CloseUsers(usersession.KeepSet(userList)).RestartRequired()','return nil')
-replace(p,'return h.sessions().KickUserSessions(user)','return usersession.Result{Cut:h.service.KickUser(user)}')
-replace(p,'\t"github.com/shenaba/2s-ui/core/quicgrace"\n','')
-replace(p,'\t"github.com/sagernet/sing-box/common/tls"\n','')
-s=get(p);a=s.index('// gracefulTLS hands');b=s.index('// KickUser cuts',a);files[p]=s[:a]+s[b:]
 # Focused engine tests are run in addition to the complete panel regressions.
 new(module/'netbatch/xplus_test.go', r'''//go:build linux && (amd64 || arm64)
 

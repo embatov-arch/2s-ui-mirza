@@ -22,8 +22,8 @@ func assertRegistered(t *testing.T, registry string, got []string, expected ...s
 func TestInboundRegistry(t *testing.T) {
 	assertRegistered(t, "inbound", InboundRegistry().OptionTypes(),
 		// carried over from 1.13
-		C.TypeMixed, C.TypeSOCKS, C.TypeHTTP, C.TypeShadowsocks, C.TypeVMess,
-		C.TypeTrojan, C.TypeVLESS, C.TypeAnyTLS, C.TypeHysteria, C.TypeHysteria2,
+		C.TypeMixed, C.TypeSOCKS, C.TypeHTTP, C.TypeShadowsocks,
+		C.TypeTrojan, C.TypeVLESS, C.TypeAnyTLS, C.TypeHysteria2,
 		C.TypeTUIC, C.TypeShadowTLS, C.TypeNaive, C.TypeTun, C.TypeDirect,
 		// new in 1.14
 		C.TypeSnell, C.TypeCloudflared,
@@ -33,9 +33,9 @@ func TestInboundRegistry(t *testing.T) {
 func TestOutboundRegistry(t *testing.T) {
 	assertRegistered(t, "outbound", OutboundRegistry().OptionTypes(),
 		C.TypeDirect, C.TypeBlock, C.TypeSelector, C.TypeURLTest,
-		C.TypeSOCKS, C.TypeHTTP, C.TypeShadowsocks, C.TypeVMess, C.TypeTrojan,
+		C.TypeSOCKS, C.TypeHTTP, C.TypeShadowsocks, C.TypeTrojan,
 		C.TypeVLESS, C.TypeAnyTLS, C.TypeSSH, C.TypeTor, C.TypeShadowTLS,
-		C.TypeHysteria, C.TypeHysteria2, C.TypeTUIC,
+		C.TypeHysteria2, C.TypeTUIC,
 		// new in 1.14
 		C.TypeSnell, C.TypeBridge,
 	)
@@ -73,4 +73,15 @@ func TestCertificateProviderRegistry(t *testing.T) {
 	assertRegistered(t, "certificate provider", CertificateProviderRegistry().OptionTypes(),
 		C.TypeACME, C.TypeTailscale, C.TypeCloudflareOriginCA,
 	)
+}
+
+func TestRetiredProtocols(t *testing.T) {
+    for _, name := range []string{"vmess", "hysteria"} {
+        if slices.Contains(InboundRegistry().OptionTypes(), name) {
+            t.Fatalf("retired inbound registered: %s", name)
+        }
+        if slices.Contains(OutboundRegistry().OptionTypes(), name) {
+            t.Fatalf("retired outbound registered: %s", name)
+        }
+    }
 }

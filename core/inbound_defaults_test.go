@@ -42,12 +42,9 @@ func TestInboundDefaults(t *testing.T) {
 		{name: "redirect", listens: true, options: map[string]any{"type": "redirect"}},
 		{name: "tproxy", listens: true, options: map[string]any{"type": "tproxy"}},
 		{name: "shadowsocks", listens: true, options: map[string]any{"type": "shadowsocks", "method": "none"}},
-		{name: "vmess", listens: true, options: map[string]any{"type": "vmess"}},
 		{name: "vless", listens: true, options: map[string]any{"type": "vless"}},
 		{name: "trojan", listens: true, options: map[string]any{"type": "trojan"}},
 		{name: "anytls", listens: true, options: map[string]any{"type": "anytls", "tls": tlsOptions}},
-		{name: "hysteria", listens: true, options: map[string]any{
-			"type": "hysteria", "up_mbps": 100, "down_mbps": 100, "tls": quicTLSOptions}},
 		{name: "hysteria2", listens: true, options: map[string]any{"type": "hysteria2", "tls": quicTLSOptions}},
 		{name: "tuic", listens: true, options: map[string]any{
 			"type": "tuic", "congestion_control": "cubic", "tls": quicTLSOptions}},
