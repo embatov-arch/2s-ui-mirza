@@ -1,7 +1,7 @@
-name: Mirza Linux Panel Release Candidate
+name: Mirza Hysteria2 MTU and offload diagnostic
 on:
   push:
-    branches: [mirza/release-candidate]
+    branches: [diagnose/hy2-mtu-20261216-154432]
   workflow_dispatch:
 permissions:
   contents: read
@@ -191,107 +191,83 @@ jobs:
 
           echo MIRZA_REAL_FRONTEND=BUILT
 
-      - name: Build single Mirza panel
+      - name: Prepare isolated Hysteria2 diagnostic
         run: |
           set -Eeuo pipefail
-
-          mkdir -p dist/s-ui
-
-          CGO_ENABLED=1 go build -p=2 \
-            -tags "$TAGS" \
-            -ldflags="-w -s -checklinkname=0" \
-            -o dist/s-ui/sui .
-
-          test -x dist/s-ui/sui
-          test -s dist/s-ui/libcronet.so
-
-          INFO=$(go version -m dist/s-ui/sui)
-          printf '%s\n' "$INFO"
-
-          if grep -E 'github\.com/(sagernet/(quic-go|sing-quic)|quic-go/quic-go)[[:space:]]' <<< "$INFO"
-          then
-            echo LEGACY_LINKED_MODULE_FOUND
-            exit 1
-          fi
-
-          grep -F 'github.com/sagernet/cronet-go' <<< "$INFO"
-          grep -F 'with_naive_outbound' <<< "$INFO"
-
-          cp s-ui.service s-ui.openrc s-ui.sh dist/s-ui/
-
-          echo MIRZA_SINGLE_PANEL_BUILD=PASS
-
-      - name: Verify the corrected configuration and native protocols
-        run: |
-          set -Eeuo pipefail
-
 
           python3 ci/prepare-clean-regression.py .mirza-j3
 
-          go list -tags "$TAGS" -test -deps ./core/... \
-            > "$RUNNER_TEMP/clean-test-dependencies.txt"
+          python3 - <<'PYTEST'
+          from pathlib import Path
+          import re
 
-          if grep -E '^github\.com/(sagernet/(quic-go|sing-quic)|quic-go/quic-go)(/|$)' \
-              "$RUNNER_TEMP/clean-test-dependencies.txt"
-          then
-            echo LEGACY_TEST_DEPENDENCY_FOUND
-            exit 1
-          fi
+          p = Path(".mirza-j3/modules/mirzaquic-purego/transport/application_settings_linux.go")
+          s = p.read_text()
 
-          CGO_ENABLED=1 go test -vet=off -p=2 \
+          assert '"crypto/tls"' in s
+          if '"os"' not in s:
+              s = s.replace('"crypto/tls"', '"crypto/tls"\n "os"')
+
+          s, n = re.subn(
+              r'GSO:\s*true,\s*GRO:\s*true',
+              'GSO: os.Getenv("MIRZA_TEST_NO_OFFLOAD") != "1", GRO: os.Getenv("MIRZA_TEST_NO_OFFLOAD") != "1"',
+              s
+          )
+
+          assert n == 1, n
+          p.write_text(s)
+          PYTEST
+
+          gofmt -w .mirza-j3/modules/mirzaquic-purego/transport/application_settings_linux.go
+
+          CGO_ENABLED=1 go test -c \
+            -vet=off \
+            -p=2 \
             -tags "$TAGS" \
             -ldflags=-checklinkname=0 \
-            -count=1 -v -timeout=5m ./core \
-            -run '^Test(ConfigCompat|ConfigCompatClean|RetiredProtocols|ObfuscatedQUICInboundsAnswerTheirClients|MirzaTUICDataPathRegression|MirzaHysteria2Default)$' \
-            2>&1
+            -o "$RUNNER_TEMP/hy2-mtu.test" ./core
 
-          (
-            cd .mirza-j3/sing-box
-
-            CGO_ENABLED=1 go test -p=2 \
-              -tags "$TAGS" \
-              -ldflags=-checklinkname=0 \
-              -count=1 -v \
-              ./common/hysteria2wire \
-              mirzaquic/purego/transport \
-              -run '^(TestMirzaNativeUDP|TestDatagramInbox)'
-          ) 2>&1
-
-          echo MIRZA_PANEL_TARGETED_REGRESSION=PASS
-
-      - name: Package clean release
+      - name: Compare MTU with and without GSO GRO
         run: |
           set -Eeuo pipefail
 
-          cd dist
+          RESULT=0
 
-          test ! -e sing-box-mirza
-          test ! -e libcronet.so
+          cd core
 
-          echo "=== COMPONENT SIZES ==="
-          stat -c '%n %s bytes' s-ui/sui s-ui/libcronet.so
+          for MTU in 1500 1280; do
+            for OFFLOAD in 0 1; do
 
-          tar -czf s-ui-mirza-linux-amd64.tar.gz s-ui
+              echo "================================"
+              echo "MTU=$MTU NO_OFFLOAD=$OFFLOAD"
+              echo "================================"
 
-          sha256sum s-ui-mirza-linux-amd64.tar.gz > SHA256SUMS
-          sha256sum -c SHA256SUMS
+              if sudo unshare --net bash -c '
+                set -Eeuo pipefail
 
-          tar -tzf s-ui-mirza-linux-amd64.tar.gz
+                ip link set dev lo mtu "$1" up
+                ip link show lo
 
-          echo "=== FINAL RELEASE SIZE ==="
-          stat -c '%n %s bytes' s-ui-mirza-linux-amd64.tar.gz
+                export MIRZA_TEST_NO_OFFLOAD="$2"
+                export LD_LIBRARY_PATH="$3"
 
-          rm -rf -- s-ui
-          rm -f "$RUNNER_TEMP/clean-test-dependencies.txt"
+                "$4" \
+                  -test.v \
+                  -test.count=1 \
+                  -test.timeout=120s \
+                  -test.run "^TestMirzaHysteria2(ChromeParrot|BidirectionalInterop)$/^native-server-1-native-client-1-salamander$"
 
-          echo MIRZA_CLEAN_RELEASE=PASS
+              ' _ "$MTU" "$OFFLOAD" \
+                  "$GITHUB_WORKSPACE/dist/s-ui" \
+                  "$RUNNER_TEMP/hy2-mtu.test"
+              then
+                echo "MTU=$MTU NO_OFFLOAD=$OFFLOAD PASS"
+              else
+                echo "MTU=$MTU NO_OFFLOAD=$OFFLOAD FAIL"
+                RESULT=1
+              fi
 
-      - uses: actions/upload-artifact@v7
-        with:
-          name: mirza-panel-linux-amd64
-          retention-days: 14
-          compression-level: 0
-          if-no-files-found: error
-          path: |
-            dist/s-ui-mirza-linux-amd64.tar.gz
-            dist/SHA256SUMS
+            done
+          done
+
+          exit "$RESULT"
