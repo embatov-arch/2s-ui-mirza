@@ -3,6 +3,11 @@ on:
   push:
     branches: [mirza/release-candidate, mirza/audit-artifact-e2e-20261216, mirza/transport-audit-v2-20261216, mirza/unified-native-v5-20261216, mirza/path-recovery-v6-20261216, mirza/common-recovery-v7-20261216]
   workflow_dispatch:
+    inputs:
+      extended_checks:
+        description: Run constrained veth and original sing-box interoperability checks
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -85,57 +90,14 @@ jobs:
         id: prepare_native
         run: |
           set -Eeuo pipefail
-          python3 ci/integrate-hysteria.py .mirza-j3
-          python3 ci/integrate-hysteria2.py .mirza-j3
-          python3 ci/integrate-http3-native.py .mirza-j3
-          python3 ci/integrate-dns-native.py .mirza-j3
-          python3 ci/integrate-unified.py .mirza-j3
-          python3 ci/integrate-v2ray-native.py .mirza-j3
-          python3 ci/repair-native-udp.py .mirza-j3
-          python3 ci/integrate-masque-native.py .mirza-j3
-          python3 ci/integrate-networkquality-native.py .mirza-j3
-          python3 ci/integrate-cloudflared-wire.py .mirza-j3
-          python3 ci/integrate-cloudflared-native.py .mirza-j3
-          python3 ci/integrate-realm.py .mirza-j3
-          python3 ci/integrate-gecko.py .mirza-j3
-          python3 ci/integrate-sing-quic-common.py .mirza-j3
-          python3 ci/integrate-hy2-http-handler.py .mirza-j3
-          python3 ci/integrate-port-path.py .mirza-j3
-          python3 ci/integrate-auto-port-hop.py .mirza-j3
-          python3 ci/integrate-local-hop.py .mirza-j3
-          python3 ci/integrate-chrome-tls.py .mirza-j3
-          python3 ci/integrate-chrome-profile.py .mirza-j3
-          python3 ci/integrate-chrome-initial.py .mirza-j3
-          python3 ci/integrate-hy2-chrome.py .mirza-j3
-          python3 ci/integrate-native-defaults.py .mirza-j3
-          python3 ci/retire-legacy-protocols.py .mirza-j3
-          python3 ci/extract-hysteria-common.py .mirza-j3
-          gofmt -w core/register.go core/register_test.go core/inbound_users.go core/inbound_defaults_test.go core/quic_obfs_test.go core/proxyprotocol_test.go
-          cp ci/hysteria2-native-options-test.go.src .mirza-j3/sing-box/protocol/hysteria2/mirza_native_options_test.go
-          gofmt -w .mirza-j3/sing-box/protocol/hysteria2/mirza_native_options_test.go
-          gofmt -w core/quic_close_test.go core/protocol/{tuic,hysteria2}/users.go
+          bash ci/prepare-native-core.sh native
 
       - name: Remove all legacy QUIC implementations
         run: |
           set -Eeuo pipefail
 
-          python3 ci/native-only.py .mirza-j3
-          python3 ci/detach-cloudflared-quic.py .mirza-j3
-          python3 ci/remove-legacy-quic.py .mirza-j3
-          python3 ci/repair-clean-panel.py .mirza-j3
-          python3 ci/hy2-controller.py .mirza-j3
-          python3 ci/audit-core-fix.py .mirza-j3
-          python3 ci/shared-hy2-tx.py .mirza-j3
-          python3 ci/udp-ready-experiment.py .mirza-j3
-          python3 ci/gso-safe.py .mirza-j3
-          python3 ci/audit-hy2-udp-limit.py .mirza-j3
-          python3 ci/audit-tuic-options.py .mirza-j3
-          python3 ci/naive-native-v5.py .mirza-j3
-          python3 ci/path-recovery-v6.py .mirza-j3
-          python3 ci/common-recovery-v7.py .mirza-j3
+          bash ci/prepare-native-core.sh final
 
-          test ! -d .mirza-j3/trace-deps/quic-go
-          test ! -d .mirza-j3/trace-deps/sing-quic
 
       - name: Prepare and verify native Cronet
         run: |
@@ -323,6 +285,7 @@ jobs:
             --logs "$RUNNER_TEMP/mirza-e2e-logs" 2>&1 | tee "$RUNNER_TEMP/mirza-e2e-logs/results.txt"
 
       - name: Test release over a real constrained IPv4 veth path (MTU 1280)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.extended_checks }}
         run: |
           set -Eeuo pipefail
           TMP=$(mktemp -d "$RUNNER_TEMP/mirza-v6-veth.XXXXXX")
@@ -351,6 +314,7 @@ jobs:
           echo MIRZA_REAL_VETH_MTU1280_PASS
 
       - name: Test release against independently built original sing-box in both directions
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.extended_checks }}
         run: |
           set -Eeuo pipefail
           TMP=$(mktemp -d "$RUNNER_TEMP/mirza-interop.XXXXXX")

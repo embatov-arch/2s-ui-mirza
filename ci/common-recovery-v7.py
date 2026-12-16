@@ -134,8 +134,12 @@ p=T/'session_linux.go'
 rep(p,'func (q *Session) sendGracefulClose(now time.Duration) {','func (q *Session) sendGracefulClose(now time.Duration, code uint64, reason string) {')
 section(p,'func (q *Session) sendGracefulClose(', '\n}',lambda s:sub(s,'wire.Frame{Type: wire.FrameApplicationClose}','wire.Frame{Type:wire.FrameApplicationClose,ErrorCode:code,Data:[]byte(reason)}'))
 p=MQ/'native_peer_linux.go'
+assert not re.search(r'(?m)^func\s*\([^)]*\*NativePeer\)\s*CloseApplication\(', get(p)), 'duplicate NativePeer.CloseApplication'
 F[p]=get(p)+'''
-func(p *NativePeer) CloseApplication(code uint64,reason string)error{return p.handle.CloseApplication(code,reason)}
+func(p *NativePeer) CloseApplication(code uint64,reason string)error{
+ if p.Context.Err()!=nil{return nil}
+ return p.handle.CloseApplication(code,reason)
+}
 '''
 # H3 shared control stream. Retain the already parsed SETTINGS (including
 # MASQUE) and QPACK handling; only add protocol-specific error codes/reasons.
