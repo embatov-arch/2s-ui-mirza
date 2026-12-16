@@ -197,6 +197,24 @@ jobs:
 
           python3 ci/prepare-clean-regression.py .mirza-j3
 
+          python3 - <<'PYLOG'
+          from pathlib import Path
+          for name in (
+              "hysteria2_native_test.go",
+              "tuic_native_regression_test.go",
+          ):
+              p = Path("core") / name
+              s = p.read_text()
+              assert '"disabled": true' in s
+              s = s.replace(
+                  '"disabled": true',
+                  '"level": "debug"'
+              )
+              p.write_text(s)
+          PYLOG
+
+          gofmt -w core/hysteria2_native_test.go core/tuic_native_regression_test.go
+
           python3 - <<'PYTEST'
           from pathlib import Path
           import re
@@ -235,7 +253,7 @@ jobs:
 
           cd core
 
-          for MTU in 1500 1280; do
+          for MTU in 1500 1280 1240; do
             for OFFLOAD in 0 1; do
 
               echo "================================"
@@ -251,11 +269,18 @@ jobs:
                 export MIRZA_TEST_NO_OFFLOAD="$2"
                 export LD_LIBRARY_PATH="$3"
 
+                RC=0
                 "$4" \
                   -test.v \
                   -test.count=1 \
                   -test.timeout=120s \
-                  -test.run "^TestMirzaHysteria2(ChromeParrot|BidirectionalInterop)$/^native-server-1-native-client-1-salamander$"
+                  -test.run "^TestMirzaHysteria2(ChromeParrot|BidirectionalInterop)$/^native-server-1-native-client-1-(plain|salamander)$" || RC=1
+
+                if [ "$2" = 0 ]; then
+                  "$4"                     -test.v                     -test.count=1                     -test.timeout=120s                     -test.run "^TestMirzaTUICDataPathRegression$" || RC=1
+                fi
+
+                exit "$RC"
 
               ' _ "$MTU" "$OFFLOAD" \
                   "$GITHUB_WORKSPACE/dist/s-ui" \
