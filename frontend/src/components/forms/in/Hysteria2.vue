@@ -26,12 +26,6 @@
         <input class="input mono" type="number" min="0" v-model.number="down_mbps" />
       </Field>
     </div>
-    <Field :label="$t('types.hy.bbrProfile')">
-      <Select v-model="bbrProfile">
-        <option value="">{{ $t('ui.none') }}</option>
-        <option v-for="p in bbrProfiles" :key="p" :value="p">{{ p }}</option>
-      </Select>
-    </Field>
     <Hysteria2Obfs v-if="data.obfs != undefined" :data="data" />
     <template v-if="data.masquerade != undefined">
       <SectionLabel style="margin-bottom: 12px;">Hysteria2 Masquerade</SectionLabel>
@@ -83,7 +77,7 @@ import Btn from '@/components/ui/Btn.vue'
 import Headers from '../out/Headers.vue'
 import Hysteria2Obfs from '../out/Hysteria2Obfs.vue'
 import Hysteria2Realm from '../out/Hysteria2Realm.vue'
-import { bbrProfiles, createHysteria2Realm } from '@/types/hysteria2'
+import { createHysteria2Realm } from '@/types/hysteria2'
 
 const props = defineProps<{ data: any }>()
 const { t } = useI18n({ useScope: 'global' })
@@ -134,11 +128,4 @@ const optionRealm = computed({
   },
 })
 
-const bbrProfile = computed({
-  get: (): string => props.data.bbr_profile ?? '',
-  set: (v: string) => {
-    if (v.length > 0) props.data.bbr_profile = v
-    else delete props.data.bbr_profile
-  },
-})
 </script>

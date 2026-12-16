@@ -3,7 +3,7 @@ import { oMultiplex } from "./multiplex"
 import { Transport } from "./transport"
 import { Dial } from "./dial"
 import { QuicFields } from './httpClient'
-import { BBRProfile, Hysteria2Obfs, Hysteria2Realm } from './hysteria2'
+import { Hysteria2Obfs, Hysteria2Realm } from './hysteria2'
 
 export const OutTypes = {
   Direct: 'direct',
@@ -11,10 +11,8 @@ export const OutTypes = {
   HTTP: 'http',
   Shadowsocks: 'shadowsocks',
   Snell: 'snell',
-  VMess: 'vmess',
   Trojan: 'trojan',
   Naive: 'naive',
-  Hysteria: 'hysteria',
   VLESS: 'vless',
   ShadowTLS: 'shadowtls',
   TUIC: 'tuic',
@@ -86,21 +84,6 @@ export interface Shadowsocks extends OutboundBasics, Dial {
   plugin_opts?: string
 }
 
-export interface VMESS extends OutboundBasics, Dial {
-  server: string
-  server_port: number
-  uuid: string
-  security?: string
-  alter_id: 0
-  global_padding?: boolean
-  authenticated_length?: boolean
-  network?: "udp" | "tcp"
-  packet_encoding?: string
-  tls?: oTls
-  multiplex?: oMultiplex
-  transport?: Transport
-}
-
 export interface Trojan extends OutboundBasics, Dial {
   server: string
   server_port: number
@@ -121,21 +104,6 @@ export interface Naive extends OutboundBasics, Dial {
   udp_over_tcp?: false | { enabled?: boolean; version?: number }
   quic?: boolean
   quic_congestion_control?: "" | "bbr" | "bbr2" | "cubic" | "reno"
-  tls: oTls
-}
-
-// The QUIC fields replace hysteria's own recv_window_conn, recv_window and
-// disable_mtu_discovery, which sing-box still reads but has deprecated.
-export interface Hysteria extends OutboundBasics, Dial, QuicFields {
-  server: string
-  server_port: number
-  server_ports?: string[]
-  hop_interval?: string
-  up_mbps: number
-  down_mbps: number
-  obfs?: string
-  auth_str?: string
-  network?: "udp" | "tcp"
   tls: oTls
 }
 
@@ -165,7 +133,7 @@ export interface TUIC extends OutboundBasics, Dial, QuicFields {
   uuid: string
   password?: string
   congestion_control?: "cubic"|"new_reno"|"bbr"
-  udp_relay_mode?: "native" | "quic"
+  udp_relay_mode?: "native"
   udp_over_stream?: boolean
   zero_rtt_handshake?: boolean
   heartbeat?: string
@@ -189,7 +157,6 @@ export interface Hysteria2 extends OutboundBasics, Dial, QuicFields {
   network?: "udp" | "tcp"
   tls: oTls
   brutal_debug?: boolean
-  bbr_profile?: BBRProfile
   // 1.14 parrots Chrome's QUIC handshake by default. Servers with an Ed25519
   // certificate fail it, because Chrome does not declare Ed25519 support.
   disable_chrome_parrot?: boolean
@@ -267,13 +234,11 @@ const defaultValues: Record<OutType, Outbound> = {
   http: { type: OutTypes.HTTP, tls: {} },
   shadowsocks: { type: OutTypes.Shadowsocks, method: 'none', multiplex: {} },
   snell: { type: OutTypes.Snell, version: 6, psk: '' },
-  vmess: { type: OutTypes.VMess, tls: {}, multiplex: {}, transport: {}, security: 'auto', global_padding: false },
   trojan: { type: OutTypes.Trojan, tls: {}, multiplex: {}, transport: {} },
   naive: { type: OutTypes.Naive, tls: { enabled: true } },
-  hysteria: { type: OutTypes.Hysteria, up_mbps: 100, down_mbps: 100, tls: { enabled: true } },
   shadowtls: { type: OutTypes.ShadowTLS, version: 3, tls: { enabled: true } },
   vless: { type: OutTypes.VLESS, tls: {}, multiplex: {}, transport: {} },
-  tuic: { type: OutTypes.TUIC, congestion_control: 'cubic', tls: { enabled: true } },
+  tuic: { type: OutTypes.TUIC, congestion_control: 'bbr', tls: { enabled: true } },
   hysteria2: { type: OutTypes.Hysteria2, tls: { enabled: true } },
   anytls: { type: OutTypes.AnyTls, tls: { enabled: true } },
   tor: { type: OutTypes.Tor, executable_path: './tor', data_directory: '$HOME/.cache/tor', torrc: { ClientOnly: '1' } },

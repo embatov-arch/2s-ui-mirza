@@ -22,6 +22,7 @@
           v-model="inbound.type"
           @change="changeType"
         >
+          <option v-if="['vmess', 'hysteria'].includes(inbound.type)" :value="inbound.type" disabled>{{ inbound.type }} (retired)</option>
           <optgroup :label="$t('ui.protoGroupProxy')">
             <option v-for="p in proxyTypes" :key="p" :value="p">{{ p }}</option>
           </optgroup>
@@ -53,7 +54,6 @@
         </template>
         <Direct v-if="inbound.type == inTypes.Direct" :data="inbound" />
         <Shadowsocks v-if="inbound.type == inTypes.Shadowsocks" :data="inbound" />
-        <Hysteria v-if="inbound.type == inTypes.Hysteria" :data="inbound" />
         <Hysteria2 v-if="inbound.type == inTypes.Hysteria2" :data="inbound" />
         <Naive v-if="inbound.type == inTypes.Naive" direction="in" :data="inbound" />
         <ShadowTls v-if="inbound.type == inTypes.ShadowTLS" :data="inbound" />
@@ -165,7 +165,6 @@ import MHint from '@/components/ui/MHint.vue'
 import Listen from '@/components/forms/out/Listen.vue'
 import Direct from '@/components/forms/in/Direct.vue'
 import Shadowsocks from '@/components/forms/in/Shadowsocks.vue'
-import Hysteria from '@/components/forms/in/Hysteria.vue'
 import Hysteria2 from '@/components/forms/in/Hysteria2.vue'
 import Naive from '@/components/forms/in/Naive.vue'
 import ShadowTls from '@/components/forms/in/ShadowTls.vue'
@@ -202,12 +201,10 @@ const inTypes = InTypes
 // protocol select groups (design extra.jsx) — together they cover the full InTypes set
 const proxyTypes = [
   InTypes.VLESS,
-  InTypes.VMess,
   InTypes.Trojan,
   InTypes.Shadowsocks,
   InTypes.ShadowTLS,
   InTypes.Hysteria2,
-  InTypes.Hysteria,
   InTypes.TUIC,
   InTypes.Naive,
   InTypes.AnyTls,
@@ -231,10 +228,8 @@ const HasInData = [
   InTypes.Mixed,
   InTypes.Shadowsocks,
   InTypes.Snell,
-  InTypes.VMess,
   InTypes.ShadowTLS,
   InTypes.Trojan,
-  InTypes.Hysteria,
   InTypes.VLESS,
   InTypes.AnyTls,
   InTypes.Mieru,
@@ -244,10 +239,8 @@ const HasInData = [
 ]
 const HasTls = [
   InTypes.HTTP,
-  InTypes.VMess,
   InTypes.Trojan,
   InTypes.Naive,
-  InTypes.Hysteria,
   InTypes.TUIC,
   InTypes.Hysteria2,
   InTypes.VLESS,
@@ -255,7 +248,6 @@ const HasTls = [
 ]
 const MuxAvailable = [
   InTypes.VLESS,
-  InTypes.VMess,
   InTypes.Trojan,
   InTypes.Shadowsocks,
 ]
@@ -461,6 +453,10 @@ const add_addr = () => {
 
 const saveChanges = async () => {
   if (!props.visible || loading.value) return
+  if (['vmess', 'hysteria'].includes(inbound.value.type)) {
+    push.error({ message: 'Retired local protocol: select a supported protocol or delete this inbound.' })
+    return
+  }
   // check duplicate tag
   const isDuplicatedTag = Data().checkTag('inbound', inbound.value.id, inbound.value.tag)
   if (isDuplicatedTag) return

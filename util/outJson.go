@@ -519,7 +519,7 @@ func tuicOut(out *map[string]interface{}, inbound map[string]interface{}) {
 	if congestionControl, ok := inbound["congestion_control"].(string); ok {
 		(*out)["congestion_control"] = congestionControl
 	} else {
-		(*out)["congestion_control"] = "cubic"
+		(*out)["congestion_control"] = "bbr"
 	}
 	if zeroRTT, ok := inbound["zero_rtt_handshake"].(bool); ok {
 		(*out)["zero_rtt_handshake"] = zeroRTT

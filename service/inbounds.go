@@ -161,6 +161,9 @@ func (s *InboundService) save(tx *gorm.DB, act string, data json.RawMessage, ini
 		if err != nil {
 			return err
 		}
+		if err = checkMirzaLocalOptions(inbound.Type, true, &inbound.Options); err != nil {
+			return err
+		}
 		if act == "new" {
 			inbound.Id = 0
 			// A fresh identity from BeforeCreate. A clone posts the source

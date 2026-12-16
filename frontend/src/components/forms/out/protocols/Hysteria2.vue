@@ -28,12 +28,6 @@
     <Field :label="$t('types.pw')" :mb="0">
       <input class="input mono" v-model="data.password" />
     </Field>
-    <Field :label="$t('types.hy.bbrProfile')" :mb="0">
-      <Select v-model="bbrProfile">
-        <option value="">{{ $t('ui.none') }}</option>
-        <option v-for="p in bbrProfiles" :key="p" :value="p">{{ p }}</option>
-      </Select>
-    </Field>
     <Network :data="data" />
   </div>
   <Hysteria2Obfs v-if="data.obfs != undefined" :data="data" />
@@ -57,12 +51,11 @@
 </template>
 
 <script lang="ts" setup>
-import Select from '@/components/ui/Select.vue'
 import { computed } from 'vue'
 import QuicFields from '../QuicFields.vue'
 import Hysteria2Obfs from '../Hysteria2Obfs.vue'
 import Hysteria2Realm from '../Hysteria2Realm.vue'
-import { bbrProfiles, createHysteria2Realm } from '@/types/hysteria2'
+import { createHysteria2Realm } from '@/types/hysteria2'
 import Field from '@/components/ui/Field.vue'
 import Btn from '@/components/ui/Btn.vue'
 import Pop from '@/components/ui/Pop.vue'
@@ -91,13 +84,6 @@ const hopInterval = computed({
 const hopIntervalMax = computed({
   get: () => props.data.hop_interval_max ? parseInt(props.data.hop_interval_max.replace('s', '')) : 0,
   set: (v: number) => { props.data.hop_interval_max = v > 0 ? v + 's' : undefined },
-})
-const bbrProfile = computed({
-  get: (): string => props.data.bbr_profile ?? '',
-  set: (v: string) => {
-    if (v.length > 0) props.data.bbr_profile = v
-    else delete props.data.bbr_profile
-  },
 })
 const disableChromeParrot = computed({
   get: (): boolean => props.data.disable_chrome_parrot === true,

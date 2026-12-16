@@ -39,9 +39,6 @@ export interface Hysteria2Realm {
   port_mapping?: Hysteria2RealmPortMapping
 }
 
-export const bbrProfiles = ['standard', 'conservative', 'aggressive'] as const
-export type BBRProfile = typeof bbrProfiles[number]
-
 export function createHysteria2Realm(): Hysteria2Realm {
   return { server_url: '', realm_id: '' }
 }

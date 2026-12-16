@@ -103,7 +103,6 @@ var proxyProtocolTypes = map[string]bool{
 	"anytls": true,
 	"trojan": true,
 	"vless":  true,
-	"vmess":  true,
 }
 
 // checkProxyProtocol refuses a PROXY protocol request the core cannot honour,
@@ -130,7 +129,7 @@ func checkProxyProtocol(inbound *model.Inbound) error {
 	}
 	_ = json.Unmarshal(options["transport"], &transport)
 	if enabled && !proxyProtocolTypes[inbound.Type] {
-		return common.NewErrorf("inbound %s: PROXY protocol is only supported on vless, vmess, trojan and anytls inbounds, not %s", inbound.Tag, inbound.Type)
+		return common.NewErrorf("inbound %s: PROXY protocol is only supported on vless, trojan and anytls inbounds, not %s", inbound.Tag, inbound.Type)
 	}
 	if enabled && transport.Type == "quic" {
 		return common.NewErrorf("inbound %s: PROXY protocol is not supported over the QUIC transport, which carries no TCP connection to read a header from", inbound.Tag)

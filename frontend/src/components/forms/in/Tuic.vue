@@ -3,16 +3,16 @@
     <SectionLabel style="margin-bottom: 12px;">TUIC</SectionLabel>
     <div class="grid2">
       <Field :label="$t('types.tuic.congControl')">
-        <Select v-model="data.congestion_control">
-          <option v-for="c in congestion_controls" :key="c" :value="c">{{ c }}</option>
+        <Select v-model="congestionControl">
+          <option v-for="c in congestion_controls" :key="c.value" :value="c.value">{{ c.title }}</option>
         </Select>
       </Field>
       <Field v-if="direction == 'in'" :label="$t('types.tuic.authTimeout') + ' (' + $t('date.s') + ')'">
         <input class="input mono" type="number" min="1" v-model.number="auth_timeout" />
       </Field>
     </div>
-    <div style="display: flex; gap: 24px; flex-wrap: wrap; margin-bottom: 15px;">
-      <SwitchLabel v-model="zeroRtt" label="Zero-RTT Handshake" />
+    <div v-if="zeroRtt" style="display: flex; gap: 24px; flex-wrap: wrap; margin-bottom: 15px;">
+      <SwitchLabel v-if="zeroRtt" v-model="zeroRtt" label="0-RTT (unsupported — turn off)" />
     </div>
     <Field :label="$t('types.tuic.hb') + ' (' + $t('date.s') + ')'">
       <input class="input mono" type="number" min="1" v-model.number="heartbeat" />
@@ -31,11 +31,23 @@ import SwitchLabel from '@/components/ui/SwitchLabel.vue'
 
 const props = defineProps<{ data: any; direction?: string }>()
 
-const congestion_controls = ['cubic', 'new_reno', 'bbr']
+const congestionControl = computed({
+  get: (): string => props.data.congestion_control || 'bbr',
+  set: (v: string) => {
+    if (v === '') delete props.data.congestion_control
+    else props.data.congestion_control = v
+  },
+})
+
+const congestion_controls = [
+  { value: 'bbr', title: 'Mirza BBRv2' },
+  { value: 'cubic', title: 'Cubic' },
+  { value: 'new_reno', title: 'New Reno' },
+]
 
 const zeroRtt = computed({
   get: (): boolean => props.data.zero_rtt_handshake ?? false,
-  set: (v: boolean) => { props.data.zero_rtt_handshake = v },
+  set: (v: boolean) => { if (!v) delete props.data.zero_rtt_handshake },
 })
 
 const auth_timeout = computed({

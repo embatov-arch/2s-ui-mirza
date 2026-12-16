@@ -19,7 +19,7 @@ func TestCheckProxyProtocol(t *testing.T) {
 		ok      bool
 	}{
 		{"vless with it", `{"type":"vless","tag":"v","listen":"127.0.0.1","listen_port":10443,"proxy_protocol":true}`, true},
-		{"vmess with it", `{"type":"vmess","tag":"v","listen_port":1,"proxy_protocol":true}`, true},
+		{"retired vmess", `{"type":"vmess","tag":"v","listen_port":1,"proxy_protocol":true}`, false},
 		{"trojan with it", `{"type":"trojan","tag":"t","listen_port":1,"proxy_protocol":true}`, true},
 		{"anytls with it", `{"type":"anytls","tag":"a","listen_port":1,"proxy_protocol":true}`, true},
 		{"shadowsocks without it", `{"type":"shadowsocks","tag":"s","listen_port":1}`, true},

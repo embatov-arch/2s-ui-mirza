@@ -172,6 +172,11 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
+      - name: Verify panel capability surface
+        run: |
+          python3 ci/check-panel-capabilities.py
+          go test service/mirza_local_protocol.go service/mirza_local_protocol_test.go
+
       - name: Build complete frontend and subscriber dashboard
         run: |
           set -Eeuo pipefail
@@ -244,7 +249,7 @@ jobs:
             -tags "$TAGS" \
             -ldflags=-checklinkname=0 \
             -count=1 -v -timeout=5m ./core \
-            -run '^Test(ConfigCompat|ConfigCompatClean|RetiredProtocols|ObfuscatedQUICInboundsAnswerTheirClients|MirzaTUICDataPathRegression|MirzaHysteria2Default)$' \
+            -run '^Test(ConfigCompat|ConfigCompatClean|RetiredProtocols|MirzaPanelRegistryParity|ObfuscatedQUICInboundsAnswerTheirClients|MirzaTUICDataPathRegression|MirzaHysteria2Default)$' \
             2>&1
 
           (

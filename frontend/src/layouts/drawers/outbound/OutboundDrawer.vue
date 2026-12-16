@@ -18,6 +18,7 @@
       <div class="grid2">
         <Field :label="$t('type')">
           <Select v-model="outboundType">
+            <option v-if="['vmess', 'hysteria'].includes(outbound.type)" :value="outbound.type" disabled>{{ outbound.type }} (retired)</option>
             <option v-for="(value, key) in outTypes" :key="value" :value="value">{{ key }}</option>
           </Select>
         </Field>
@@ -41,9 +42,7 @@
       <Shadowsocks v-if="outbound.type == outTypes.Shadowsocks" :data="outbound" />
       <Snell v-if="outbound.type == outTypes.Snell" direction="out" :data="outbound" />
       <Bridge v-if="outbound.type == outTypes.Bridge" direction="out" :data="outbound" />
-      <Vmess v-if="outbound.type == outTypes.VMess" :data="outbound" />
       <Trojan v-if="outbound.type == outTypes.Trojan" :data="outbound" />
-      <Hysteria v-if="outbound.type == outTypes.Hysteria" :data="outbound" />
       <Naive v-if="outbound.type == outTypes.Naive" :data="outbound" />
       <ShadowTls v-if="outbound.type == outTypes.ShadowTLS" :data="outbound" />
       <Vless v-if="outbound.type == outTypes.VLESS" :data="outbound" />
@@ -98,9 +97,7 @@ import Snell from '@/components/forms/out/protocols/Snell.vue'
 import Bridge from '@/components/forms/out/protocols/Bridge.vue'
 import Http from '@/components/forms/out/protocols/Http.vue'
 import Shadowsocks from '@/components/forms/out/protocols/Shadowsocks.vue'
-import Vmess from '@/components/forms/out/protocols/Vmess.vue'
 import Trojan from '@/components/forms/out/protocols/Trojan.vue'
-import Hysteria from '@/components/forms/out/protocols/Hysteria.vue'
 import Naive from '@/components/forms/out/protocols/Naive.vue'
 import ShadowTls from '@/components/forms/out/protocols/OutShadowTls.vue'
 import Vless from '@/components/forms/out/protocols/Vless.vue'
@@ -172,6 +169,10 @@ const outboundType = computed({
 
 const saveChanges = async () => {
   if (!props.visible) return
+  if (['vmess', 'hysteria'].includes(outbound.value.type)) {
+    push.error({ message: 'Retired local protocol: select a supported protocol or delete this outbound.' })
+    return
+  }
   // check duplicate tag
   const isDuplicatedTag = Data().checkTag('outbound', props.id, outbound.value.tag)
   if (isDuplicatedTag) return

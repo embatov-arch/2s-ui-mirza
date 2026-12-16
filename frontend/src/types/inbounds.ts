@@ -4,7 +4,7 @@ import { Dial } from "./dial"
 import { Transport } from "./transport"
 import RandomUtil from "@/plugins/randomUtil"
 import { QuicFields } from './httpClient'
-import { BBRProfile, Hysteria2Obfs, Hysteria2Realm } from './hysteria2'
+import { Hysteria2Obfs, Hysteria2Realm } from './hysteria2'
 
 export const InTypes = {
   Direct: 'direct',
@@ -13,10 +13,8 @@ export const InTypes = {
   HTTP: 'http',
   Shadowsocks: 'shadowsocks',
   Snell: 'snell',
-  VMess: 'vmess',
   Trojan: 'trojan',
   Naive: 'naive',
-  Hysteria: 'hysteria',
   ShadowTLS: 'shadowtls',
   TUIC: 'tuic',
   Hysteria2: 'hysteria2',
@@ -34,7 +32,7 @@ type InType = typeof InTypes[keyof typeof InTypes]
 // The inbounds that can read a PROXY protocol header (#260): the TCP protocols
 // the panel carries its own copy of. Keep in step with proxyProtocolTypes in
 // service/inboundProxyProtocol.go, which refuses the rest on save.
-export const ProxyProtocolTypes: string[] = [InTypes.VLESS, InTypes.VMess, InTypes.Trojan, InTypes.AnyTls]
+export const ProxyProtocolTypes: string[] = [InTypes.VLESS, InTypes.Trojan, InTypes.AnyTls]
 
 // The inbounds clients can be bound to (shadowtls only from version 3). Keep in
 // step with inboundTypesWithUsers in service/inbounds.go: the inbound drawer and
@@ -127,11 +125,6 @@ export interface Shadowsocks extends InboundBasics {
   multiplex?: iMultiplex
   managed?: boolean
 }
-export interface VMess extends InboundBasics {
-  tls: iTls
-  multiplex?: iMultiplex
-  transport?: Transport
-}
 export interface Trojan extends InboundBasics {
   tls: iTls
   fallback?: {
@@ -146,15 +139,7 @@ export interface Naive extends InboundBasics {
   // naive form, and still what util/genLink.go picks the link scheme from.
   network?: "udp" | "tcp"
   tls: iTls,
-  quic_congestion_control?: "" | "bbr" | "bbr2" | "cubic" | "reno"
-}
-// The QUIC fields replace hysteria's own recv_window_conn, recv_window_client,
-// max_conn_client and disable_mtu_discovery, which sing-box still reads but has
-// deprecated.
-export interface Hysteria extends InboundBasics, QuicFields {
-  up_mbps: number
-  down_mbps: number
-  obfs?: string
+  quic_congestion_control?: "" | "bbr" | "cubic" | "reno"
 }
 export interface ShadowTLS extends InboundBasics {
   version: 1|2|3
@@ -206,7 +191,6 @@ export interface Hysteria2 extends InboundBasics, QuicFields {
     content?: string
   }
   brutal_debug?: boolean
-  bbr_profile?: BBRProfile
   // The server half of NAT traversal: this inbound registers its
   // STUN-discovered addresses with the realm named here, which is what a
   // hysteria-realm service under Services provides.
@@ -284,10 +268,8 @@ type InterfaceMap = {
   http: HTTP
   shadowsocks: Shadowsocks
   snell: Snell
-  vmess: VMess
   trojan: Trojan
   naive: Naive
-  hysteria: Hysteria
   shadowtls: ShadowTLS
   tuic: TUIC
   hysteria2: Hysteria2
@@ -311,12 +293,10 @@ const defaultValues: Record<InType, Inbound> = {
   http: <HTTP>{ type: InTypes.HTTP, tls_id: 0 },
   shadowsocks: <Shadowsocks>{ type: InTypes.Shadowsocks, method: 'none' },
   snell: <Snell>{ type: InTypes.Snell, version: 6 },
-  vmess: <VMess>{ type: InTypes.VMess, tls_id: 0, transport: {} },
   trojan: <Trojan>{ type: InTypes.Trojan, tls_id: 0, transport: {} },
   naive: <Naive>{ type: InTypes.Naive, tls_id: 0 },
-  hysteria: <Hysteria>{ type: InTypes.Hysteria, up_mbps: 100, down_mbps: 100, tls_id: 0 },
   shadowtls: <ShadowTLS>{ type: InTypes.ShadowTLS, version: 3, handshake: { server_port: 443 }, handshake_for_server_name: {} },
-  tuic: <TUIC>{ type: InTypes.TUIC, congestion_control: "cubic", tls_id: 0 },
+  tuic: <TUIC>{ type: InTypes.TUIC, congestion_control: "bbr", tls_id: 0 },
   hysteria2: <Hysteria2>{ type: InTypes.Hysteria2, tls_id: 0 },
   vless: <VLESS>{ type: InTypes.VLESS, tls_id: 0, transport: {} },
   // No padding_scheme: empty means the core default, which keeps following

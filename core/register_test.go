@@ -1,7 +1,11 @@
 package core
 
 import (
+	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
+	"strings"
 	"testing"
 
 	C "github.com/sagernet/sing-box/constant"
@@ -76,12 +80,49 @@ func TestCertificateProviderRegistry(t *testing.T) {
 }
 
 func TestRetiredProtocols(t *testing.T) {
-    for _, name := range []string{"vmess", "hysteria"} {
-        if slices.Contains(InboundRegistry().OptionTypes(), name) {
-            t.Fatalf("retired inbound registered: %s", name)
-        }
-        if slices.Contains(OutboundRegistry().OptionTypes(), name) {
-            t.Fatalf("retired outbound registered: %s", name)
-        }
-    }
+	for _, name := range []string{"vmess", "hysteria"} {
+		if slices.Contains(InboundRegistry().OptionTypes(), name) {
+			t.Fatalf("retired inbound registered: %s", name)
+		}
+		if slices.Contains(OutboundRegistry().OptionTypes(), name) {
+			t.Fatalf("retired outbound registered: %s", name)
+		}
+	}
+}
+
+// Every local protocol offered by the real UI must exist in the actual
+// prepared build's registry. A future removal must update both at once.
+func TestMirzaPanelRegistryParity(t *testing.T) {
+	for _, c := range []struct {
+		file, enum string
+		registered []string
+	}{
+		{"inbounds.ts", "InTypes", InboundRegistry().OptionTypes()},
+		{"outbounds.ts", "OutTypes", OutboundRegistry().OptionTypes()},
+	} {
+		raw, err := os.ReadFile(filepath.Join("..", "frontend", "src", "types", c.file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, tail, ok := strings.Cut(string(raw), "export const "+c.enum+" = {\n")
+		if !ok {
+			t.Fatal("missing enum", c.enum)
+		}
+		block, _, ok := strings.Cut(tail, "\n}")
+		if !ok {
+			t.Fatal("unterminated enum", c.enum)
+		}
+		matches := regexp.MustCompile(`(?m)^  [A-Za-z0-9]+: '([a-z0-9_-]+)',$`).FindAllStringSubmatch(block, -1)
+		if len(matches) < 10 {
+			t.Fatal("incomplete protocol table", c.enum, len(matches))
+		}
+		seen := map[string]bool{}
+		for _, m := range matches {
+			if seen[m[1]] {
+				t.Fatal("duplicate protocol", c.enum, m[1])
+			}
+			seen[m[1]] = true
+			assertRegistered(t, c.enum, c.registered, m[1])
+		}
+	}
 }

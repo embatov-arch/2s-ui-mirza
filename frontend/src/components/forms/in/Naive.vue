@@ -7,7 +7,8 @@
         <Network :data="data" :mb="15" />
         <Field :label="$t('types.naive.quicCongestion')">
           <Select v-model="quicCongestion">
-            <option value="">{{ $t('none') }}</option>
+            <option value="">Default (no forced QUIC client)</option>
+            <option v-if="quicCongestion && !inbCngs.some(c => c.value === quicCongestion)" :value="quicCongestion" disabled>{{ quicCongestion }} (unsupported — change mode)</option>
             <option v-for="c in inbCngs" :key="c.value" :value="c.value">{{ c.title }}</option>
           </Select>
         </Field>
@@ -38,10 +39,7 @@ import Headers from '../out/Headers.vue'
 const props = defineProps<{ data: any; direction?: string }>()
 
 const inbCngs = [
-  { title: 'BBR', value: 'bbr' },
-  { title: 'BBR Standard', value: 'bbr_standard' },
-  { title: 'BBRv2', value: 'bbr2' },
-  { title: 'BBRv2 variant', value: 'bbr2_variant' },
+  { title: 'BBRv2', value: 'bbr' },
   { title: 'Cubic', value: 'cubic' },
   { title: 'New Reno', value: 'reno' },
 ]

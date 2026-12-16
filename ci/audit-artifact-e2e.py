@@ -114,10 +114,10 @@ with tempfile.TemporaryDirectory(prefix='mirza-e2e-') as tmp:
                     b,addr=udp.recvfrom(65535);udp.sendto(b,addr)
             except OSError: pass
         threading.Thread(target=echo,daemon=True).start()
-        cases=[('tuic',False,False),('hysteria2',False,False),('hysteria2',True,False)]
-        if a.transport_options:cases.append(('tuic',False,True))
-        for mode,obfs,explicit in cases:
-            label=mode+('-salamander' if obfs else '')+('-options' if explicit else ''); print('TEST',label,flush=True)
+        cases=[('tuic',False,False,'bbr',False),('hysteria2',False,False,'bbr',False),('hysteria2',True,False,'bbr',False),('tuic',False,False,'cubic',False),('tuic',False,False,'new_reno',False),('tuic',False,False,'bbr',True)]
+        if a.transport_options:cases.append(('tuic',False,True,'bbr',False))
+        for mode,obfs,explicit,cc,uot in cases:
+            label=mode+('-salamander' if obfs else '')+('-options' if explicit else '')+('-'+cc if cc!='bbr' else '')+('-uot' if uot else ''); print('TEST',label,flush=True)
             qp=port(socket.SOCK_DGRAM); sp=port(); dirs=[]
             for server in (True,False):
                 p=root/(label+('-server' if server else '-client'));prepare(p);dirs.append(p)
@@ -132,14 +132,17 @@ with tempfile.TemporaryDirectory(prefix='mirza-e2e-') as tmp:
                     if mode=='tuic': user['uuid']=uid
                     if server:
                         typ=mode;opts={'listen':'127.0.0.1','listen_port':qp,'tls':{**tls,'key_path':str(key)}}
-                        if mode=='tuic':opts['congestion_control']='bbr'
+                        if mode=='tuic':opts['congestion_control']=cc
                         if explicit:opts.update(idle_timeout='5s',keep_alive_period='300ms',initial_packet_size=1280,disable_path_mtu_discovery=True,max_concurrent_streams=19)
                         if obfs:opts['obfs']={'type':'salamander','password':'audit-test'}
                         c.execute('insert into outbounds(type,tag,options) values(?,?,?)',('direct','direct',b'{}'))
                     else:
                         typ='mixed';opts={'listen':'127.0.0.1','listen_port':sp}
                         o={'server':'127.0.0.1','server_port':qp,'password':'test','tls':{**tls,'server_name':'t.example.com'}}
-                        if mode=='tuic':o.update(uuid=uid,congestion_control='bbr',udp_relay_mode='native')
+                        if mode=='tuic':
+                            o.update(uuid=uid,congestion_control=cc)
+                            if uot:o['udp_over_stream']=True
+                            else:o['udp_relay_mode']='native'
                         if explicit:o.update(idle_timeout='5s',keep_alive_period='300ms',initial_packet_size=1280,disable_path_mtu_discovery=True,max_concurrent_streams=19)
                         if obfs:o['obfs']={'type':'salamander','password':'audit-test'}
                         c.execute('insert into outbounds(type,tag,options) values(?,?,?)',(mode,'proxy',blob(o)))

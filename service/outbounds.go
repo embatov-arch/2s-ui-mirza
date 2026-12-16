@@ -96,6 +96,9 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) (r
 			return false, err
 		}
 
+		if err = checkMirzaLocalOptions(outbound.Type, false, &outbound.Options); err != nil {
+			return false, err
+		}
 		err = tagFreeAcross(tx, model.Outbound{}, "outbound", outbound.Tag, outbound.Id)
 		if err != nil {
 			return false, err
