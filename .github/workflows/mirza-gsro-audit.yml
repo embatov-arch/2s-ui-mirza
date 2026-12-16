@@ -1,0 +1,58 @@
+name: Mirza existing core GSO GRO audit
+on:
+  push:
+    branches: [mirza/gsro-audit]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: mirza-audit-core-linux-amd64
+          run-id: 49798667640
+          github-token: ${{ github.token }}
+          path: existing-core
+      - name: Prepare only traffic generator (no core compilation)
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential libssl-dev iproute2 openssl curl
+          curl --retry 3 -fL https://downloads.es.net/pub/iperf/iperf-3.22.1.tar.gz -o "$RUNNER_TEMP/iperf.tar.gz"
+          tar -xzf "$RUNNER_TEMP/iperf.tar.gz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/iperf-3.22.1"
+          ./configure --prefix="$RUNNER_TEMP/iperf" --disable-shared --enable-static
+          make -j2
+          make install
+          "$RUNNER_TEMP/iperf/bin/iperf3" --version
+          "$RUNNER_TEMP/iperf/bin/iperf3" --help > "$RUNNER_TEMP/iperf-help.txt"
+          grep -F -- --gsro "$RUNNER_TEMP/iperf-help.txt"
+          echo MIRZA_CORE_REBUILD=NONE
+      - name: Compare ordinary UDP, burst and GSO GRO through TUN and sockets
+        run: |
+          set -Eeuo pipefail
+          test -c /dev/net/tun
+          (cd existing-core; sha256sum -c SHA256SUMS)
+          chmod +x existing-core/sing-box-mirza
+          python3 ci/gsro-audit.py --binary /dev/null --out /tmp/unused --self-test
+          sudo env PATH="$RUNNER_TEMP/iperf/bin:$PATH" python3 ci/gsro-audit.py --binary existing-core/sing-box-mirza --out report
+      - name: Collect diagnostic output
+        if: always()
+        run: |
+          if test -d report; then
+            sudo chown -R "$(id -u):$(id -g)" report
+            find report -type f \( -name key.pem -o -name cert.pem -o -name client.json -o -name server.json \) -delete
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mirza-gsro-audit-report
+          path: report/
+          retention-days: 14
