@@ -517,6 +517,7 @@ jobs:
 
           python3 ci/native-only.py .mirza-j3
           python3 ci/detach-cloudflared-quic.py .mirza-j3
+          python3 ci/remove-legacy-quic.py .mirza-j3
 
           echo "=== NATIVE ONLY PANEL BUILD ==="
           CGO_ENABLED=1 go build -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 -o /dev/null .
@@ -533,7 +534,29 @@ jobs:
             CGO_ENABLED=1 go test -tags "$TAGS" -ldflags=-checklinkname=0 ./transport/v2rayquic -run '^TestMirzaV2RayQUICInterop$/^(h3|mirza-raw-test)$/^server-1-client-1$' -count=1 -v
           )
 
+          echo "=== EXTRACTED PROTOCOL TESTS ==="
+          (
+            cd .mirza-j3/sing-box
+            CGO_ENABLED=1 go test -tags "$TAGS" -ldflags=-checklinkname=0 ./common/quiccommon ./common/hysteria2wire -count=1 -v
+          )
+
+          echo "=== NATIVE ENGINE REGRESSION ==="
+          (
+            cd .mirza-j3/sing-box
+            CGO_ENABLED=0 go test -tags "$TAGS" -ldflags=-checklinkname=0 mirzaquic/purego/transport mirzaquic/purego/tuicbridge mirzaquic/purego/stream mirzaquic/purego/recovery mirzaquic/purego/netbatch mirzaquic/purego/congestion -count=1 -timeout=3m
+          )
+
           python3 ci/audit-legacy-quic.py .mirza-j3 "$TAGS" | tee native-only-dependencies.log
+
+          grep -Fx 'LEGACY_PACKAGE_COUNT github.com/sagernet/quic-go 0' native-only-dependencies.log
+          grep -Fx 'LEGACY_PACKAGE_COUNT github.com/quic-go/quic-go 0' native-only-dependencies.log
+          grep -Fx 'LEGACY_PACKAGE_COUNT github.com/sagernet/sing-quic 0' native-only-dependencies.log
+          grep -Fx 'MIRZA_LEGACY_QUIC_RELEASE_READY=YES' native-only-dependencies.log
+
+          test ! -d .mirza-j3/trace-deps/quic-go
+          test ! -d .mirza-j3/trace-deps/sing-quic
+
+          echo MIRZA_ALL_LEGACY_QUIC_DEPENDENCIES=ABSENT
 
           grep -F 'LEGACY_PACKAGE_COUNT github.com/quic-go/quic-go 0' native-only-dependencies.log
 
