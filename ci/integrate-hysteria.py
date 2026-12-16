@@ -145,57 +145,6 @@ replace(p,'w.finishLocked(e)\n\t\t\treturn false, out, e\n\t\t}\n\t\treturn true
             return false, out, e
         }
         return true, out, e''')
-# Keep Hysteria's existing protocol framing and UDP fragmentation code instead
-# of writing another copy. Its UDP send operation accepts the native sender
-# as well as the legacy client, which will be migrated in a later patch.
-p=quic/'hysteria/protocol.go'
-replace(p,'\t"github.com/sagernet/quic-go"\n','')
-replace(p,'func WriteServerResponse(stream *quic.Stream,','func WriteServerResponse(stream io.Writer,')
-p=quic/'hysteria/packet.go'
-replace(p,'type udpPacketConn struct {','''// DatagramSender only sends protocol datagrams. It neither owns QUIC nor
-// manages packet admission; native implementations call the existing owner.
-type DatagramSender interface {
-    SendDatagram([]byte) error
-    LocalAddr() net.Addr
-}
-type NativeUDPPacketConn = udpPacketConn
-
-type udpPacketConn struct {
-    nativeMTU func()(int,error)''')
-regex(p,r'^(\s*quicConn\s+)\*quic\.Conn$',r'\1DatagramSender')
-replace(p,'func newUDPPacketConn(ctx context.Context, quicConn *quic.Conn,','func newUDPPacketConn(ctx context.Context, quicConn DatagramSender,')
-# Choose the native payload limit from the owner on every application write.
-# Retain the old client's fallback behaviour for its existing quic-go route.
-replace(p,'if c.udpMTU > message.headerSize() && buffer.Len() > c.udpMTU-message.headerSize() {\n\t\terr = c.writePackets(fragUDPMessage(message, c.udpMTU))','''mtu, sizeErr := c.payloadLimit()
-    if sizeErr != nil {return sizeErr}
-    if mtu <= message.headerSize(){return E.New("Hysteria datagram header exceeds payload limit")}
-    if buffer.Len() > mtu-message.headerSize() {
-        err = c.writePackets(fragUDPMessage(message, mtu))''')
-replace(p,'if c.udpMTU > message.headerSize() && len(p) > c.udpMTU-message.headerSize() {\n\t\terr = c.writePackets(fragUDPMessage(message, c.udpMTU))','''mtu, sizeErr := c.payloadLimit()
-    if sizeErr != nil {return 0,sizeErr}
-    if mtu <= message.headerSize(){return 0,E.New("Hysteria datagram header exceeds payload limit")}
-    if len(p) > mtu-message.headerSize() {
-        err = c.writePackets(fragUDPMessage(message, mtu))''')
-files[p]=get(p)+'''
-func (c *udpPacketConn) payloadLimit() (int,error) {
-    if c.nativeMTU!=nil {return c.nativeMTU()}
-    return c.udpMTU,nil
-}
-func NewNativeUDPPacketConn(ctx context.Context, sender DatagramSender, id uint32,
-    maxDatagram func()(int,error), onDestroy func()) *NativeUDPPacketConn {
-    c:=newUDPPacketConn(ctx,sender,onDestroy);c.sessionID=id;c.nativeMTU=maxDatagram
-    return c
-}
-func (c *udpPacketConn) InputNativePacket(data []byte) error {
-    if c.ctx.Err()!=nil {return c.ctx.Err()}
-    m:=allocMessage()
-    // Native RX is borrowed until this callback returns. The routed datagram
-    // must own its bytes until the existing reassembler/router consumes it.
-    if err:=decodeUDPMessage(m,append([]byte(nil),data...));err!=nil {m.release();return err}
-    c.inputPacket(m)
-    return nil
-}
-'''
 # Focused engine tests are run in addition to the complete panel regressions.
 new(module/'netbatch/xplus_test.go', r'''//go:build linux && (amd64 || arm64)
 

@@ -113,6 +113,7 @@ jobs:
           python3 ci/integrate-hy2-chrome.py .mirza-j3
           python3 ci/integrate-native-defaults.py .mirza-j3
           python3 ci/retire-legacy-protocols.py .mirza-j3
+          python3 ci/extract-hysteria-common.py .mirza-j3
           gofmt -w core/register.go core/register_test.go core/inbound_users.go core/inbound_defaults_test.go core/quic_obfs_test.go core/proxyprotocol_test.go
           cp ci/hysteria2-native-options-test.go.src .mirza-j3/sing-box/protocol/hysteria2/mirza_native_options_test.go
           gofmt -w .mirza-j3/sing-box/protocol/hysteria2/mirza_native_options_test.go
@@ -185,7 +186,7 @@ jobs:
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
-          CGO_ENABLED=0 go test -ldflags=-checklinkname=0 github.com/sagernet/sing-quic/hysteria github.com/sagernet/sing-quic/hysteria2 -run '^TestMirzaNativeUDP(Buffer|Fragment)Lifetime$' -count=1 -v -timeout=90s 2>&1 | tee "$GITHUB_WORKSPACE/native-udp-lifetime-tests.log"
+          CGO_ENABLED=0 go test -ldflags=-checklinkname=0 github.com/sagernet/sing-quic/hysteria2 -run '^TestMirzaNativeUDP(Buffer|Fragment)Lifetime$' -count=1 -v -timeout=90s 2>&1 | tee "$GITHUB_WORKSPACE/native-udp-lifetime-tests.log"
       - name: Complete native transport regression suite
         if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
         working-directory: .mirza-j3/sing-box
@@ -504,6 +505,7 @@ jobs:
           CGO_ENABLED=1 go test -vet=off -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 ./core -run '^Test(InboundRegistry|OutboundRegistry|RetiredProtocols)$' -count=1 -v
 
           echo MIRZA_LEGACY_PROTOCOL_DEPENDENCY=ABSENT
+          python3 ci/audit-legacy-quic.py .mirza-j3 "$TAGS" | tee legacy-quic-audit.log
           grep -E 'mirzaquic/purego|sagernet/quic-go|sagernet/sing-quic' dependencies.log || true
           ! grep -F 'github.com/shenaba/2s-ui/core/quicgrace' dependencies.log
           echo MIRZA_QUICGRACE_DEPENDENCY=ABSENT
@@ -539,6 +541,7 @@ jobs:
             gecko-socket-tests.log
             gecko-tests.log
             sing-quic-common-tests.log
+            legacy-quic-audit.log
             sing-quic-framing-tests.log
             native-quicgrace-tests.log
             hy2-options-tests.log
