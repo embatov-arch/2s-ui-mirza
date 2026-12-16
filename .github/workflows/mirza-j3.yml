@@ -1,7 +1,7 @@
 name: Mirza Linux Panel Release Candidate
 on:
   push:
-    branches: [mirza/release-candidate, mirza/audit-artifact-e2e-20261216]
+    branches: [mirza/release-candidate, mirza/audit-artifact-e2e-20261216, mirza/transport-audit-v2-20261216]
   workflow_dispatch:
 permissions:
   contents: read
@@ -129,6 +129,7 @@ jobs:
           python3 ci/udp-ready-experiment.py .mirza-j3
           python3 ci/gso-safe.py .mirza-j3
           python3 ci/audit-hy2-udp-limit.py .mirza-j3
+          python3 ci/audit-tuic-options.py .mirza-j3
 
           test ! -d .mirza-j3/trace-deps/quic-go
           test ! -d .mirza-j3/trace-deps/sing-quic
@@ -258,6 +259,17 @@ jobs:
               -run '^(TestMirzaNativeUDP|TestDatagramInbox)'
           ) 2>&1
 
+          (
+            cd .mirza-j3/sing-box
+            CGO_ENABLED=1 go test -p=2 -tags "$TAGS" \
+              -ldflags=-checklinkname=0 -count=1 -v -timeout=3m \
+              ./protocol/tuic -run '^TestMirzaTUICQUICOptions$'
+            CGO_ENABLED=1 go test -p=2 -tags "$TAGS" \
+              -ldflags=-checklinkname=0 -count=1 -v -timeout=3m \
+              mirzaquic/purego/transport mirzaquic/purego/tuicbridge \
+              mirzaquic/purego/netbatch \
+              -run '^(TestMirzaExplicitKeepAlive|TestAuditSharedDatagramCodec|TestAuditPinnedCertificate|TestBatchGSOSafeFallback)$'
+          ) 2>&1
           echo MIRZA_PANEL_TARGETED_REGRESSION=PASS
 
       - name: Package clean release
@@ -295,7 +307,7 @@ jobs:
           trap 'rm -rf -- "$TMP"' EXIT
           tar -xzf dist/s-ui-mirza-linux-amd64.tar.gz -C "$TMP"
           mkdir -p "$RUNNER_TEMP/mirza-e2e-logs"
-          python3 ci/audit-artifact-e2e.py "$TMP/s-ui/sui" --internet \
+          python3 ci/audit-artifact-e2e.py "$TMP/s-ui/sui" --internet --transport-options \
             --logs "$RUNNER_TEMP/mirza-e2e-logs" 2>&1 | tee "$RUNNER_TEMP/mirza-e2e-logs/results.txt"
 
       - name: Upload artifact E2E logs even on failure

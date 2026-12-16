@@ -4,6 +4,7 @@ import argparse, contextlib, http.server, json, os, pathlib, shutil, socket, sql
 
 ap=argparse.ArgumentParser()
 ap.add_argument('binary', type=pathlib.Path)
+ap.add_argument('--transport-options',action='store_true',help='also exercise explicit TUIC QUIC settings')
 ap.add_argument('--internet', action='store_true', help='also require external HTTPS through each proxy')
 ap.add_argument('--logs', type=pathlib.Path, default=pathlib.Path('mirza-e2e-logs'))
 a=ap.parse_args(); binary=a.binary.resolve(); logs=a.logs.resolve(); logs.mkdir(parents=True,exist_ok=True)
@@ -31,7 +32,7 @@ def prepare(p):
         u=pwd.getpwnam('nobody'); os.chown(p,u.pw_uid,u.pw_gid)
         for f in p.iterdir(): os.chown(f,u.pw_uid,u.pw_gid)
 
-def env(p): return {'PATH':os.environ.get('PATH','/usr/bin:/bin'),'HOME':str(p),'LD_LIBRARY_PATH':str(p)}
+def env(p): return {'PATH':os.environ.get('PATH','/usr/bin:/bin'),'HOME':str(p),'container':'mirza-e2e','LD_LIBRARY_PATH':str(p)}
 
 @contextlib.contextmanager
 def running(p,name):
@@ -81,7 +82,7 @@ def udp_probe(proxy,target):
             try:
                 got,_=u.recvfrom(65535)
                 assert got==header+v,(n,len(got),got[:10])
-                print('UDP PASS',n,flush=True)
+                print('UDP PASS',label,n,flush=True)
             except (TimeoutError,AssertionError) as e:
                 failures.append((label,n,type(e).__name__));print('UDP FAIL',label,n,type(e).__name__,flush=True)
 
@@ -113,8 +114,10 @@ with tempfile.TemporaryDirectory(prefix='mirza-e2e-') as tmp:
                     b,addr=udp.recvfrom(65535);udp.sendto(b,addr)
             except OSError: pass
         threading.Thread(target=echo,daemon=True).start()
-        for mode,obfs in [('tuic',False),('hysteria2',False),('hysteria2',True)]:
-            label=mode+('-salamander' if obfs else ''); print('TEST',label,flush=True)
+        cases=[('tuic',False,False),('hysteria2',False,False),('hysteria2',True,False)]
+        if a.transport_options:cases.append(('tuic',False,True))
+        for mode,obfs,explicit in cases:
+            label=mode+('-salamander' if obfs else '')+('-options' if explicit else ''); print('TEST',label,flush=True)
             qp=port(socket.SOCK_DGRAM); sp=port(); dirs=[]
             for server in (True,False):
                 p=root/(label+('-server' if server else '-client'));prepare(p);dirs.append(p)
@@ -130,12 +133,14 @@ with tempfile.TemporaryDirectory(prefix='mirza-e2e-') as tmp:
                     if server:
                         typ=mode;opts={'listen':'127.0.0.1','listen_port':qp,'tls':{**tls,'key_path':str(key)}}
                         if mode=='tuic':opts['congestion_control']='bbr'
+                        if explicit:opts.update(idle_timeout='5s',keep_alive_period='300ms',max_concurrent_streams=19)
                         if obfs:opts['obfs']={'type':'salamander','password':'audit-test'}
                         c.execute('insert into outbounds(type,tag,options) values(?,?,?)',('direct','direct',b'{}'))
                     else:
                         typ='mixed';opts={'listen':'127.0.0.1','listen_port':sp}
                         o={'server':'127.0.0.1','server_port':qp,'password':'test','tls':{**tls,'server_name':'t.example.com'}}
                         if mode=='tuic':o.update(uuid=uid,congestion_control='bbr',udp_relay_mode='native')
+                        if explicit:o.update(idle_timeout='5s',keep_alive_period='300ms',initial_packet_size=1300,max_concurrent_streams=19)
                         if obfs:o['obfs']={'type':'salamander','password':'audit-test'}
                         c.execute('insert into outbounds(type,tag,options) values(?,?,?)',(mode,'proxy',blob(o)))
                     cur=c.execute('insert into inbounds(type,tag,enable,options,addrs,out_json) values(?,?,?,?,?,?)',(typ,'probe-in',1,blob(opts),b'[]',b'{}'))
@@ -144,22 +149,26 @@ with tempfile.TemporaryDirectory(prefix='mirza-e2e-') as tmp:
                     import pwd
                     u=pwd.getpwnam('nobody')
                     for f in [p/'db',*(p/'db').iterdir()]:os.chown(f,u.pw_uid,u.pw_gid)
-            with running(dirs[0],label+'-server') as (srv,sl),running(dirs[1],label+'-client') as (cli,cl):
-                wait_log(srv,sl,'INFO - sing-box started');wait_log(cli,cl,'INFO - sing-box started')
-                wait_log(srv,sl,'MIRZAQUIC_NATIVE_SERVER=OK' if mode=='tuic' else 'MIRZA_HYSTERIA2_NATIVE_INBOUND')
-                curl=['curl','-fsS','--noproxy','','--socks5',f'127.0.0.1:{sp}','--max-time','20']
-                got=subprocess.check_output([*curl,f'http://127.0.0.1:{http.server_port}/'],env=env(dirs[1]));assert got==payload,(label,len(got))
-                print('TCP HTTP PASS',len(got),flush=True)
-                udp_probe(sp,udp_port)
-                if a.internet:
-                    # --socks5 resolves the hostname on the runner; the HTTPS/TLS connection itself is relayed.
-                    try:
-                        result=subprocess.check_output([*curl,'https://example.com/'],env=env(dirs[1]));assert b'Example Domain' in result
-                        print('EXTERNAL HTTPS PASS',len(result),flush=True)
-                    except (subprocess.CalledProcessError,AssertionError) as e:
-                        failures.append((label,'internet',type(e).__name__));print('EXTERNAL HTTPS FAIL',label,flush=True)
-                if mode=='tuic':wait_log(cli,cl,'MIRZAQUIC_PUREGO_SESSION=OK')
-                assert f'outbound/{mode}[proxy]' in cl.read_text(errors='replace')
+            try:
+                with running(dirs[0],label+'-server') as (srv,sl),running(dirs[1],label+'-client') as (cli,cl):
+                    wait_log(srv,sl,'INFO - sing-box started');wait_log(cli,cl,'INFO - sing-box started')
+                    wait_log(srv,sl,'MIRZAQUIC_NATIVE_SERVER=OK' if mode=='tuic' else 'MIRZA_HYSTERIA2_NATIVE_INBOUND')
+                    curl=['curl','-fsS','--noproxy','','--socks5',f'127.0.0.1:{sp}','--max-time','20']
+                    got=subprocess.check_output([*curl,f'http://127.0.0.1:{http.server_port}/'],env=env(dirs[1]));assert got==payload,(label,len(got))
+                    print('TCP HTTP PASS',len(got),flush=True)
+                    udp_probe(sp,udp_port)
+                    if a.internet:
+                        # --socks5 resolves the hostname on the runner; the HTTPS/TLS connection itself is relayed.
+                        try:
+                            result=subprocess.check_output([*curl,'https://example.com/'],env=env(dirs[1]));assert b'Example Domain' in result
+                            print('EXTERNAL HTTPS PASS',len(result),flush=True)
+                        except (subprocess.CalledProcessError,AssertionError) as e:
+                            failures.append((label,'internet',type(e).__name__));print('EXTERNAL HTTPS FAIL',label,flush=True)
+                    if mode=='tuic':wait_log(cli,cl,'MIRZAQUIC_PUREGO_SESSION=OK')
+                    assert f'outbound/{mode}[proxy]' in cl.read_text(errors='replace')
+            except (RuntimeError, OSError, subprocess.SubprocessError, AssertionError, EOFError) as e:
+                failures.append((label,'startup-or-transfer',type(e).__name__))
+                print('CASE FAIL',label,str(e),flush=True)
             print('ARTIFACT '+('FAIL' if any(f[0]==label for f in failures) else 'PASS'),label,flush=True)
     http.shutdown();http.server_close()
 if failures: raise SystemExit('MIRZA_ARTIFACT_E2E_FAIL '+repr(failures))
