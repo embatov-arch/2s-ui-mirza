@@ -12,6 +12,7 @@ permissions:
   contents: read
 jobs:
   linux-amd64:
+    if: ${{ github.event_name != 'push' || !contains(github.event.head_commit.message, '[binary-bench]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -264,3 +265,198 @@ jobs:
             dist/SHA256SUMS
             dist/*.txt
             dist/*.log
+
+  binary-benchmark:
+    if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[binary-bench]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    permissions:
+      contents: read
+      actions: read
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: mirza-panel-linux-amd64
+          run-id: 49752667351
+          github-token: ${{ github.token }}
+          path: candidate
+
+      - name: Verify binaries and measure actual package sizes
+        id: unpack
+        run: |
+          set -Eeuo pipefail
+          mkdir -p report
+
+          cd candidate
+          sha256sum -c SHA256SUMS
+
+          tar -xzf s-ui-mirza-linux-amd64.tar.gz
+
+          chmod +x s-ui/sui sing-box-mirza
+
+          {
+            echo "=== EXACT FILE SIZES ==="
+            stat -c '%n %s bytes' \
+              s-ui-mirza-linux-amd64.tar.gz \
+              s-ui/sui \
+              sing-box-mirza
+
+            echo "OFFICIAL_PANEL_2.1.3=40573015 bytes"
+
+            echo "=== PANEL VERSION ==="
+            ./s-ui/sui -v
+
+            echo "=== CORE VERSION ==="
+            ./sing-box-mirza version
+
+            echo "=== BUILD INFO ==="
+            cat panel-build-info.txt core-build-info.txt
+          } | tee ../report/size-and-version.log
+
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          original=40573015
+          mirza=Path("s-ui-mirza-linux-amd64.tar.gz").stat().st_size
+          print(f"PANEL_SIZE_MB={mirza/1e6:.3f}")
+          print(f"PANEL_SIZE_CHANGE_PCT={(mirza/original-1)*100:.2f}")
+          PYTHON
+
+      - name: Run actual panel with a disposable database
+        run: |
+          set -Eeuo pipefail
+
+          BIN="$PWD/candidate/s-ui/sui"
+          export SUI_DB_FOLDER="$RUNNER_TEMP/mirza-panel-db"
+
+          mkdir -p "$SUI_DB_FOLDER"
+
+          "$BIN" setting \
+            -port 18080 \
+            -path /mirza-test/ \
+            -subPort 18081 \
+            -subPath /mirza-sub/ \
+            -clearCert \
+            > report/panel-settings.log 2>&1
+
+          "$BIN" > report/panel-runtime.log 2>&1 &
+          PID=$!
+
+          trap 'kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true' EXIT
+
+          ready=0
+
+          for i in $(seq 1 60); do
+            kill -0 "$PID"
+            if curl -fsSL --max-time 3 \
+              http://127.0.0.1:18080/mirza-test/login \
+              -o report/panel-page.html
+            then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+
+          test "$ready" = 1
+          "$BIN" healthcheck
+
+          grep -qi '<script' report/panel-page.html
+
+          ps -p "$PID" -o pid,pcpu,rss,nlwp \
+            | tee report/panel-process.log
+
+          echo MIRZA_REAL_PANEL_RUNTIME=PASS
+
+      - uses: actions/checkout@v7
+        with:
+          repository: embatov-arch/SFA-Mieru
+          ref: 4e9391dc7ab5ddd6ab5a62898d5baf42b3b9b112
+          path: .bench-source
+
+      - name: Test released binaries in both directions
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        run: |
+          set -Eeuo pipefail
+
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            iperf3 iproute2 openssl
+
+          test -c /dev/net/tun
+
+          mkdir -p .bench-source/dist
+
+          cp candidate/sing-box-mirza \
+            .bench-source/dist/sing-box-trace
+
+          cmp candidate/sing-box-mirza \
+            .bench-source/dist/sing-box-trace
+
+          python3 ci/prepare-native-benchmark.py .bench-source
+
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import re
+
+          p=Path(".bench-source/ci/bench-native-only.py")
+          s=p.read_text()
+
+          # Test real defaults; do not force MQ performance switches.
+          s,n=re.subn(
+              r"^ENV\.update\(.*\)\n",
+              "",
+              s,
+              flags=re.M
+          )
+          assert n==1
+
+          compile(s,str(p),"exec")
+          p.write_text(s)
+          PYTHON
+
+          failed=0
+
+          for proxy in tuic hysteria2; do
+            echo "=== TEST $proxy ==="
+
+            if ! sudo env \
+              PATH="$PATH" \
+              MIRZA_BENCH_PROTOCOL="$proxy" \
+              MIRZA_BENCH_COMMIT=b2ffec5a25dc20bb8fa9720c5667608c09d8e459 \
+              python3 .bench-source/ci/bench-native-only.py \
+              2>&1 | tee "report/$proxy.log"
+            then
+              failed=1
+            fi
+          done
+
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import shutil
+
+          for proxy in ("tuic","hysteria2"):
+              src=Path(".bench-source")/("bench-results-"+proxy)
+
+              if src.is_dir():
+                  shutil.copytree(
+                      src,Path("report")/proxy,
+                      ignore=shutil.ignore_patterns(
+                          "*.pem","server.json","client.json"
+                      )
+                  )
+          PYTHON
+
+          test "$failed" = 0
+
+          echo MIRZA_RELEASED_BINARY_BENCHMARK=PASS
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mirza-runtime-performance-report
+          path: report/
+          retention-days: 14
