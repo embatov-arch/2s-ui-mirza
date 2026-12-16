@@ -326,6 +326,7 @@ jobs:
           PYTHON
 
       - name: Run actual panel with a disposable database
+        if: ${{ !contains(github.event.head_commit.message, '[udp-audit]') }}
         run: |
           set -Eeuo pipefail
 
@@ -378,7 +379,7 @@ jobs:
           path: .bench-source
 
       - name: Test released binaries in both directions
-        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' && !contains(github.event.head_commit.message, '[udp-audit]') }}
         run: |
           set -Eeuo pipefail
 
@@ -453,6 +454,122 @@ jobs:
           test "$failed" = 0
 
           echo MIRZA_RELEASED_BINARY_BENCHMARK=PASS
+
+      - name: UDP regression and previous controller switches A-B audit
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' && contains(github.event.head_commit.message, '[udp-audit]') }}
+        run: |
+          set -Eeuo pipefail
+
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            iperf3 iproute2 openssl
+
+          test -c /dev/net/tun
+
+          mkdir -p .bench-source/dist report
+
+          cp candidate/sing-box-mirza \
+            .bench-source/dist/sing-box-trace
+
+          cmp candidate/sing-box-mirza \
+            .bench-source/dist/sing-box-trace
+
+          python3 ci/prepare-native-benchmark.py .bench-source
+          python3 ci/prepare-udp-audit.py .bench-source
+
+          failed=0
+
+          for proxy in tuic hysteria2; do
+            for mode in default previous; do
+
+              echo "=== UDP $proxy / $mode ==="
+
+              if ! sudo env \
+                PATH="$PATH" \
+                MIRZA_BENCH_PROTOCOL="$proxy" \
+                MIRZA_BENCH_COMMIT=b2ffec5a25dc20bb8fa9720c5667608c09d8e459 \
+                python3 ".bench-source/ci/bench-udp-$mode.py" \
+                2>&1 | tee "report/$proxy-$mode.log"
+              then
+                failed=1
+              fi
+
+            done
+          done
+
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import json
+          import shutil
+          import statistics
+
+          rows=[]
+
+          for src in sorted(Path(".bench-source").glob("bench-results-*")):
+              if not src.is_dir():
+                  continue
+
+              shutil.copytree(
+                  src,Path("report")/src.name,
+                  ignore=shutil.ignore_patterns(
+                      "*.pem","server.json","client.json"
+                  )
+              )
+
+              f=src/"all.json"
+              if f.exists():
+                  rows.extend(json.loads(f.read_text()))
+
+          Path("report/udp-all.json").write_text(
+              json.dumps(rows,indent=2)
+          )
+
+          for proxy in ("tuic","hysteria2"):
+              for rate in (100,1000,1500,3000):
+                  for direction in ("up","down"):
+                      result={}
+
+                      for mode in ("default","previous"):
+                          a=[r for r in rows if
+                             r["proxy"]==proxy and
+                             r["mode"]==mode and
+                             r["target_mbps"]==rate and
+                             r["direction"]==direction]
+
+                          if not a:
+                              continue
+
+                          result[mode]={
+                              "received_mbps":round(statistics.median(
+                                  r["received_mbps"] for r in a
+                              ),2),
+                              "max_loss_pct":round(max(
+                                  r["loss_pct"] for r in a
+                              ),4),
+                              "client_cpu":round(statistics.median(
+                                  r["client"]["cpu_core_pct"] for r in a
+                              ),2),
+                              "server_cpu":round(statistics.median(
+                                  r["server"]["cpu_core_pct"] for r in a
+                              ),2),
+                              "kernel_errors":[
+                                  r["udp_kernel_delta"] for r in a
+                              ]
+                          }
+
+                      print("UDP_AB "+json.dumps({
+                          "proxy":proxy,
+                          "rate":rate,
+                          "direction":direction,
+                          **result
+                      }))
+
+          assert len(rows)==64,len(rows)
+
+          print("MIRZA_UDP_AUDIT_MEASUREMENTS=64")
+          PYTHON
+
+          test "$failed" = 0
 
       - uses: actions/upload-artifact@v7
         if: always()
