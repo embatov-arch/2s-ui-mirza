@@ -133,14 +133,14 @@ with tempfile.TemporaryDirectory(prefix='mirza-e2e-') as tmp:
                     if server:
                         typ=mode;opts={'listen':'127.0.0.1','listen_port':qp,'tls':{**tls,'key_path':str(key)}}
                         if mode=='tuic':opts['congestion_control']='bbr'
-                        if explicit:opts.update(idle_timeout='5s',keep_alive_period='300ms',max_concurrent_streams=19)
+                        if explicit:opts.update(idle_timeout='5s',keep_alive_period='300ms',initial_packet_size=1280,disable_path_mtu_discovery=True,max_concurrent_streams=19)
                         if obfs:opts['obfs']={'type':'salamander','password':'audit-test'}
                         c.execute('insert into outbounds(type,tag,options) values(?,?,?)',('direct','direct',b'{}'))
                     else:
                         typ='mixed';opts={'listen':'127.0.0.1','listen_port':sp}
                         o={'server':'127.0.0.1','server_port':qp,'password':'test','tls':{**tls,'server_name':'t.example.com'}}
                         if mode=='tuic':o.update(uuid=uid,congestion_control='bbr',udp_relay_mode='native')
-                        if explicit:o.update(idle_timeout='5s',keep_alive_period='300ms',initial_packet_size=1300,max_concurrent_streams=19)
+                        if explicit:o.update(idle_timeout='5s',keep_alive_period='300ms',initial_packet_size=1280,disable_path_mtu_discovery=True,max_concurrent_streams=19)
                         if obfs:o['obfs']={'type':'salamander','password':'audit-test'}
                         c.execute('insert into outbounds(type,tag,options) values(?,?,?)',(mode,'proxy',blob(o)))
                     cur=c.execute('insert into inbounds(type,tag,enable,options,addrs,out_json) values(?,?,?,?,?,?)',(typ,'probe-in',1,blob(opts),b'[]',b'{}'))

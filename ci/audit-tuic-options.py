@@ -7,6 +7,7 @@ from pathlib import Path
 import re, subprocess, sys
 root=Path(sys.argv[1]).resolve(); panel=Path.cwd().resolve()
 proto=root/'sing-box/protocol/tuic'
+transport=root/'modules/mirzaquic-purego/transport'
 F={}
 def get(p): return F[p] if p in F else p.read_text()
 def replace(p,a,b):
@@ -15,6 +16,11 @@ def regex(p,a,b):
  s,n=re.subn(a,b,get(p),flags=re.M); assert n==1,(str(p),a,n); F[p]=s
 def imp(p,path):
  if '"'+path+'"' not in get(p): replace(p,'import (\n','import (\n "'+path+'"\n')
+# Disable active discovery in the actual native sender, independently of
+# the configured Initial size and maximum UDP payload.
+p=transport/'establish_linux.go'
+replace(p,'type EstablishSettings struct {','type EstablishSettings struct {\n DisablePathMTUDiscovery bool')
+replace(p,'s.pmtu.enabled = h.cfg.MTU > basePayload','s.pmtu.enabled = !h.cfg.DisablePathMTUDiscovery && h.cfg.MTU > basePayload')
 # Typed options are passed through to the native client, replacing the old
 # blanket rejection of every nondefault QUIC transport setting.
 p=proto/'mirza_outbound.go'
@@ -59,7 +65,6 @@ import (
 func validateMirzaQUICOptions(o option.QUICOptions) error {
  if time.Duration(o.IdleTimeout)<0 || time.Duration(o.KeepAlivePeriod)<0 || o.MaxConcurrentStreams<0 || uint64(o.MaxConcurrentStreams)>1<<60 {return fmt.Errorf("mirzaquic: invalid QUIC duration or stream limit")}
  mtu:=1452
- if o.DisablePathMTUDiscovery{mtu=1200}
  if o.InitialPacketSize!=0 && (o.InitialPacketSize<1200 || o.InitialPacketSize>mtu){return fmt.Errorf("mirzaquic: initial_packet_size must be between 1200 and %d",mtu)}
  // The QUIC variable-length integer limit is a wire requirement.
  if o.StreamReceiveWindow.Value()>1<<62-1 || o.ConnectionReceiveWindow.Value()>1<<62-1{return fmt.Errorf("mirzaquic: invalid receive window")}
@@ -76,8 +81,10 @@ func applyMirzaQUICOptions(cfg *transport.EstablishSettings,o option.QUICOptions
   cfg.Parameters=append(cfg.Parameters,param);return nil
  }
  if o.DisablePathMTUDiscovery{
-  cfg.MTU=1200;cfg.Congestion.Payload=1200
-  if e:=set(handshake.MaxUDPPayloadSize,1200);e!=nil{return e}
+  cfg.DisablePathMTUDiscovery=true
+  fixed:=max(1200,o.InitialPacketSize)
+  cfg.MTU=fixed;cfg.Congestion.Payload=uint64(fixed)
+  if e:=set(handshake.MaxUDPPayloadSize,uint64(fixed));e!=nil{return e}
  }
  if d:=time.Duration(o.IdleTimeout);d>0{if e:=set(handshake.MaxIdleTimeout,uint64(max(time.Millisecond,d)/time.Millisecond));e!=nil{return e}}
  if n:=o.StreamReceiveWindow.Value();n>0{
@@ -104,18 +111,23 @@ import (
 )
 func TestMirzaTUICQUICOptions(t *testing.T){
  var o option.QUICOptions
- if e:=json.Unmarshal([]byte(`{"idle_timeout":"7s","keep_alive_period":"300ms","initial_packet_size":1200,"disable_path_mtu_discovery":true,"max_concurrent_streams":19,"stream_receive_window":2097152,"connection_receive_window":8388608}`),&o);e!=nil{t.Fatal(e)}
+ if e:=json.Unmarshal([]byte(`{"idle_timeout":"7s","keep_alive_period":"300ms","initial_packet_size":1280,"disable_path_mtu_discovery":true,"max_concurrent_streams":19,"stream_receive_window":2097152,"connection_receive_window":8388608}`),&o);e!=nil{t.Fatal(e)}
  cfg:=transport.EstablishSettings{MTU:1452}
  original,e:=handshake.UintParameter(handshake.MaxIdleTimeout,60000);if e!=nil{t.Fatal(e)}
  cfg.Parameters=append(cfg.Parameters,original)
  if e=applyMirzaQUICOptions(&cfg,o);e!=nil{t.Fatal(e)}
- if cfg.KeepAlive!=300*time.Millisecond||cfg.InitialPacketSize!=1200||cfg.MTU!=1200||cfg.Congestion.Payload!=1200{t.Fatal("native transport setting lost",cfg.KeepAlive,cfg.InitialPacketSize,cfg.MTU)}
- for id,want:=range map[uint64]uint64{handshake.MaxIdleTimeout:7000,handshake.InitialMaxStreamsBidi:19,handshake.MaxUDPPayloadSize:1200,handshake.InitialMaxStreamDataBidiLocal:2097152,handshake.InitialMaxStreamDataBidiRemote:2097152,handshake.InitialMaxData:8388608}{
+ if cfg.KeepAlive!=300*time.Millisecond||cfg.InitialPacketSize!=1280||cfg.MTU!=1280||cfg.Congestion.Payload!=1280||!cfg.DisablePathMTUDiscovery{t.Fatal("native transport setting lost",cfg.KeepAlive,cfg.InitialPacketSize,cfg.MTU)}
+ for id,want:=range map[uint64]uint64{handshake.MaxIdleTimeout:7000,handshake.InitialMaxStreamsBidi:19,handshake.MaxUDPPayloadSize:1280,handshake.InitialMaxStreamDataBidiLocal:2097152,handshake.InitialMaxStreamDataBidiRemote:2097152,handshake.InitialMaxData:8388608}{
   got,e:=cfg.Parameters.Numeric(id);if e!=nil||got!=want{t.Fatal(id,got,want,e)}
   n:=0;for _,p:=range cfg.Parameters{if p.ID==id{n++}};if n!=1{t.Fatal("duplicate parameter",id,n)}
  }
- o.InitialPacketSize=1300;if e=validateMirzaQUICOptions(o);e==nil{t.Fatal("invalid fixed path accepted")}
- o.DisablePathMTUDiscovery=false;if e=validateMirzaQUICOptions(o);e!=nil{t.Fatal(e)}
+ for _,size:=range []int{-1,1199,1453}{o.InitialPacketSize=size;if e=validateMirzaQUICOptions(o);e==nil{t.Fatal("invalid packet size accepted",size)}}
+ o.InitialPacketSize=0
+ cfg=transport.EstablishSettings{MTU:1452}
+ if e=applyMirzaQUICOptions(&cfg,o);e!=nil||cfg.MTU!=1200||!cfg.DisablePathMTUDiscovery{t.Fatal("default fixed path",cfg.MTU,e)}
+ o.InitialPacketSize=1300;o.DisablePathMTUDiscovery=false
+ cfg=transport.EstablishSettings{MTU:1452}
+ if e=applyMirzaQUICOptions(&cfg,o);e!=nil||cfg.MTU!=1452||cfg.InitialPacketSize!=1300||cfg.DisablePathMTUDiscovery{t.Fatal("dynamic path",cfg.MTU,e)}
 }
 '''
 # Validate all edit anchors before writing a generated source file.
