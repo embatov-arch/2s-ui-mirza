@@ -74,23 +74,23 @@ files[p]=s+'\n// Linux can wait once: the kernel readiness queue is authoritativ
 p=tun/'stack_go_engine.go'
 sub(p,'''tunReadable, eventCount, err := e.platformIO.wait(0, e.socketEvents)
 \te.transmitWritable = e.platformIO.takeTransmitWritable(e.transmitWritable)
-\tif timeout != 0 && !tunReadable && eventCount == 0 && len(e.transmitWritable) == 0 && err == nil && e.controlStack.head.Load() == nil {
+\tif timeout != 0 && !tunReadable && eventCount == 0 && len(e.transmitWritable) == 0 && err == nil && e.controlStack.head.Load() == nil && len(e.mqLoan) == 0 {
 \t\ttunReadable, eventCount, err = e.platformIO.wait(e.idleTimeout(timeout), e.socketEvents)
 \t}''','''var tunReadable bool
  var eventCount int
  var err error
  if single,ok:=e.platformIO.(interface{mqSinglePoll()bool});ok&&single.mqSinglePoll(){
   e.transmitWritable=e.platformIO.takeTransmitWritable(e.transmitWritable)
-  if len(e.transmitWritable)!=0||e.controlStack.head.Load()!=nil{timeout=0}
+  if len(e.transmitWritable)!=0||e.controlStack.head.Load()!=nil||len(e.mqLoan)>0{timeout=0}
   if timeout!=0{timeout=e.idleTimeout(timeout)}
   // The producer sees goEngineParked and signals eventfd if it races
   // with this check. No nonblocking epoll probe before the real wait.
-  if e.controlStack.head.Load()!=nil{timeout=0}
+  if e.controlStack.head.Load()!=nil||len(e.mqLoan)>0{timeout=0}
   tunReadable,eventCount,err=e.platformIO.wait(timeout,e.socketEvents)
  }else{
   tunReadable,eventCount,err=e.platformIO.wait(0,e.socketEvents)
   e.transmitWritable=e.platformIO.takeTransmitWritable(e.transmitWritable)
-  if timeout!=0&&!tunReadable&&eventCount==0&&len(e.transmitWritable)==0&&err==nil&&e.controlStack.head.Load()==nil{
+  if timeout!=0&&!tunReadable&&eventCount==0&&len(e.transmitWritable)==0&&err==nil&&e.controlStack.head.Load()==nil&&len(e.mqLoan)==0{
    tunReadable,eventCount,err=e.platformIO.wait(e.idleTimeout(timeout),e.socketEvents)
   }
  }''')
