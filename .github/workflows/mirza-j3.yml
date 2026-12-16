@@ -1,7 +1,7 @@
 name: Mirza Linux Panel Release Candidate
 on:
   push:
-    branches: [mirza/release-candidate, mirza/audit-artifact-e2e-20261216, mirza/transport-audit-v2-20261216, mirza/unified-native-v5-20261216, mirza/path-recovery-v6-20261216, mirza/common-recovery-v7-20261216]
+    branches: [mirza/release-candidate, mirza/audit-artifact-e2e-20261216, mirza/transport-audit-v2-20261216, mirza/unified-native-v5-20261216, mirza/path-recovery-v6-20261216, mirza/common-recovery-v7-20261216, mirza/native-architecture-v8-20261216]
   workflow_dispatch:
     inputs:
       extended_checks:
@@ -18,12 +18,6 @@ jobs:
     env:
       GOFLAGS: -mod=mod
       TAGS: with_quic,with_naive_outbound,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
-      MQ_ALL_GRANTS: '1'
-      MQ_UNIFIED_GRANT: '1'
-      MQ_GRANT_OVERLAP: '1'
-      MQ_DIRECT_PATH: '1'
-      MQ_TX_RING: '1'
-      MQ_TUN_QUANTUM: '1'
     steps:
       - uses: actions/checkout@v7
         with:
