@@ -113,7 +113,7 @@ if not re.search(r"\btls\.", s):
 s = imp(s, 'mq "mirzaquic/purego/transport"')
 s = imp(s, '"mirzaquic/purego/congestion"')
 
-assert not re.search(r"\bquic\.", s)
+assert not re.search(r"\bquic\.[A-Z]\w*", s)
 
 write(p, s)
 
@@ -152,7 +152,7 @@ s = drop(s, "github.com/sagernet/quic-go")
 s = drop(s, "crypto/tls")
 s = drop(s, "mirzaquic/purego/congestion")
 
-assert not re.search(r"\bquic\.", s)
+assert not re.search(r"\bquic\.[A-Z]\w*", s)
 
 write(p, s)
 
