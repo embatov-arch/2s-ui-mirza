@@ -95,37 +95,48 @@ sub(p,'''tunReadable, eventCount, err := e.platformIO.wait(0, e.socketEvents)
   }
  }''')
 
-# Reuse immutable RX iovec pointers and descriptor suffixes. The kernel
-# writes the returned prefix, plus potentially the first uncompleted entry.
-# Full reinitialization remains the conservative error path; no change to
-# the recv vector size, socket, ownership, GRO parsing or packet order.
+
+# Preserve the prepared RX loop and Realm ancillary control.
 p=netbatch/'batch_linux.go'
-sub(p,'type Batch struct {','type Batch struct {\n mqRXReset int // zero means reset all descriptors')
-sub(p,'''for i := range b.rx {
-\t\tb.rxiov[i] = syscall.Iovec{Base: &b.rxbuf[i*65536], Len: 65536}
-\t\tb.rx[i] = message{Header: syscall.Msghdr{Name: &b.rxaddr[i][0], Namelen: 28, Iov: &b.rxiov[i], Iovlen: 1, Control: &b.rxctrl[i][0], Controllen: 64}}
-\t}
-\te := b.raw.Control(b.rxCall)''','''reset:=b.mqRXReset
- if reset<=0||reset>len(b.rx){reset=len(b.rx)}
- for i:=range b.rx[:reset]{
-  b.rxiov[i]=syscall.Iovec{Base:&b.rxbuf[i*65536],Len:65536}
-  b.rx[i]=message{Header:syscall.Msghdr{Name:&b.rxaddr[i][0],Namelen:28,Iov:&b.rxiov[i],Iovlen:1,Control:&b.rxctrl[i][0],Controllen:64}}
+
+sub(p,'type Batch struct {',
+    'type Batch struct {\n mqRXReset int')
+
+s=get(p)
+a=s.index('func (b *Batch) TryReceive(')
+b=s.index('\n}',a)+2
+body=s[a:b]
+
+try:
+ assert body.count('for i := range b.rx {')==1
+ assert body.count('runtime.KeepAlive(b)')==1
+ assert 'b.rx[i].Header.Controllen = 128' in body
+ assert 'b.packetInterceptor != nil' in body
+ assert 'got, errno := b.rxResult, b.rxErrno' in body
+except AssertionError:
+ print(body,flush=True)
+ raise
+
+body=body.replace(
+ 'for i := range b.rx {',
+ '''reset:=b.mqRXReset
+ if reset<=0||reset>len(b.rx)||b.packetInterceptor!=nil{
+  reset=len(b.rx)
  }
- b.mqRXReset=0 // reset everything after unexpected failure
- e:=b.raw.Control(b.rxCall)''')
-sub(p,'''got, errno := b.rxResult, b.rxErrno
-\tif errno != 0 {
-\t\treturn 0, errno
-\t}
-\truntime.KeepAlive(b)''','''got,errno:=b.rxResult,b.rxErrno
- if errno!=0{
-  // EAGAIN on the first receive cannot advance the vector.
-  if errno==syscall.EAGAIN{b.mqRXReset=1}
-  return 0,errno
+ b.mqRXReset=0
+ for i:=range b.rx[:reset]{''',1)
+
+body=body.replace(
+ 'runtime.KeepAlive(b)',
+ '''runtime.KeepAlive(b)
+ if got>uintptr(len(b.rx)){
+  return 0,errors.New("invalid recvmmsg count")
  }
- if got>uintptr(len(b.rx)){return 0,errors.New("invalid recvmmsg count")}
- b.mqRXReset=min(len(b.rx),int(got)+1)
- runtime.KeepAlive(b)''')
+ if b.packetInterceptor==nil{
+  b.mqRXReset=min(len(b.rx),int(got)+1)
+ }''',1)
+
+files[p]=s[:a]+body+s[b:]
 
 # Real Linux eventfd/epoll regression, including consume then new publication.
 p=tun/'mq_ready_poll_test.go'
