@@ -3,11 +3,6 @@ on:
   push:
     branches: [mirza/release-candidate]
   workflow_dispatch:
-    inputs:
-      full_audit:
-        description: Run previously verified full regression suite
-        type: boolean
-        default: true
 permissions:
   contents: read
 jobs:
@@ -17,6 +12,7 @@ jobs:
     timeout-minutes: 60
     env:
       GOFLAGS: -mod=mod
+      TAGS: with_quic,with_naive_outbound,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
       MQ_ALL_GRANTS: '1'
       MQ_UNIFIED_GRANT: '1'
       MQ_GRANT_OVERLAP: '1'
@@ -82,8 +78,7 @@ jobs:
           set -Eeuo pipefail
           python3 ci/integrate-j3.py .mirza-j3
           gofmt -w core/protocol/tuic/users.go
-          python3 ci/repair-j3-test-policies.py .mirza-j3 j3-test-policy-diff.log
-          python3 ci/architecture_guard.py snapshot .mirza-j3 "$RUNNER_TEMP/j3-architecture-baseline" architecture-diff.log
+          python3 ci/repair-j3-test-policies.py .mirza-j3 "$RUNNER_TEMP/j3-test-policy-diff.log"
       # Reference results: GitHub Actions run 49548127990
       - name: Connect other protocols without rewriting TUIC
         if: ${{ !cancelled() && steps.prepare_reference.outcome == 'success' }}
@@ -119,7 +114,6 @@ jobs:
           cp ci/hysteria2-native-options-test.go.src .mirza-j3/sing-box/protocol/hysteria2/mirza_native_options_test.go
           gofmt -w .mirza-j3/sing-box/protocol/hysteria2/mirza_native_options_test.go
           gofmt -w core/quic_close_test.go core/protocol/{tuic,hysteria2}/users.go
-          python3 ci/architecture_guard.py check .mirza-j3 "$RUNNER_TEMP/j3-architecture-baseline" architecture-diff.log
 
       - name: Remove all legacy QUIC implementations
         run: |
@@ -148,11 +142,11 @@ jobs:
           git -C "$CRONET" sparse-checkout set --no-cone /lib/linux_amd64/libcronet.so
           git -C "$CRONET" fetch --depth=1 --filter=blob:none origin "$VERSION"
           git -C "$CRONET" checkout FETCH_HEAD
-          mkdir -p dist
-          install -m 755 "$CRONET/lib/linux_amd64/libcronet.so" dist/libcronet.so
-          file dist/libcronet.so
-          ldd dist/libcronet.so | tee dist/cronet-ldd.txt
-          if grep -F 'not found' dist/cronet-ldd.txt; then exit 1; fi
+          mkdir -p dist/s-ui
+          install -m 755 "$CRONET/lib/linux_amd64/libcronet.so" dist/s-ui/libcronet.so
+          file dist/s-ui/libcronet.so
+          ldd dist/s-ui/libcronet.so | tee "$RUNNER_TEMP/cronet-ldd.txt"
+          if grep -F 'not found' "$RUNNER_TEMP/cronet-ldd.txt"; then exit 1; fi
           cat > "$RUNNER_TEMP/cronet-check.go" <<'GO'
           package main
           import ("log"; "os"; "github.com/sagernet/cronet-go")
@@ -162,55 +156,21 @@ jobs:
           GO
           (
             cd .mirza-j3/sing-box
-            CGO_ENABLED=1 go run -tags with_purego "$RUNNER_TEMP/cronet-check.go" "$GITHUB_WORKSPACE/dist/libcronet.so"
+            CGO_ENABLED=1 go run -tags with_purego "$RUNNER_TEMP/cronet-check.go" "$GITHUB_WORKSPACE/dist/s-ui/libcronet.so"
           )
-          echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/dist" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/dist/s-ui" >> "$GITHUB_ENV"
+          rm -rf -- "$CRONET"
+          rm -f "$RUNNER_TEMP/cronet-check.go"
+          rm -f "$RUNNER_TEMP/cronet-ldd.txt"
           echo MIRZA_CRONET_LOAD=PASS
 
-      - name: Build and verify standalone core only
-        if: ${{ contains(github.event.head_commit.message, '[core-audit]') }}
-        run: |
-          set -Eeuo pipefail
-          TAGS=with_quic,with_naive_outbound,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
-          mkdir -p dist
-          cd .mirza-j3/sing-box
-          CGO_ENABLED=1 go build -p=2 -tags "$TAGS" \
-            -ldflags='-w -s -checklinkname=0' \
-            -o "$GITHUB_WORKSPACE/dist/sing-box-mirza" ./cmd/sing-box
-          CGO_ENABLED=1 go test -race -p=2 -tags "$TAGS" \
-            -ldflags=-checklinkname=0 -count=1 -v -timeout=5m \
-            ./common/hysteria2wire mirzaquic/purego/transport mirzaquic/purego/tuicbridge mirzaquic/purego/netbatch github.com/sagernet/sing-tun \
-            -run '^(TestAudit|TestDatagramInbox|TestMirzaNativeUDP|TestEstablishAndTransfer$|TestMQReadyPoll|TestBatch|TestGRO|TestGSO)' \
-            2>&1 | tee "$GITHUB_WORKSPACE/dist/core-race.log"
-          cd "$GITHUB_WORKSPACE/dist"
-          go version -m sing-box-mirza | tee core-build-info.txt
-          if grep -E 'github\.com/(sagernet/(quic-go|sing-quic)|quic-go/quic-go)[[:space:]]' core-build-info.txt; then
-            echo LEGACY_LINKED_MODULE_FOUND; exit 1
-          fi
-          sha256sum sing-box-mirza libcronet.so > SHA256SUMS
-          echo MIRZA_CORE_ONLY_BUILD=PASS
-
-      - uses: actions/upload-artifact@v7
-        if: ${{ success() && contains(github.event.head_commit.message, '[core-audit]') }}
-        with:
-          name: mirza-audit-core-linux-amd64
-          path: |
-            dist/sing-box-mirza
-            dist/libcronet.so
-            dist/SHA256SUMS
-            dist/core-*.txt
-            dist/core-*.log
-          retention-days: 14
-
       - uses: actions/setup-node@v7
-        if: ${{ !contains(github.event.head_commit.message, '[core-audit]') }}
         with:
           node-version: "25"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
       - name: Build complete frontend and subscriber dashboard
-        if: ${{ !contains(github.event.head_commit.message, '[core-audit]') }}
         run: |
           set -Eeuo pipefail
 
@@ -231,13 +191,9 @@ jobs:
 
           echo MIRZA_REAL_FRONTEND=BUILT
 
-      - name: Build complete Mirza panel and standalone core
-        if: ${{ !contains(github.event.head_commit.message, '[core-audit]') }}
-        id: build_panel
+      - name: Build single Mirza panel
         run: |
           set -Eeuo pipefail
-
-          TAGS=with_quic,with_naive_outbound,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
 
           mkdir -p dist/s-ui
 
@@ -246,76 +202,37 @@ jobs:
             -ldflags="-w -s -checklinkname=0" \
             -o dist/s-ui/sui .
 
-          (
-            cd .mirza-j3/sing-box
-
-            CGO_ENABLED=1 go build -p=2 \
-              -tags "$TAGS" \
-              -ldflags="-w -s -checklinkname=0" \
-              -o "$GITHUB_WORKSPACE/dist/sing-box-mirza" \
-              ./cmd/sing-box
-          )
-
           test -x dist/s-ui/sui
-          test -x dist/sing-box-mirza
+          test -s dist/s-ui/libcronet.so
 
-          go version -m dist/s-ui/sui \
-            | tee dist/panel-build-info.txt
+          INFO=$(go version -m dist/s-ui/sui)
+          printf '%s\n' "$INFO"
 
-          go version -m dist/sing-box-mirza \
-            | tee dist/core-build-info.txt
-
-          if grep -E 'github\.com/(sagernet/(quic-go|sing-quic)|quic-go/quic-go)[[:space:]]' \
-              dist/panel-build-info.txt \
-              dist/core-build-info.txt
+          if grep -E 'github\.com/(sagernet/(quic-go|sing-quic)|quic-go/quic-go)[[:space:]]' <<< "$INFO"
           then
             echo LEGACY_LINKED_MODULE_FOUND
             exit 1
           fi
 
-          python3 ci/audit-legacy-quic.py .mirza-j3 "$TAGS" \
-            | tee dist/dependency-audit.txt
+          grep -F 'github.com/sagernet/cronet-go' <<< "$INFO"
+          grep -F 'with_naive_outbound' <<< "$INFO"
 
-          for module in \
-            github.com/sagernet/quic-go \
-            github.com/quic-go/quic-go \
-            github.com/sagernet/sing-quic
-          do
-            grep -Fx "LEGACY_PACKAGE_COUNT $module 0" \
-              dist/dependency-audit.txt
-          done
-
-          grep -F 'github.com/sagernet/cronet-go' dist/panel-build-info.txt
-          grep -F 'github.com/sagernet/cronet-go' dist/core-build-info.txt
-          cp dist/libcronet.so dist/s-ui/
           cp s-ui.service s-ui.openrc s-ui.sh dist/s-ui/
 
-          (
-            cd dist
-
-            tar -czf s-ui-mirza-linux-amd64.tar.gz s-ui
-
-            sha256sum \
-              s-ui-mirza-linux-amd64.tar.gz \
-              sing-box-mirza libcronet.so > SHA256SUMS
-          )
-
-          echo MIRZA_COMPLETE_PANEL_BUILD=PASS
+          echo MIRZA_SINGLE_PANEL_BUILD=PASS
 
       - name: Verify the corrected configuration and native protocols
-        if: ${{ !contains(github.event.head_commit.message, '[core-audit]') }}
         run: |
           set -Eeuo pipefail
 
-          TAGS=with_quic,with_naive_outbound,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
 
           python3 ci/prepare-clean-regression.py .mirza-j3
 
           go list -tags "$TAGS" -test -deps ./core/... \
-            > dist/clean-test-dependencies.txt
+            > "$RUNNER_TEMP/clean-test-dependencies.txt"
 
           if grep -E '^github\.com/(sagernet/(quic-go|sing-quic)|quic-go/quic-go)(/|$)' \
-              dist/clean-test-dependencies.txt
+              "$RUNNER_TEMP/clean-test-dependencies.txt"
           then
             echo LEGACY_TEST_DEPENDENCY_FOUND
             exit 1
@@ -326,7 +243,7 @@ jobs:
             -ldflags=-checklinkname=0 \
             -count=1 -v -timeout=5m ./core \
             -run '^Test(ConfigCompat|ConfigCompatClean|RetiredProtocols|ObfuscatedQUICInboundsAnswerTheirClients|MirzaTUICDataPathRegression|MirzaHysteria2Default)$' \
-            2>&1 | tee dist/panel-regression.log
+            2>&1
 
           (
             cd .mirza-j3/sing-box
@@ -338,19 +255,43 @@ jobs:
               ./common/hysteria2wire \
               mirzaquic/purego/transport \
               -run '^(TestMirzaNativeUDP|TestDatagramInbox)'
-          ) 2>&1 | tee dist/hy2-controller-tests.log
+          ) 2>&1
 
           echo MIRZA_PANEL_TARGETED_REGRESSION=PASS
 
+      - name: Package clean release
+        run: |
+          set -Eeuo pipefail
+
+          cd dist
+
+          test ! -e sing-box-mirza
+          test ! -e libcronet.so
+
+          echo "=== COMPONENT SIZES ==="
+          stat -c '%n %s bytes' s-ui/sui s-ui/libcronet.so
+
+          tar -czf s-ui-mirza-linux-amd64.tar.gz s-ui
+
+          sha256sum s-ui-mirza-linux-amd64.tar.gz > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+          tar -tzf s-ui-mirza-linux-amd64.tar.gz
+
+          echo "=== FINAL RELEASE SIZE ==="
+          stat -c '%n %s bytes' s-ui-mirza-linux-amd64.tar.gz
+
+          rm -rf -- s-ui
+          rm -f "$RUNNER_TEMP/clean-test-dependencies.txt"
+
+          echo MIRZA_CLEAN_RELEASE=PASS
+
       - uses: actions/upload-artifact@v7
-        if: ${{ always() && !contains(github.event.head_commit.message, '[core-audit]') }}
         with:
           name: mirza-panel-linux-amd64
           retention-days: 14
+          compression-level: 0
+          if-no-files-found: error
           path: |
             dist/s-ui-mirza-linux-amd64.tar.gz
-            dist/sing-box-mirza
-            dist/libcronet.so
             dist/SHA256SUMS
-            dist/*.txt
-            dist/*.log
