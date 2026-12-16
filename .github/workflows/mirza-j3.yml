@@ -103,9 +103,6 @@ jobs:
           python3 ci/integrate-port-path.py .mirza-j3
           python3 ci/integrate-auto-port-hop.py .mirza-j3
           python3 ci/integrate-local-hop.py .mirza-j3
-          python3 ci/integrate-chrome-tls.py .mirza-j3
-          python3 ci/integrate-chrome-profile.py .mirza-j3
-          python3 ci/integrate-chrome-initial.py .mirza-j3
           python3 ci/integrate-hy2-chrome.py .mirza-j3
           python3 ci/integrate-native-defaults.py .mirza-j3
           python3 ci/retire-legacy-protocols.py .mirza-j3
