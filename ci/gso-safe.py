@@ -33,7 +33,7 @@ regex(p,r'if b\.gso && \(errno == syscall\.EINVAL \|\| errno == syscall\.EIO \|\
 # accounting. A failed aggregate is retried as individual TUN frames only
 # until the end of that aggregate; the next compatible run can use USO again.
 p=tun/'stack_go_io_linux.go'
-sub(p,'var segments [goPacketBatchSize + 1][]byte','var segments [goPacketBatchSize + 1][]byte\n scalarUntil:=0')
+sub(p,'var segments [goGSOMaxSegments + 1][]byte','var segments [goGSOMaxSegments + 1][]byte\n scalarUntil:=0')
 sub(p,'if o.device.vnetHeader && !o.device.udpTransmitDisabled.Load() {','if index>=scalarUntil && o.device.vnetHeader && !o.device.udpTransmitDisabled.Load() {')
 regex(p,r'case unix\.EINVAL, unix\.EIO, unix\.EOPNOTSUPP:\s*if o\.device\.udpTransmitDisabled\.CompareAndSwap\(false, true\) \{',lambda m:'''case unix.EINVAL, unix.EIO, unix.EOPNOTSUPP, unix.EMSGSIZE:
  scalarUntil=end
