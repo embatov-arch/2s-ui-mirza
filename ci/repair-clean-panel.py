@@ -31,29 +31,8 @@ s=replace(
  }'''
 )
 
-pattern=(
-    r'(if e := checkNativeOptions'
-    r'\(o\.QUICOptions, o\.BBRProfile\); e != nil \{'
-    r'\s*return nil, e\s*\})'
-)
-
-s,n=re.subn(
-    pattern,
-    r'\1'+'''
- if o.BBRProfile == "conservative" ||
-    o.BBRProfile == "aggressive" {
-  if o.Logger != nil {
-   o.Logger.Warn("Legacy BBR profile ", o.BBRProfile,
-    " replaced by Mirza BBRv2 adaptive policy")
-  }
-  o.BBRProfile = "standard"
- }
-''',
-    s
-)
-
-assert n==2,n
-
+# Accepted legacy profile names select the same adaptive controller.
+# No controller consumes the old profile field after validation.
 p.write_text(s)
 sp.check_call(["gofmt","-w",str(p)])
 

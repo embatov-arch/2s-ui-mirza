@@ -513,7 +513,6 @@ export default {
       obfsType: "Obfuscation",
       minPacketSize: "Min packet size",
       maxPacketSize: "Max packet size",
-      bbrProfile: "BBR profile",
       disableChromeParrot: "Disable Chrome QUIC parroting",
       hopIntervalMax: "Max hop interval",
       hopBothRequired: "Set both hop intervals or neither: a max on its own is refused when the client dials.",

@@ -11,6 +11,7 @@ import (
 	stdtls "crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -91,6 +92,16 @@ func TestMirzaNativeHTTPTunnelInterop(t *testing.T) {
 				t.Fatal(e)
 			}
 			defer sock.Close()
+			testStream := HTTP3StreamFunc
+			if !tc.nativeServer {
+				testStream = func(ctx context.Context, w http.ResponseWriter) (DatagramStream, bool) {
+					streamer, ok := w.(oldh3.HTTPStreamer)
+					if !ok {
+						return nil, false
+					}
+					return referenceDatagramStream{streamer.HTTPStream()}, true
+				}
+			}
 			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				protocol := r.Proto
 				if v := r.Header.Get(":protocol"); v != "" {
@@ -116,7 +127,7 @@ func TestMirzaNativeHTTPTunnelInterop(t *testing.T) {
 					w.Header().Set("Capsule-Protocol", "?1")
 					w.WriteHeader(200)
 					w.(http.Flusher).Flush()
-					stream, ok := HTTP3StreamFunc(r.Context(), w)
+					stream, ok := testStream(r.Context(), w)
 					if !ok {
 						return
 					}
@@ -147,7 +158,7 @@ func TestMirzaNativeHTTPTunnelInterop(t *testing.T) {
 					w.Header().Set("Capsule-Protocol", "?1")
 					w.WriteHeader(200)
 					w.(http.Flusher).Flush()
-					stream, ok := HTTP3StreamFunc(r.Context(), w)
+					stream, ok := testStream(r.Context(), w)
 					if !ok {
 						return
 					}
@@ -182,7 +193,7 @@ func TestMirzaNativeHTTPTunnelInterop(t *testing.T) {
 				}
 			})
 			if tc.nativeServer {
-				cfg, e := mirzaTunnelSettings(&masqueTestTLS{tc: serverTLS}, option.QUICOptions{}, true)
+				cfg, e := mirzaTunnelSettings(ctx, &masqueTestTLS{tc: serverTLS}, option.QUICOptions{}, true)
 				if e != nil {
 					t.Fatal(e)
 				}
@@ -211,14 +222,13 @@ func TestMirzaNativeHTTPTunnelInterop(t *testing.T) {
 					}
 				}()
 			}
-			if tc.nativeClient {
-				t.Setenv("MQ_HTTP_TUNNEL_NATIVE_CLIENT", "1")
-			} else {
-				t.Setenv("MQ_HTTP_TUNNEL_NATIVE_CLIENT", "0")
+			if !tc.nativeClient {
+				testReferenceConnect(t, ctx, sock.LocalAddr().String(), clientTLS)
+				return
 			}
 			d := &masqueCountingDialer{Dialer: N.SystemDialer}
 			var idle atomic.Bool
-			client, e := newHTTP3Client(ClientOptions{RawDialer: d, TLSConfig: &masqueTestTLS{tc: clientTLS}, Server: M.SocksaddrFromNet(sock.LocalAddr())}, "Basic dTpw", &idle)
+			client, e := NewHTTP3Client(ClientOptions{RawDialer: d, TLSConfig: &masqueTestTLS{tc: clientTLS}, Server: M.SocksaddrFromNet(sock.LocalAddr())}, "Basic dTpw", &idle)
 			if e != nil {
 				t.Fatal(e)
 			}
@@ -323,4 +333,75 @@ func TestMirzaTunnelRejectsUnsupportedInitialSize(t *testing.T) {
 	if e := validateMirzaTunnelOptions(option.QUICOptions{InitialPacketSize: 1280}); e == nil {
 		t.Fatal("custom initial_packet_size silently discarded")
 	}
+}
+
+// A reference peer exists only in this test. Production has a single client.
+func testReferenceConnect(t *testing.T, ctx context.Context, addr string, cfg *stdtls.Config) {
+	t.Helper()
+	conn, err := oldQUIC.DialAddr(ctx, addr, cfg, &oldQUIC.Config{EnableDatagrams: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseWithError(0, "")
+	tr := &oldh3.Transport{EnableDatagrams: true}
+	defer tr.Close()
+	c := tr.NewClientConn(conn)
+	select {
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	case <-c.ReceivedSettings():
+	}
+	if !c.Settings().EnableDatagrams || !c.Settings().EnableExtendedConnect {
+		t.Fatal("missing CONNECT or DATAGRAM")
+	}
+	s, err := c.OpenRequestStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	req, err := http.NewRequestWithContext(ctx, http.MethodConnect, "https://"+addr+"/masque?x=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Proto = "connect-ip"
+	req.Header.Set("Authorization", "Basic dTpw")
+	req.Header.Set("Capsule-Protocol", "?1")
+	if err = s.SendRequestHeader(req); err != nil {
+		t.Fatal(err)
+	}
+	res, err := s.ReadResponse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatal(res.Status)
+	}
+	want := []byte{0, 7, 8, 9}
+	if err = s.SendDatagram(want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ReceiveDatagram(ctx)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatal(got, err)
+	}
+	if _, err = s.Write([]byte("capsules")); err != nil {
+		t.Fatal(err)
+	}
+	b := make([]byte, 8)
+	if _, err = io.ReadFull(s, b); err != nil || string(b) != "capsules" {
+		t.Fatal(b, err)
+	}
+}
+
+// Adapt the reference server's MTU error to the capsule fallback contract.
+type referenceDatagramStream struct{ *oldh3.Stream }
+
+func (s referenceDatagramStream) SendDatagram(b []byte) error {
+	err := s.Stream.SendDatagram(b)
+	var size *oldQUIC.DatagramTooLargeError
+	if errors.As(err, &size) {
+		return &DatagramTooLargeError{MaxPayloadSize: int(size.MaxDatagramPayloadSize) - VarintLen(uint64(s.StreamID()/4))}
+	}
+	return err
 }

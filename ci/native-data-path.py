@@ -61,7 +61,24 @@ writer=root/'modules/mirzaquic-purego/tuicbridge/writer_linux.go'
 peer=root/'sing-box/common/mirzaquic/native_peer_linux.go'
 assert not re.search(r'\b(?:rawParts|rawIndex|WriteRawParts)\b',writer.read_text()),writer
 assert not re.search(r'func\s*\([^)]*\*NativePeer\)\s*SendDatagramParts\(',peer.read_text()),peer
-# Format changed files before removing helpers. No new Go files are created.
+# The J3 benchmark injects calls into the engine, but production provides
+# only empty hooks. Remove those exact calls and their two trace-only blocks
+# so the standalone module no longer needs the patched sing dependency.
+engine=root/'modules/mirzaquic-purego'
+for rel, expected in [('transport/send_linux.go',7), ('transport/session_linux.go',1),
+                      ('tuicbridge/owned_linux.go',1)]:
+    p=engine/rel
+    t=files.get(p,p.read_text())
+    t,n=re.subn(r'(?m)^\s*mqtrace\.(?:Tuic|Mark)\(mqtrace\.\w+, [^\n]+\)\n','',t)
+    assert n==expected,(p,n)
+    t=t.replace('\t"github.com/sagernet/sing/common/mqtrace"\n','')
+    if rel=='transport/send_linux.go':
+        empty='\t\tif parts != nil {\n\t\t} else {\n\t\t}\n'
+        loop='\tfor i := 0; i < out.Accepted; i++ {\n'+empty+'\t}\n'
+        assert t.count(loop)==1 and t.count(empty)==2,p
+        t=t.replace(loop,'').replace(empty,'')
+    assert 'mqtrace' not in t,p
+    files[p]=t
 for p,t in files.items():p.write_text(t)
 if files:subprocess.check_call(['gofmt','-w',*map(str,sorted(files))])
 for p in helpers:p.unlink()

@@ -71,18 +71,16 @@ rep(p,'complete := c.Completed()','''if errors.Is(err,syscall.EMSGSIZE)&&c.fragm
 # The raw writer should not make a local datagram send failure fatal to QUIC.
 # Preserve the actual error for its caller; never mark rejected data as sent.
 p=M/'tuicbridge/writer_linux.go'
-# Existing isolated error branches recognize EMSGSIZE. Extend them only to
-# real transient local UDP errors, not arbitrary protocol errors.
-# Only the original scalar raw API and packet cursor remain. Preserve the
-# caller's actual local error without making it a QUIC connection error.
-section(p,'if w.raw != nil {','out, err := w.scratch.Send',lambda s:sub(s,'if e != nil && !errors.Is(e, syscall.EAGAIN) {\n\t\t\tw.finishLocked(e)\n\t\t\treturn false, out, e','if e != nil && !errors.Is(e, syscall.EAGAIN) {\n w.finishLocked(e)\n if errors.Is(e,syscall.EMSGSIZE)||errors.Is(e,syscall.ENOBUFS)||errors.Is(e,syscall.ECONNREFUSED){return false,out,nil}\n return false,out,e'))
-s=get(p);n=s.count('errors.Is(err, syscall.EMSGSIZE)');assert n>=1,(p,n)
-F[p]=s.replace('errors.Is(err, syscall.EMSGSIZE)','(errors.Is(err,syscall.EMSGSIZE)||errors.Is(err,syscall.ENOBUFS)||errors.Is(err,syscall.ECONNREFUSED))')
+# Both borrowed and owned sends use the same local error classification.
+rep(p,'errors.Is(e, syscall.EMSGSIZE)', 'localDatagramError(e)')
+rep(p,'errors.Is(err, syscall.EMSGSIZE)', 'localDatagramError(err)')
+F[p]+='''
+func localDatagramError(err error) bool {
+ return errors.Is(err,syscall.EMSGSIZE) || errors.Is(err,syscall.ENOBUFS) || errors.Is(err,syscall.ECONNREFUSED)
+}
+'''
 p=M/'tuicbridge/owned_linux.go'
-# Unreliable UDP may be lost, but its local send error must not kill TCP streams.
-# The prior accepted prefix remains committed and only the failing datagram
-# can be retired by the existing cursor/discard path.
-rx(p,r'errors\.Is\(err, syscall\.EMSGSIZE\)\) \{\n\s*discard =',lambda m:'(errors.Is(err,syscall.EMSGSIZE)||errors.Is(err,syscall.ENOBUFS)||errors.Is(err,syscall.ECONNREFUSED))) {\n discard =')
+rep(p,'errors.Is(err, syscall.EMSGSIZE)', 'localDatagramError(err)')
 # Real prepared V6 already has KeepSessionFromContext in HY2. The remaining
 # bug is the imported shared pool: connectSingle derives its shared dial from
 # the first request. For native QUIC, retain context values, but let existing
@@ -154,6 +152,115 @@ def h3close(s):
  return s
 section(p,start,end,h3close)
 # Focused real-planner/owner and pool regression tests.
+# 1-RTT STREAM may share a datagram with the final handshake packet or
+# arrive before HANDSHAKE_DONE. Never expose data before session acceptance.
+p=T/'establish_linux.go'
+rep(p,'type establishing struct {','''type establishing struct {
+ pendingStreams []wire.Frame
+ pendingBytes int''')
+rep(p,'''// The first standalone version expects the peer not to send application
+	// frames before HANDSHAKE_DONE. Full early application delivery is pending.''','''if sp==recovery.Application && f.IsStream() && h.s.driver.Done() {
+  return h.deferStream(f)
+ }''')
+rep(p,'fatal = h.receivePacket(p, now)','''fatal = h.receivePacket(p, now)
+ if fatal==nil && h.q!=nil {fatal=h.deliverStreams()}''')
+F[p]+='''
+// Copy only authenticated 1-RTT data that outlives the borrowed receive
+// buffer. Bound both payload and metadata until confirmation. No 0-RTT.
+func (h *establishing) deferStream(f wire.Frame) error {
+ if len(h.pendingStreams)>=128 || len(f.Data)>(64<<10)-h.pendingBytes {return ErrProtocol}
+ f.Data=bytes.Clone(f.Data)
+ h.pendingBytes+=len(f.Data)
+ h.pendingStreams=append(h.pendingStreams,f)
+ return nil
+}
+func (h *establishing) deliverStreams() error {
+ frames:=h.pendingStreams
+ h.pendingStreams=nil
+ h.pendingBytes=0
+ for _,f:=range frames {
+  if err:=h.q.Handle(recovery.Application,f); err!=nil {return err}
+ }
+ return nil
+}
+'''
+p=T/'server_linux.go'
+rep(p,'''return connected(h.info(), &SharedSession{l: l, m: m})
+		}
+		return nil''','''if err:=connected(h.info(), &SharedSession{l:l,m:m});err!=nil{return err}
+ }
+ return h.deliverStreams()''')
+rep(p,'m.q.cb = cb\n\treturn nil','m.q.cb = cb\n return h.deliverStreams()')
+add(T/'pending_stream_test.go','''//go:build linux && (amd64 || arm64)
+
+package transport
+
+import ("testing";"mirzaquic/purego/wire")
+func TestMirzaPendingStream(t *testing.T) {
+ var received string
+ _,s,_:=makeSessionPair(t,SessionCallbacks{},SessionCallbacks{Data:func(_ uint64,b []byte){received+=string(b)}},0)
+ h:=establishing{}
+ b:=[]byte("h3")
+ if err:=h.deferStream(wire.Frame{Type:10,StreamID:2,Data:b});err!=nil{t.Fatal(err)}
+ b[0]=0
+ if received!=""{t.Fatal("data before acceptance")}
+ h.q=s.q
+ for i:=0;i<2;i++ {if err:=h.deliverStreams();err!=nil{t.Fatal(err)}}
+ if received!="h3" || h.pendingStreams!=nil || h.pendingBytes!=0 {t.Fatal(received)}
+ if h.deferStream(wire.Frame{Type:10,Data:make([]byte,65537)})==nil{t.Fatal("payload cap")}
+ for i:=0;i<128;i++ {if err:=h.deferStream(wire.Frame{Type:8});err!=nil{t.Fatal(err)}}
+ if h.deferStream(wire.Frame{Type:8})==nil{t.Fatal("descriptor cap")}
+}
+''')
+# HTTP/3 servers may stop the request direction as soon as they have the
+# full request. The response direction remains independently readable.
+p=H/'roundtrip_linux.go'
+imp(p,'mirzaquic/purego/stream')
+rep(p,'s.CloseWrite()', 'finishRequestWrite(s)',2)
+F[p]+='''
+// Only FIN after a complete upload can race a peer STOP_SENDING.
+// Keep header/body write failures and all response errors visible.
+func finishRequestWrite(s *mirzaquic.StreamConn) error {
+ err:=s.CloseWrite()
+ if errors.Is(err,stream.ErrClosed) {return nil}
+ return err
+}
+'''
+# The certificate reload callback can return the original TCP config without ALPN.
+p=C/'protocol/tuic/mirza_native_server.go'
+rep(p,'''tc = tc.Clone()
+	tc.MinVersion = tls.VersionTLS13
+	if len(tc.NextProtos) == 0 {
+		tc.NextProtos = []string{"h3"}
+	}''','tc = mirzaServerTLS(tc)')
+F[p]+='''
+func mirzaServerTLS(tc *tls.Config) *tls.Config {
+ alpn:=tc.NextProtos
+ if len(alpn)==0 {alpn=[]string{"h3"}}
+ return transport.ApplicationTLS(tc,alpn)
+}
+'''
+add(C/'protocol/tuic/mirza_server_tls_test.go','''//go:build with_mirzaquic_purego && linux && (amd64 || arm64)
+
+package tuic
+
+import ("crypto/tls";"testing")
+
+func TestMirzaTUICServerALPN(t *testing.T) {
+ for _,configured:=range []string{"","custom"} {
+  base:=&tls.Config{}
+  if configured!="" {base.NextProtos=[]string{configured}}
+  current:=&tls.Config{ServerName:"reloaded.example"}
+  base.GetConfigForClient=func(*tls.ClientHelloInfo)(*tls.Config,error){return current,nil}
+  cfg:=mirzaServerTLS(base)
+  selected,err:=cfg.GetConfigForClient(&tls.ClientHelloInfo{})
+  if err!=nil {t.Fatal(err)}
+  want:=configured
+  if want=="" {want="h3"}
+  if selected.ServerName!=current.ServerName || selected.MinVersion!=tls.VersionTLS13 || len(selected.NextProtos)!=1 || selected.NextProtos[0]!=want || current.NextProtos!=nil {t.Fatal("ALPN or certificate selection lost",want)}
+ }
+}
+''')
 add(B/'common_recovery_v7_test.go','''//go:build linux && (amd64 || arm64)
 package netbatch
 import("net";"syscall";"testing")

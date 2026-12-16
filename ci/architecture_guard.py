@@ -19,6 +19,7 @@ roots = {
 # Changes to BBR, pacing, ACK/loss, stream storage, direct grants, the TUIC
 # owned ring, TUIC packetization, and existing StreamConn are NOT allowed.
 engine_changes = {
+    'engine/tuicbridge/writer_linux.go': 'reject oversized raw datagrams without closing the session',
     'engine/handshake/tls.go': 'optional TLS event adapter for upstream Chrome QUIC ClientHello; existing default Go TLS',
     'engine/go.mod': 'pin upstream Chrome TLS library only',
     'engine/transport/establish_linux.go': 'optional initial size, keepalive, port migration and client-only Chrome TLS/transport settings',
@@ -36,7 +37,6 @@ engine_changes = {
     'engine/transport/server_linux.go': 'optional socket obfuscation setup',
     'engine/transport/client_linux.go': 'optional socket obfuscation, owner byte counters, port-hop registration and explicit single-client Chrome CID routing',
     'engine/netbatch/batch_linux.go': 'optional XPlus/Salamander codec, syscall byte accounting and one-batch socket selection',
-    'engine/tuicbridge/writer_linux.go': 'raw borrowed DATAGRAM parts extension',
 }
 new_files = {
     'engine/handshake/chrome_client_hello.go',
@@ -57,7 +57,6 @@ new_files = {
     'engine/netbatch/byte_counters_test.go',
     'engine/transport/application_settings_linux.go',
     'engine/transport/application_settings_test.go',
-    'engine/tuicbridge/raw_parts_test.go',
     'shared/core/native_peer_linux.go', 'shared/core/native_listener_linux.go',
     'shared/core/h3/h3_linux.go', 'shared/core/h3/h3_test.go',
     'shared/core/h3/native_settings_linux.go', 'shared/core/h3/native_server_linux.go',

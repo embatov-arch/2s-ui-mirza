@@ -24,6 +24,7 @@ import (
 	"net/http/httptrace"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -42,17 +43,28 @@ func (d *measurementCountingDialer) DialContext(ctx context.Context, network str
 	}
 	return sBufio.NewCounterConn(c, []N.CountFunc{func(n int64) { d.read.Add(n) }}, []N.CountFunc{func(n int64) { d.write.Add(n) }}), nil
 }
-func measurementCertificate(t *testing.T) *tls.Config {
-	t.Helper()
+
+// x509 caches system roots per process, including across go test -count runs.
+var measurementIdentity = sync.OnceValues(func() (tls.Certificate, error) {
 	key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if e != nil {
-		t.Fatal(e)
+		return tls.Certificate{}, e
 	}
 	cert := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "measurement.test"}, DNSNames: []string{"measurement.test"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, IsCA: true, BasicConstraintsValid: true}
 	der, e := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
 	if e != nil {
+		return tls.Certificate{}, e
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, nil
+})
+
+func measurementCertificate(t *testing.T) *tls.Config {
+	t.Helper()
+	identity, e := measurementIdentity()
+	if e != nil {
 		t.Fatal(e)
 	}
+	der := identity.Certificate[0]
 	// This package's isolated CI process has no earlier TLS connections. Use
 	// real certificate verification with a test root, never InsecureSkipVerify.
 	dir := t.TempDir()
@@ -62,7 +74,7 @@ func measurementCertificate(t *testing.T) *tls.Config {
 	}
 	t.Setenv("SSL_CERT_FILE", path)
 	t.Setenv("SSL_CERT_DIR", dir)
-	return &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}, NextProtos: []string{"h3"}, MinVersion: tls.VersionTLS13}
+	return &tls.Config{Certificates: []tls.Certificate{identity}, NextProtos: []string{"h3"}, MinVersion: tls.VersionTLS13}
 }
 func TestMirzaNativeNetworkQuality(t *testing.T) {
 	t.Setenv("MQ_NETWORKQUALITY_NATIVE", "1")

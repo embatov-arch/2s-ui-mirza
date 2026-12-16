@@ -39,7 +39,7 @@ import Headers from '../out/Headers.vue'
 const props = defineProps<{ data: any; direction?: string }>()
 
 const inbCngs = [
-  { title: 'BBRv2', value: 'bbr' },
+  { title: 'Mirza BBRv2', value: 'bbr' },
   { title: 'Cubic', value: 'cubic' },
   { title: 'New Reno', value: 'reno' },
 ]

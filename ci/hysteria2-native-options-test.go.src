@@ -26,7 +26,7 @@ func TestMirzaHysteria2NativeOptions(t *testing.T) {
         {name:"below-minimum",q:qtls.QUICOptions{InitialPacketSize:1199},wantErr:true},
         {name:"above-path",q:qtls.QUICOptions{InitialPacketSize:1453},wantErr:true},
         {name:"above-obfs-path",q:qtls.QUICOptions{InitialPacketSize:1445},obfs:true,wantErr:true},
-        {name:"above-fixed-path",q:qtls.QUICOptions{InitialPacketSize:1232,DisablePathMTUDiscovery:true},wantErr:true},
+        {name:"fixed-custom",q:qtls.QUICOptions{InitialPacketSize:1232,DisablePathMTUDiscovery:true}},
     } {
         t.Run(tc.name,func(t *testing.T){
             e:=checkNativeOptions(tc.q, "standard")
@@ -36,6 +36,7 @@ func TestMirzaHysteria2NativeOptions(t *testing.T) {
             cfg,e:=nativeSettings(&tls.Config{},tc.q,time.Second,tc.obfs,false)
             if tc.wantErr { if e==nil { t.Fatal("invalid options accepted") };return }
             if e!=nil { t.Fatal(e) }
+            if tc.q.DisablePathMTUDiscovery && (!cfg.DisablePathMTUDiscovery || cfg.MTU!=tc.q.InitialPacketSize) { t.Fatalf("fixed MTU lost: %d",cfg.MTU) }
             if cfg.KeepAlive!=tc.q.KeepAlivePeriod || cfg.InitialPacketSize!=tc.q.InitialPacketSize { t.Fatalf("settings lost: keepalive=%v initial=%d",cfg.KeepAlive,cfg.InitialPacketSize) }
         })
     }

@@ -293,9 +293,7 @@ func naiveOut(out *map[string]interface{}, inbound map[string]interface{}) {
 	if quic_congestion_control, ok := inbound["quic_congestion_control"].(string); ok && quic_congestion_control != "" {
 		(*out)["quic"] = true
 		switch quic_congestion_control {
-		case "bbr_standard":
-			(*out)["quic_congestion_control"] = "bbr"
-		case "bbr2_variant":
+		case "bbr", "bbr_standard", "bbr2_variant":
 			(*out)["quic_congestion_control"] = "bbr2"
 		default:
 			(*out)["quic_congestion_control"] = quic_congestion_control

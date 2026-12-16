@@ -32,6 +32,18 @@ edit(out,'\tvar trustedRootCertificates string',''' if options.QUIC {
  var trustedRootCertificates string''')
 # Explicit false also makes accidental future QUIC fallback impossible.
 edit(out,'QUIC:                     options.QUIC,','QUIC:                     false,')
+# Cronet handles TCP only. Keep option validation without configuring
+# a second QUIC congestion controller on the disabled path.
+start=f[out].index('var quicCongestionControl cronet.QUICCongestionControl')
+end=f[out].index('client, err := cronet.NewNaiveClient(',start)
+edit(out,f[out][start:end],"""switch options.QUICCongestionControl {
+ case "", "bbr", "bbr2", "cubic", "reno":
+ default:
+  return nil, E.New("unknown quic congestion control: ", options.QUICCongestionControl)
+ }
+ """)
+edit(out,'QUICCongestionControl:    quicCongestionControl,','')
+edit(out,'QUICSessionReceiveWindow: options.QUICSessionReceiveWindow.Value(),','')
 edit(out,'\terr := h.client.Start()',''' if h.native!=nil{scope.Add(h.native.pool.Close);h.logger.Info("MIRZA_NAIVE_QUIC_OUTBOUND=OK");return nil}
  err := h.client.Start()''')
 edit(out,'func (h *Outbound) InterfaceUpdated(ctx context.Context) {\n\th.client.CloseAllConnections()','func (h *Outbound) InterfaceUpdated(ctx context.Context) {\n if h.native!=nil{h.native.pool.Reset();return}\n h.client.CloseAllConnections()')

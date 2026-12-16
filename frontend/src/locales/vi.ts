@@ -507,7 +507,6 @@ export default {
       obfsType: "Kiểu làm rối",
       minPacketSize: "Kích thước gói tối thiểu",
       maxPacketSize: "Kích thước gói tối đa",
-      bbrProfile: "Hồ sơ BBR",
       disableChromeParrot: "Tắt bắt chước QUIC của Chrome",
       hopIntervalMax: "Khoảng nhảy tối đa",
       hopBothRequired: "Phải đặt cả hai khoảng nhảy; chỉ đặt giá trị tối đa sẽ bị từ chối khi client kết nối.",

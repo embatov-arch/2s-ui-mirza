@@ -508,7 +508,6 @@ export default {
       obfsType: "Тип обфускации",
       minPacketSize: "Мин. размер пакета",
       maxPacketSize: "Макс. размер пакета",
-      bbrProfile: "Профиль BBR",
       disableChromeParrot: "Отключить имитацию QUIC Chrome",
       hopIntervalMax: "Макс. интервал перехода",
       hopBothRequired: "Задайте оба интервала перехода: только максимум клиент отклонит при подключении.",

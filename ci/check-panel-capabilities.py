@@ -18,4 +18,12 @@ assert not any(v in s for v in ("value: 'bbr2'", "value: 'bbr_standard'", "value
 s=(root/'components/forms/out/protocols/Tuic.vue').read_text()
 assert '<option value="quic">' not in s
 assert 'v-if="zeroRtt" v-model="zeroRtt"' in s
+for path in (root/'locales').glob('*.ts'):
+ assert 'bbrProfile:' not in path.read_text(),path
+for direction in ('in','out/protocols'):
+ for name in ('Tuic','Naive'):
+  path=root/'components/forms'/direction/(name+'.vue')
+  source=path.read_text()
+  assert 'Mirza BBRv2' in source,path
+  assert not re.search(r"title: 'BBR(?:v1)?'",source),path
 print('MIRZA_PANEL_CAPABILITIES=PASS')

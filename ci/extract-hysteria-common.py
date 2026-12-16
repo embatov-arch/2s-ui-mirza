@@ -236,7 +236,7 @@ for directory in (panel / "core", core, quic):
 
 sp.check_call([
     "gofmt", "-w",
-    *map(str, changed)
+    *map(str, dict.fromkeys(changed))
 ])
 
 shutil.rmtree(old)

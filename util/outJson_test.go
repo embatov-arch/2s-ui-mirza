@@ -679,3 +679,13 @@ func TestStripNaiveTlsLeavesOtherTypes(t *testing.T) {
 	}
 	StripNaiveTls(map[string]interface{}{"type": "naive"}) // no tls: no panic
 }
+
+func TestMirzaNaiveCongestionExport(t *testing.T) {
+	for input, want := range map[string]string{"bbr": "bbr2", "bbr_standard": "bbr2", "bbr2_variant": "bbr2", "cubic": "cubic", "reno": "reno"} {
+		out := map[string]interface{}{}
+		naiveOut(&out, map[string]interface{}{"quic_congestion_control": input})
+		if out["quic"] != true || out["quic_congestion_control"] != want {
+			t.Errorf("%s: %v", input, out)
+		}
+	}
+}

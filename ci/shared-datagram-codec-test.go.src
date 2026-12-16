@@ -5,6 +5,8 @@ package tuicbridge
 import (
  "bytes"
  "encoding/binary"
+ "fmt"
+ "syscall"
  "testing"
  "mirzaquic/purego/tuicwire"
 )
@@ -41,4 +43,13 @@ func TestAuditSharedDatagramCodec(t *testing.T){
  got,e:=packetHeader(h[:0],p,1,0,p.Address,len(p.Payload));if e!=nil{t.Fatal(e)}
  old,e:=tuicwire.Header(want[:0],7,9,1,0,p.Address,len(p.Payload))
  if e!=nil||!bytes.Equal(got,old){t.Fatal("TUIC wire changed",e)}
+}
+
+func TestMirzaLocalDatagramError(t *testing.T) {
+ for _,e:=range []error{syscall.EMSGSIZE,syscall.ENOBUFS,syscall.ECONNREFUSED}{
+  if !localDatagramError(fmt.Errorf("UDP: %w",e)){t.Fatal(e)}
+ }
+ for _,e:=range []error{nil,syscall.EAGAIN,syscall.EBADF}{
+  if localDatagramError(e){t.Fatal(e)}
+ }
 }

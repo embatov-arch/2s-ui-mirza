@@ -135,7 +135,6 @@ func TestMirzaNativeHTTP3RoundTrip(t *testing.T) {
 				}()
 			}
 			d := &nativeH3CountingDialer{Dialer: N.SystemDialer}
-			t.Setenv("MQ_HTTP3_NATIVE", "1")
 			tr := newHTTP3RoundTripper(d, &nativeH3TestTLS{tc: clientTLS}, option.QUICOptions{})
 			defer tr.Close()
 			uri := "https://" + socket.LocalAddr().String() + "/echo?v=1"
@@ -143,7 +142,7 @@ func TestMirzaNativeHTTP3RoundTrip(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			if _, e = tr.RoundTripOpt(r, oldh3.RoundTripOpt{OnlyCachedConn: true}); !errors.Is(e, oldh3.ErrNoCachedConn) {
+			if _, e = tr.RoundTripOpt(r, h3RoundTripOpt{OnlyCachedConn: true}); !errors.Is(e, errH3NoCachedConn) {
 				t.Fatal("cache-only request started a dial", e)
 			}
 			for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodGet} {

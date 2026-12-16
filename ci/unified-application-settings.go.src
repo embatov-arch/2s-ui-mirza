@@ -29,10 +29,10 @@ type ApplicationOptions struct {
 	ObfsOverhead                                                         int
 }
 
-// Clone both the initial TLS configuration and the configuration returned by
+// ApplicationTLS clones both the initial TLS configuration and the configuration returned by
 // its certificate callback. Preserve certificate selection, reload, and TLS
 // verification. Never mutate the shared TCP/ACME configuration.
-func applicationTLS(base *tls.Config, alpn []string) *tls.Config {
+func ApplicationTLS(base *tls.Config, alpn []string) *tls.Config {
 	apply := func(c *tls.Config) *tls.Config {
 		c = c.Clone()
 		c.MinVersion = tls.VersionTLS13
@@ -87,7 +87,7 @@ func NewApplicationSettings(o ApplicationOptions) (EstablishSettings, error) {
 	if mtu < 1200 {
 		return EstablishSettings{}, errors.New("invalid native QUIC MTU")
 	}
-	cfg := EstablishSettings{TLS: applicationTLS(o.TLS, o.ALPN), Congestion: congestion.Settings{Algorithm: o.Algorithm, Payload: uint64(mtu), RTT: 100 * time.Millisecond, Random: rand.Uint32N}, InitialRTT: 100 * time.Millisecond, Timeout: o.Timeout, MTU: mtu, AckRanges: 128, CryptoWindow: 65536, CryptoBudget: stream.NewBudget(1 << 20), TXBudget: stream.NewBudget(o.MemoryBudget), RXBudget: stream.NewBudget(o.MemoryBudget), GSO: true, GRO: true}
+	cfg := EstablishSettings{TLS: ApplicationTLS(o.TLS, o.ALPN), Congestion: congestion.Settings{Algorithm: o.Algorithm, Payload: uint64(mtu), RTT: 100 * time.Millisecond, Random: rand.Uint32N}, InitialRTT: 100 * time.Millisecond, Timeout: o.Timeout, MTU: mtu, AckRanges: 128, CryptoWindow: 65536, CryptoBudget: stream.NewBudget(1 << 20), TXBudget: stream.NewBudget(o.MemoryBudget), RXBudget: stream.NewBudget(o.MemoryBudget), GSO: true, GRO: true}
 	var dg uint64
 	if o.Datagram {
 		dg = 65535

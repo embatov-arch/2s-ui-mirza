@@ -15,6 +15,7 @@ import (
 
 	"github.com/quic-go/qpack"
 	"github.com/sagernet/sing-box/common/mirzaquic"
+	"github.com/sagernet/sing/common/buf"
 	"mirzaquic/purego/wire"
 )
 
@@ -263,27 +264,40 @@ func (t *Tunnel) SendDatagram(b []byte) error {
 	if !c.peerDatagrams || !c.tunnelDatagrams {
 		return ErrDatagramsUnsupported
 	}
-	var header [8]byte
-	h, e := wire.AppendVarint(header[:0], t.id/4)
-	if e != nil {
-		return e
-	}
 	mtu, e := c.Peer.MaxDatagram()
 	if e != nil {
 		return e
 	}
-	if mtu == 0 {
-		return ErrDatagramsUnsupported
+	frame, e := tunnelDatagram(t.id, b, mtu)
+	if e != nil {
+		return e
 	}
-	if len(b) > mtu-len(h) {
-		return &DatagramTooLarge{MaxPayload: max(0, mtu-len(h))}
-	}
-	e = c.Peer.SendDatagramParts([][]byte{h}, [][]byte{b})
+	// The synchronous writer releases its borrow before returning.
+	defer frame.Release()
+	e = c.Peer.SendDatagram(frame.Bytes())
 	if errors.Is(e, syscall.EMSGSIZE) {
 		mtu, _ = c.Peer.MaxDatagram()
-		return &DatagramTooLarge{MaxPayload: max(0, mtu-len(h))}
+		return &DatagramTooLarge{MaxPayload: max(0, mtu-(frame.Len()-len(b)))}
 	}
 	return e
+}
+
+func tunnelDatagram(id uint64, b []byte, mtu int) (*buf.Buffer, error) {
+	var header [8]byte
+	h, e := wire.AppendVarint(header[:0], id/4)
+	if e != nil {
+		return nil, e
+	}
+	if mtu == 0 {
+		return nil, ErrDatagramsUnsupported
+	}
+	if len(b) > mtu-len(h) {
+		return nil, &DatagramTooLarge{MaxPayload: max(0, mtu-len(h))}
+	}
+	frame := buf.NewSize(len(h) + len(b))
+	copy(frame.Extend(len(h)), h)
+	copy(frame.Extend(len(b)), b)
+	return frame, nil
 }
 func (t *Tunnel) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 	c := t.control

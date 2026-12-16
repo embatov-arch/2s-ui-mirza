@@ -11,7 +11,7 @@
     </Field>
     <Field v-if="data.quic" :label="$t('types.naive.quicCongestion') + ' (Mirza QUIC)'" :mb="0">
       <Select v-model="quicCongestion">
-        <option value="">{{ $t('none') }}</option>
+        <option value="">Auto (Mirza BBRv2)</option>
         <option v-for="c in outCngs" :key="c.value" :value="c.value">{{ c.title }}</option>
       </Select>
     </Field>
@@ -33,7 +33,7 @@ import Headers from '../Headers.vue'
 const props = defineProps<{ data: any }>()
 
 const outCngs = [
-  { title: 'BBRv2', value: 'bbr2' },
+  { title: 'Mirza BBRv2', value: 'bbr2' },
   { title: 'Cubic', value: 'cubic' },
   { title: 'Reno', value: 'reno' },
 ]

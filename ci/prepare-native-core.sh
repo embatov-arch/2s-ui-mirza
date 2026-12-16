@@ -3,6 +3,37 @@
 # No production process, socket, queue, timer, or fallback engine is added here.
 set -Eeuo pipefail
 case "${1:-}" in
+  all)
+    # Always run on a fresh checkout. The transformations are ordered.
+    tmp=$(mktemp -d)
+    trap 'rm -rf -- "$tmp"' EXIT
+    (
+      cd .mirza-j3
+      python3 - <<'PY'
+from pathlib import Path
+s=Path('ci/tuic-mirza-build.sh').read_text()
+marker='(cd sing-box; CGO_ENABLED=0 go test -mod=mod mirzaquic/purego/stream -count=1)'
+assert s.count(marker)==1
+Path('ci/.android-apply-j.sh').write_text(s[:s.index(marker)])
+PY
+      bash ci/.android-apply-j.sh
+      rm ci/.android-apply-j.sh
+      python3 ci/prepare-android-j.py
+      python3 ci/prepare-idle-software.py
+      python3 ci/prepare-demand-tun.py
+      cp ci/mirza_doh_isolation_test.go sing-box/dns/transport/
+      gofmt -w sing-box/dns/transport/mirza_doh_isolation_test.go
+      git -C sing-box diff --exit-code HEAD -- protocol/naive
+      test -z "$(git -C sing-box status --porcelain --untracked-files=all -- protocol/naive)"
+    )
+    python3 ci/integrate-j3.py .mirza-j3
+    gofmt -w core/protocol/tuic/users.go
+    python3 ci/repair-j3-test-policies.py .mirza-j3 "$tmp/j3-test-policy-diff.log"
+    python3 ci/architecture_guard.py snapshot .mirza-j3 "$tmp/baseline" architecture-diff.log
+    bash "$0" native
+    python3 ci/architecture_guard.py check .mirza-j3 "$tmp/baseline" architecture-diff.log
+    bash "$0" final
+    ;;
   native)
     python3 ci/integrate-hysteria.py .mirza-j3
     python3 ci/integrate-hysteria2.py .mirza-j3
@@ -53,5 +84,5 @@ case "${1:-}" in
     test ! -d .mirza-j3/trace-deps/quic-go
     test ! -d .mirza-j3/trace-deps/sing-quic
     ;;
-  *) echo "Usage: $0 native|final" >&2; exit 2;;
+  *) echo "Usage: $0 all|native|final" >&2; exit 2;;
 esac

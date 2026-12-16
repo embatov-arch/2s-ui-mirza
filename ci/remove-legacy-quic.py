@@ -346,6 +346,7 @@ for directory in (core,panel/"core"):
         if p.name.endswith("_test.go"):
             if not (
                 hy in p.parents or common in p.parents
+                or p == core/"protocol/hysteria2/mirza_native_default_test.go"
             ):
                 continue
 

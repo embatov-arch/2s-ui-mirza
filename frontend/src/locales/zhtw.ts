@@ -507,7 +507,6 @@ export default {
       obfsType: "混淆類型",
       minPacketSize: "最小封包長度",
       maxPacketSize: "最大封包長度",
-      bbrProfile: "BBR 設定檔",
       disableChromeParrot: "關閉 Chrome QUIC 指紋模仿",
       hopIntervalMax: "最大跳變間隔",
       hopBothRequired: "最大跳變間隔要和更新間隔一起設定，只設最大值用戶端撥號時會被拒絕。",

@@ -39,7 +39,6 @@ replace(p,'p.writer.Closed(e)','if p.writer!=nil{p.writer.Closed(e)}')
 replace(p,'return transport.LoopHooks{Work: p.work, Datagrams: p.writer.Datagrams, Closed: func(e error) { p.shutdown(e, onClosed) }}','''h:=transport.LoopHooks{Work:p.work,Closed:func(e error){p.shutdown(e,onClosed)}}
  if p.writer!=nil{h.Datagrams=p.writer.Datagrams};return h''')
 replace(p,'func (p *NativePeer) SendDatagram(data []byte) error {','func (p *NativePeer) SendDatagram(data []byte) error {\n if p.writer==nil{return errors.New("native QUIC DATAGRAM disabled")}')
-replace(p,'func (p *NativePeer) SendDatagramParts(headers, payloads [][]byte) error {','func (p *NativePeer) SendDatagramParts(headers, payloads [][]byte) error {\n if p.writer==nil{return errors.New("native QUIC DATAGRAM disabled")}')
 replace(p,'h, e := l.Dial(remote.AddrPort(), cfg, hooks,','if datagram==nil{hooks.Datagrams=nil}\n h, e := l.Dial(remote.AddrPort(), cfg, hooks,')
 replace(p,'NewNativePeer(life, h, socket.LocalAddr(), remote)','NewNativePeer(life, h, socket.LocalAddr(), remote, datagram!=nil)')
 # One shared listener lifecycle for raw QUIC, HTTP/3 and Hysteria2. Application

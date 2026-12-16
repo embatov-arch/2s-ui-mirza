@@ -507,7 +507,6 @@ export default {
       obfsType: "نوع مبهم‌سازی",
       minPacketSize: "کمینهٔ اندازهٔ بسته",
       maxPacketSize: "بیشینهٔ اندازهٔ بسته",
-      bbrProfile: "پروفایل BBR",
       disableChromeParrot: "غیرفعال‌سازی تقلید QUIC کروم",
       hopIntervalMax: "بیشینهٔ بازهٔ پرش",
       hopBothRequired: "هر دو بازهٔ پرش را با هم تنظیم کنید؛ تنها بیشینه، هنگام اتصال کلاینت رد می‌شود.",

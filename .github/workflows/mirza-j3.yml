@@ -51,46 +51,11 @@ jobs:
           ref: 1c5b39718ebcd05e6adb31f95246fbf056be9bd7
           path: .mirza-j3/mbox
           persist-credentials: false
-      - name: Prepare pinned J3 DNS Fix
+      - name: Prepare and verify the shared Mirza core
         run: |
           set -Eeuo pipefail
-          cd .mirza-j3
-          python3 - <<'PY'
-          from pathlib import Path
-          s=Path('ci/tuic-mirza-build.sh').read_text()
-          marker='(cd sing-box; CGO_ENABLED=0 go test -mod=mod mirzaquic/purego/stream -count=1)'
-          assert s.count(marker)==1
-          Path('ci/.android-apply-j.sh').write_text(s[:s.index(marker)])
-          PY
-          bash ci/.android-apply-j.sh
-          rm ci/.android-apply-j.sh
-          python3 ci/prepare-android-j.py
-          python3 ci/prepare-idle-software.py
-          python3 ci/prepare-demand-tun.py
-          cp ci/mirza_doh_isolation_test.go sing-box/dns/transport/
-          gofmt -w sing-box/dns/transport/mirza_doh_isolation_test.go
-          git -C sing-box diff --exit-code HEAD -- protocol/naive
-          test -z "$(git -C sing-box status --porcelain --untracked-files=all -- protocol/naive)"
-      - name: Prepare the verified J3 TUIC reference
-        id: prepare_reference
-        run: |
-          set -Eeuo pipefail
-          python3 ci/integrate-j3.py .mirza-j3
-          gofmt -w core/protocol/tuic/users.go
-          python3 ci/repair-j3-test-policies.py .mirza-j3 "$RUNNER_TEMP/j3-test-policy-diff.log"
-      # Reference results: GitHub Actions run 49548127990
-      - name: Connect other protocols without rewriting TUIC
-        if: ${{ !cancelled() && steps.prepare_reference.outcome == 'success' }}
-        id: prepare_native
-        run: |
-          set -Eeuo pipefail
-          bash ci/prepare-native-core.sh native
-
-      - name: Remove all legacy QUIC implementations
-        run: |
-          set -Eeuo pipefail
-
-          bash ci/prepare-native-core.sh final
+          bash ci/prepare-native-core.sh all
+          bash ci/test-native-core.sh
 
 
       - name: Prepare and verify native Cronet
@@ -231,8 +196,8 @@ jobs:
             CGO_ENABLED=1 go test -p=2 -tags "$TAGS" \
               -ldflags=-checklinkname=0 -count=1 -v -timeout=3m \
               mirzaquic/purego/transport mirzaquic/purego/tuicbridge \
-              mirzaquic/purego/netbatch \
-              -run '^(TestMirzaExplicitKeepAlive|TestAuditSharedDatagramCodec|TestAuditPinnedCertificate|TestBatchGSOSafeFallback|TestMirzaV6AsyncReceiveEMSGSIZE|TestMirzaV6ScalarSendEMSGSIZE|TestMirzaV6PathSearchAfterError|TestMirzaV6ActivePathRaise|TestMirzaV6PeerCloseReason|TestMirzaV7MalformedReceiveSuffix|TestMirzaV7ReliableTransientSend|TestMirzaV7ReceiveLimitIndependent)$'
+              mirzaquic/purego/netbatch ./common/mirzaquic/h3 \
+              -run '^(TestMirzaExplicitKeepAlive|TestAuditSharedDatagramCodec|TestMirzaLocalDatagramError|TestMirzaTunnelDatagram|TestAuditPinnedCertificate|TestBatchGSOSafeFallback|TestMirzaV6AsyncReceiveEMSGSIZE|TestMirzaV6ScalarSendEMSGSIZE|TestMirzaV6PathSearchAfterError|TestMirzaV6ActivePathRaise|TestMirzaV6PeerCloseReason|TestMirzaV7MalformedReceiveSuffix|TestMirzaV7ReliableTransientSend|TestMirzaV7ReceiveLimitIndependent)$'
           ) 2>&1
           (
             cd .mirza-j3/sing-box
