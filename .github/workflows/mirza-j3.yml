@@ -13,7 +13,7 @@ permissions:
 jobs:
   linux-amd64:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 120
     env:
       GOFLAGS: -mod=mod
       MQ_ALL_GRANTS: '1'
@@ -120,14 +120,14 @@ jobs:
           gofmt -w core/quic_close_test.go core/protocol/{tuic,hysteria2}/users.go
           python3 ci/architecture_guard.py check .mirza-j3 "$RUNNER_TEMP/j3-architecture-baseline" architecture-diff.log
       - name: Core compile and real regression tests
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
           CGO_ENABLED=1 go test -vet=off -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 -count=1 -v -timeout=10m ./core/... 2>&1 | tee core-tests.log
           echo CORE_TESTS=PASS
       - name: DNS and native transport regression tests
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
@@ -135,81 +135,81 @@ jobs:
           CGO_ENABLED=0 go test -tags "$TAGS" -ldflags=-checklinkname=0 ./dns ./dns/transport -run '^TestMirzaDNS' -count=1 -v 2>&1 | tee "$GITHUB_WORKSPACE/dns-tests.log"
           CGO_ENABLED=0 go test -tags "$TAGS" -ldflags=-checklinkname=0 mirzaquic/purego/transport mirzaquic/purego/tuicbridge -run '^(TestGroupAdmission|TestControllerRawTUNQuantum|TestBorrowedBatchPartial$|TestMirzaApplicationTLSCallback$|TestMirzaRawPartsBorrow$)' -count=1 2>&1 | tee "$GITHUB_WORKSPACE/native-tests.log"
       - name: Hysteria controller and XPlus tests
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
           CGO_ENABLED=0 go test -tags "$TAGS" -ldflags=-checklinkname=0 mirzaquic/purego/netbatch mirzaquic/purego/recovery -run '^TestMirzaHysteria' -count=1 -v 2>&1 | tee "$GITHUB_WORKSPACE/hysteria-engine-tests.log"
       - name: Native HTTP/3 field-section tests
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
           CGO_ENABLED=0 go test -tags "$TAGS" -ldflags=-checklinkname=0 ./common/mirzaquic/h3 -count=1 -v 2>&1 | tee "$GITHUB_WORKSPACE/h3-tests.log"
       - name: Native Naive inbound against legacy HTTP3 client
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
           MQ_NAIVE_NATIVE=1 CGO_ENABLED=1 go test -vet=off -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 -run '^TestNaiveIgnoresForwardedFor$' -count=1 -v -timeout=90s ./core 2>&1 | tee naive-native-tests.log
       - name: Native HTTP3 client interoperability and connection reuse
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
           CGO_ENABLED=0 go test -tags "$TAGS" -ldflags=-checklinkname=0 ./common/httpclient -run '^TestMirzaNativeHTTP3RoundTrip$' -count=1 -v -timeout=90s 2>&1 | tee "$GITHUB_WORKSPACE/http3-native-tests.log"
       - name: Native DoQ and DoH3 interoperability and cancellation isolation
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
           CGO_ENABLED=0 go test -tags "$TAGS" -ldflags=-checklinkname=0 ./dns/transport/quic -run '^TestMirzaNativeDNSInterop$' -count=1 -v -timeout=90s 2>&1 | tee "$GITHUB_WORKSPACE/native-dns-tests.log"
       - name: Native raw V2Ray QUIC bidirectional interoperability
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
           CGO_ENABLED=0 go test -tags "$TAGS" -ldflags=-checklinkname=0 ./transport/v2rayquic -run '^TestMirzaV2RayQUICInterop$' -count=1 -v -timeout=150s 2>&1 | tee "$GITHUB_WORKSPACE/v2ray-native-tests.log"
       - name: Repeat the TUIC reference workload on the candidate
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
           CGO_ENABLED=1 go test -vet=off -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 -run '^Test(MirzaTUICDataPathRegression|ConfigCompatClean)$' -count=1 -v -timeout=150s ./core 2>&1 | tee tuic-candidate-tests.log
       - name: Native UDP borrowed storage and fragment retirement
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
           CGO_ENABLED=0 go test -ldflags=-checklinkname=0 github.com/sagernet/sing-quic/hysteria2 -run '^TestMirzaNativeUDP(Buffer|Fragment)Lifetime$' -count=1 -v -timeout=90s 2>&1 | tee "$GITHUB_WORKSPACE/native-udp-lifetime-tests.log"
       - name: Complete native transport regression suite
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
           CGO_ENABLED=0 go test -tags "$TAGS" -ldflags=-checklinkname=0 mirzaquic/purego/transport mirzaquic/purego/tuicbridge mirzaquic/purego/stream mirzaquic/purego/recovery mirzaquic/purego/netbatch mirzaquic/purego/congestion -count=1 -v -timeout=3m 2>&1 | tee "$GITHUB_WORKSPACE/native-full-regression.log"
       - name: Native HTTP3 CONNECT and CONNECT-UDP interoperability
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
           CGO_ENABLED=0 go test -tags "$TAGS" -ldflags=-checklinkname=0 ./transport/http -run '^TestMirza(NativeHTTPTunnelInterop|TunnelRejectsUnsupportedInitialSize)$' -count=1 -v -timeout=90s 2>&1 | tee "$GITHUB_WORKSPACE/native-http-tunnel-tests.log"
       - name: Native Network Quality real HTTP3 measurement and trace
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
           CGO_ENABLED=0 go test -tags "$TAGS" -ldflags=-checklinkname=0 ./common/networkquality -run '^TestMirzaNativeNetworkQuality$' -count=1 -v -timeout=90s 2>&1 | tee "$GITHUB_WORKSPACE/native-networkquality-tests.log"
       - name: Repeated native protocol interoperability
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
@@ -219,26 +219,26 @@ jobs:
             CGO_ENABLED=0 go test -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 -count=1 -v -timeout=3m ./common/httpclient ./dns/transport/quic ./transport/v2rayquic ./transport/http ./common/networkquality -run '^TestMirza(NativeHTTP3RoundTrip|NativeDNSInterop|V2RayQUICInterop|NativeHTTPTunnelInterop|NativeNetworkQuality)$'
           done 2>&1 | tee "$GITHUB_WORKSPACE/native-repeat-audit.log"
       - name: Native protocol race detection
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
           CGO_ENABLED=1 go test -race -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 -count=1 -v -timeout=5m ./common/httpclient ./dns/transport/quic ./transport/v2rayquic ./transport/http ./common/networkquality -run '^TestMirza(NativeHTTP3RoundTrip|NativeDNSInterop|V2RayQUICInterop|NativeHTTPTunnelInterop|NativeNetworkQuality)$' 2>&1 | tee "$GITHUB_WORKSPACE/native-race-audit.log"
       - name: Explicit QUIC keepalive and idle lifecycle
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
           CGO_ENABLED=0 go test -ldflags=-checklinkname=0 mirzaquic/purego/transport -run '^Test(MirzaExplicitKeepAlive|SessionIdleTimeoutAndCleanup)$' -count=1 -v -timeout=90s 2>&1 | tee "$GITHUB_WORKSPACE/cloudflared-wire-tests.log"
       - name: Native Cloudflared real edge transport
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_cloudflared,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
           MQ_CLOUDFLARED_NATIVE=1 CGO_ENABLED=1 go test -vet=off -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 github.com/sagernet/sing-cloudflared/internal/transport -run '^TestMirzaCloudflaredNative$' -count=1 -v -timeout=90s 2>&1 | tee cloudflared-native-tests.log
       - name: Native Cloudflared transport race detection
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_cloudflared,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
@@ -247,7 +247,7 @@ jobs:
           grep -F 'MIRZA_CLOUDFLARED=PASS IPv4 initial=1232 streams=PASS datagrams=PASS close=PASS' cloudflared-race-tests.log
           grep -F 'MIRZA_CLOUDFLARED=PASS IPv6 initial=1252 streams=PASS datagrams=PASS close=PASS' cloudflared-race-tests.log
       - name: Native Cloudflared registration and ICMP interoperability
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_cloudflared,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
@@ -260,7 +260,7 @@ jobs:
           test "$(grep -cE -- '--- PASS: TestServiceQUICFakeEdgeICMPRoundTrip/' cloudflared-edge-tests.log)" -eq 4
           echo MIRZA_CLOUDFLARED_REGISTRATION_ICMP_RACE=PASS
       - name: Hysteria2 Realm native interoperability
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
@@ -268,7 +268,7 @@ jobs:
           test "$(grep -c 'MIRZA_HY2_MODE=PASS' realm-tests.log)" = 6
           ! grep -Eq '^[[:space:]]*--- SKIP:' realm-tests.log
       - name: Hysteria2 Realm native race detection
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
@@ -276,7 +276,7 @@ jobs:
           test "$(grep -c 'MIRZA_HY2_MODE=PASS' realm-race-tests.log)" = 6
           ! grep -Eq '^[[:space:]]*--- SKIP:' realm-race-tests.log
       - name: Gecko socket and Salamander regression
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
@@ -285,7 +285,7 @@ jobs:
             grep -F -- "--- PASS: $name (" "$GITHUB_WORKSPACE/gecko-socket-tests.log"
           done
       - name: Gecko wire and native TCP UDP interoperability with race detection
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
@@ -294,7 +294,7 @@ jobs:
           test "$(grep -c 'MIRZA_HY2_MODE=PASS' gecko-tests.log)" = 9
           ! grep -Eq -- '--- SKIP: (TestMirzaGeckoWire|TestMirzaHysteria2Gecko)' gecko-tests.log
       - name: Shared sing-quic wire and transport-neutral options
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
@@ -304,7 +304,7 @@ jobs:
           done
           test "$(go list -deps github.com/sagernet/sing-quic/quiccommon | grep -c '^github.com/sagernet/quic-go' || true)" = 0
       - name: Hysteria2 shared framing interoperability
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
@@ -312,7 +312,7 @@ jobs:
           test "$(grep -c 'MIRZA_HY2_MODE=PASS mode=plain' sing-quic-framing-tests.log)" = 3
           ! grep -Eq -- '--- SKIP: TestMirzaHysteria2BidirectionalInterop' sing-quic-framing-tests.log
       - name: Native Hysteria2 inbound graceful shutdown
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
@@ -323,7 +323,7 @@ jobs:
           if grep -Eq -- '--- SKIP: TestRemovingAQUICInboundTellsItsClients' native-quicgrace-tests.log; then exit 1; fi
           echo MIRZA_NATIVE_QUICGRACE=PASS
       - name: Hysteria2 explicit native settings
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
@@ -331,7 +331,7 @@ jobs:
           CGO_ENABLED=0 go test -tags "$TAGS" -ldflags=-checklinkname=0 ./protocol/hysteria2 -run '^TestMirzaHysteria2NativeOptions$' -count=1 -v -timeout=90s 2>&1 | tee "$GITHUB_WORKSPACE/hy2-options-tests.log"
           grep -F 'MIRZA_HY2_OPTIONS=PASS' "$GITHUB_WORKSPACE/hy2-options-tests.log"
       - name: Hysteria2 configured keepalive and initial size interoperability
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
@@ -339,7 +339,7 @@ jobs:
           test "$(grep -c 'MIRZA_HY2_MODE=PASS mode=quic-options' hy2-options-interop.log)" = 6
           ! grep -Eq -- '--- SKIP: TestMirzaHysteria2ExplicitOptions' hy2-options-interop.log
       - name: Native Hysteria2 HTTP handler and authentication isolation
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
@@ -347,7 +347,7 @@ jobs:
           test "$(grep -c 'MIRZA_HY2_HTTP_HANDLER=PASS mode=' hy2-http-handler.log)" = 4
           ! grep -Eq -- '--- SKIP: TestMirzaHysteria2HTTPHandler' hy2-http-handler.log
       - name: Real UDP port switch, loss and fallback in one QUIC session
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
@@ -357,7 +357,7 @@ jobs:
           done
           ! grep -Eq -- '--- SKIP: TestMirzaPortPathSwitch' "$GITHUB_WORKSPACE/port-path-tests.log"
       - name: Authenticated port alias ACK and strict path validation regression
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
@@ -369,13 +369,13 @@ jobs:
           grep -F 'MIRZA_PORT_PATH_SWITCH=PASS' "$GITHUB_WORKSPACE/port-alias-ack-tests.log"
           grep -F 'MIRZA_PORT_PATH_FALLBACK=PASS' "$GITHUB_WORKSPACE/port-alias-ack-tests.log"
       - name: Hysteria2 automatic destination port hopping on real UDP sockets
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
           RUN='^TestMirzaHysteria2AutomaticPortHop$/^server-0-'
           EXPECT=3
-          if [ '${{ github.event_name == 'workflow_dispatch' && inputs.full_audit }}' = true ]; then
+          if [ '${{ ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}' = true ]; then
             RUN='^TestMirzaHysteria2AutomaticPortHop$'
             EXPECT=6
           fi
@@ -383,7 +383,7 @@ jobs:
           test "$(grep -c 'MIRZA_HY2_AUTO_HOP=PASS server=' hy2-auto-hop-tests.log)" = "$EXPECT"
           ! grep -Eq -- '--- SKIP: TestMirzaHysteria2AutomaticPortHop' hy2-auto-hop-tests.log
       - name: Original Hysteria2 client source port rebinding
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
@@ -391,7 +391,7 @@ jobs:
           test "$(grep -c 'MIRZA_HY2_SOURCE_REBIND=PASS mode=' hy2-source-rebind.log)" = 3
           ! grep -Eq -- '--- SKIP: TestMirzaHysteria2OriginalClientRebind' hy2-source-rebind.log
       - name: Four-port native Hysteria2 local socket hopping and continuity
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
@@ -400,7 +400,7 @@ jobs:
           test "$(grep -c 'MIRZA_HOP_TIMING hop=' hy2-local-hop.log)" = 24
           ! grep -Eq -- '--- SKIP: TestMirzaHysteria2LocalSocketHop' hy2-local-hop.log
       - name: Repeat native port migration without race instrumentation
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
@@ -408,7 +408,7 @@ jobs:
           test "$(grep -c 'MIRZA_LOCAL_HOP=PASS server=1' hy2-migration-repeat.log)" = 9
           test "$(grep -c 'MIRZA_HOP_TIMING hop=' hy2-migration-repeat.log)" = 36
       - name: Automatic port failover from the existing recovery PTO
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
@@ -417,7 +417,7 @@ jobs:
           grep -F 'MIRZA_AUTO_FAILOVER=PASS mode=pending' "$GITHUB_WORKSPACE/port-failover.log"
           grep -F 'MIRZA_AUTO_FAILOVER=PASS mode=candidate-only' "$GITHUB_WORKSPACE/port-failover.log"
       - name: Native Hysteria2 automatic emergency socket switch
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
@@ -425,7 +425,7 @@ jobs:
           test "$(grep -c 'MIRZA_HY2_EMERGENCY_HOP=PASS server=' hy2-emergency-hop.log)" = 6
           ! grep -Eq -- '--- SKIP: TestMirzaHysteria2EmergencySocketHop' hy2-emergency-hop.log
       - name: Original Chrome QUIC TLS profile and standard TLS regression
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
@@ -435,7 +435,7 @@ jobs:
           done
           ! grep -Eq -- '--- SKIP: TestMirzaChromeTLS' "$GITHUB_WORKSPACE/chrome-tls-tests.log"
       - name: Chrome transport parameters and zero-CID shared client sockets
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
@@ -445,7 +445,7 @@ jobs:
           grep -F 'MIRZA_CHROME_SOCKET=PASS family=udp6 initial=1230 scid=0 dcid=8' "$GITHUB_WORKSPACE/chrome-profile-tests.log"
           ! grep -Eq -- '--- SKIP: TestMirzaChromeTransport' "$GITHUB_WORKSPACE/chrome-profile-tests.log"
       - name: Chrome Initial layout and recovery of both CRYPTO ranges
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         working-directory: .mirza-j3/sing-box
         run: |
           set -Eeuo pipefail
@@ -456,7 +456,7 @@ jobs:
           done
           ! grep -Eq -- '--- SKIP: TestMirzaChromeInitial' "$GITHUB_WORKSPACE/chrome-initial-tests.log"
       - name: Native Hysteria2 Chrome profile interoperability and port migration
-        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.full_audit }}
+        if: ${{ !cancelled() && steps.prepare_native.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
         run: |
           set -Eeuo pipefail
           TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
@@ -525,7 +525,8 @@ jobs:
           echo "=== NATIVE ONLY STANDALONE BUILD ==="
           (
             cd .mirza-j3/sing-box
-            CGO_ENABLED=1 go build -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 -o /dev/null ./cmd/sing-box
+            mkdir -p ../dist
+            CGO_ENABLED=1 go build -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 -o ../dist/sing-box-trace ./cmd/sing-box
           )
 
           echo "=== NATIVE ONLY V2RAY TEST ==="
@@ -567,6 +568,70 @@ jobs:
 
           echo MIRZA_CLOUDFLARED_OR_CLI_DEPENDENCY=ABSENT
           echo MIRZA_NATIVE_ONLY_BUILD=PASS
+      - name: Native-only bidirectional throughput and CPU audit
+        if: ${{ ((github.event_name == 'workflow_dispatch' && inputs.full_audit) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[full-regression]'))) }}
+        run: |
+          set -Eeuo pipefail
+
+          BIN=.mirza-j3/dist/sing-box-trace
+
+          test -x "$BIN"
+
+          go version -m "$BIN" | tee native-binary-info.log
+          sha256sum "$BIN" | tee native-binary-sha256.log
+
+          if grep -E 'github\.com/(sagernet/(quic-go|sing-quic)|quic-go/quic-go)[[:space:]]' native-binary-info.log; then
+            echo LEGACY_LINKED_MODULE_FOUND
+            exit 1
+          fi
+
+          sudo apt-get update
+          sudo apt-get install -y iperf3 iproute2 openssl
+
+          python3 ci/prepare-native-benchmark.py .mirza-j3
+
+          mkdir -p native-bench-results
+
+          failed=0
+
+          for proxy in tuic hysteria2; do
+            echo "=== BENCHMARK $proxy ==="
+
+            if ! sudo env \
+              PATH="$PATH" \
+              MIRZA_BENCH_PROTOCOL="$proxy" \
+              MIRZA_BENCH_COMMIT="$GITHUB_SHA" \
+              python3 .mirza-j3/ci/bench-native-only.py \
+              2>&1 | tee "native-bench-results/$proxy.log"
+            then
+              failed=1
+            fi
+          done
+
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import shutil
+
+          root=Path(".mirza-j3")
+          out=Path("native-bench-results")
+
+          for proxy in ("tuic","hysteria2"):
+              src=root/("bench-results-"+proxy)
+
+              if not src.is_dir():
+                  continue
+
+              shutil.copytree(
+                  src,out/proxy,
+                  ignore=shutil.ignore_patterns(
+                      "*.pem","server.json","client.json"
+                  )
+              )
+          PYTHON
+
+          test "$failed" = 0
+
+          echo MIRZA_BIDIRECTIONAL_BENCHMARK=PASS
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -600,6 +665,9 @@ jobs:
             sing-quic-common-tests.log
             legacy-quic-audit.log
             native-only-dependencies.log
+            native-binary-info.log
+            native-binary-sha256.log
+            native-bench-results/
             sing-quic-framing-tests.log
             native-quicgrace-tests.log
             hy2-options-tests.log
