@@ -65,7 +65,7 @@ for name, cwd, packages in targets:
             if legacy(x)
         ]
 
-        if not imports or legacy(path):
+        if not imports:
             continue
 
         for dep in imports:

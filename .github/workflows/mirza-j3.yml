@@ -516,6 +516,7 @@ jobs:
           TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
 
           python3 ci/native-only.py .mirza-j3
+          python3 ci/detach-cloudflared-quic.py .mirza-j3
 
           echo "=== NATIVE ONLY PANEL BUILD ==="
           CGO_ENABLED=1 go build -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 -o /dev/null .
@@ -536,6 +537,12 @@ jobs:
 
           grep -F 'LEGACY_PACKAGE_COUNT github.com/quic-go/quic-go 0' native-only-dependencies.log
 
+          if grep -E '^DEPENDENCY (github.com/sagernet/sing-cloudflared/|github.com/sagernet/sing-box/cmd/sing-box )' native-only-dependencies.log; then
+            echo MIRZA_CLOUDFLARED_OR_CLI_DEPENDENCY=FAIL
+            exit 1
+          fi
+
+          echo MIRZA_CLOUDFLARED_OR_CLI_DEPENDENCY=ABSENT
           echo MIRZA_NATIVE_ONLY_BUILD=PASS
       - uses: actions/upload-artifact@v7
         if: always()
