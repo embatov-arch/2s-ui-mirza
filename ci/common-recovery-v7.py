@@ -18,11 +18,7 @@ def add(p,s):
  assert not p.exists(),p;F[p]=s
 def imp(p,s):
  if '"'+s+'"' not in get(p):rep(p,'import (\n','import (\n "'+s+'"\n')
-# A device-level GSO failure is not a per-packet MTU result. Keep ordinary
-# sendmmsg on this socket after EINVAL/EIO/ENOPROTOOPT/EOPNOTSUPP, as upstream
-# does for unsupported offload. EMSGSIZE alone is a path/group size signal.
 p=B/'batch_linux.go'
-rep(p,'restoreGSO = errno != syscall.ENOPROTOOPT','restoreGSO = errno == syscall.EMSGSIZE')
 # A single unauthenticated malformed/truncated datagram cannot take down a
 # shared server socket. Skip just that message; process the valid suffix.
 rep(p,'if errno == syscall.EMSGSIZE {\n\t\treturn 0, nil\n\t}', 'if errno == syscall.EMSGSIZE || errno == syscall.ENOBUFS || errno == syscall.ECONNREFUSED {\n  return 0,nil\n }')
@@ -31,12 +27,6 @@ for msg in ('truncated UDP packet','UDP source differs from connected peer','inv
  rep(p,'return total, errors.New("'+msg+'")','continue receiveMessage')
 # decode() errors are input metadata failures, not an error on the fd itself.
 rep(p,'peer, e := decode(&b.rxaddr[i], h.Namelen)\n\t\tif e != nil {\n\t\t\treturn total, e\n\t\t}', 'peer, e := decode(&b.rxaddr[i], h.Namelen)\n if e != nil {continue receiveMessage}')
-p=B/'gso_safe_test.go'
-rep(p,'b.gso != (code != syscall.ENOPROTOOPT)','b.gso != (code == syscall.EMSGSIZE)')
-rep(p,'if code == syscall.ENOPROTOOPT {','if code != syscall.EMSGSIZE {')
-# TUN offload also retains descriptor-level capability failures, not size errors.
-p=root/'trace-deps/sing-tun/stack_go_io_linux.go'
-rep(p,'if errno == unix.EOPNOTSUPP && o.device.udpTransmitDisabled.CompareAndSwap(false, true) {','if errno != unix.EMSGSIZE && o.device.udpTransmitDisabled.CompareAndSwap(false, true) {')
 # Recover reliable unaccepted data at the real transport boundary. At the
 # QUIC floor, do not claim a successful syscall or spin on EPOLLOUT. Use the
 # existing owner's deadline, paced by current recovery PTO; idle/handshake

@@ -16,15 +16,15 @@ p=nb/'batch_linux.go'
 # The fully prepared Gecko/XPlus/Salamander path delegates here. Only the
 # owner uses Batch; temporary change of the existing planner flag is safe.
 regex(p,r'(func \(b \*Batch\) trySendWirePrefix\(p \[\]Packet, obfuscate bool\) \(n, planned int, err error\) \{)',lambda m:m[1]+'''
- // Restore GSO after a path/group-specific failure. ENOPROTOOPT is an
- // explicit unsupported socket option; keep the existing mmsg fallback.
+ // Restore GSO after ambiguous or path/group-specific errors.
+ // Only explicit unsupported-operation errors disable it for this socket.
  restoreGSO := false
  defer func(){if restoreGSO{b.gso=true}}()
 ''')
 regex(p,r'if b\.gso && \(errno == syscall\.EINVAL \|\| errno == syscall\.EIO \|\| errno == syscall\.ENOPROTOOPT \|\| errno == syscall\.EOPNOTSUPP\) \{\s*b\.gso = false\s*b\.stats\.GSOFallbacks\+\+\s*continue\s*\}',lambda m:'''if b.gso && planned>m && (errno==syscall.EINVAL||errno==syscall.EIO||errno==syscall.ENOPROTOOPT||errno==syscall.EOPNOTSUPP||errno==syscall.EMSGSIZE){
  // This syscall accepted no messages. Replan this prefix once using
  // ordinary sendmmsg, retaining the exact accepted-prefix contract.
- restoreGSO=errno!=syscall.ENOPROTOOPT
+ restoreGSO=errno!=syscall.ENOPROTOOPT&&errno!=syscall.EOPNOTSUPP
  b.gso=false
  b.stats.GSOFallbacks++
  continue
@@ -68,9 +68,9 @@ func TestBatchGSOSafeFallback(t *testing.T){
     }
    }
    n,e:=b.TrySendLogical(packets);if e!=nil||n!=2||calls!=2{t.Fatal(n,e,calls)}
-   if b.gso!=(code!=syscall.ENOPROTOOPT){t.Fatal("wrong GSO state",b.gso)}
+   if b.gso!=(code!=syscall.ENOPROTOOPT&&code!=syscall.EOPNOTSUPP){t.Fatal("wrong GSO state",b.gso)}
    n,e=b.TrySendLogical(packets);if e!=nil||n!=2||calls!=3{t.Fatal(n,e,calls)}
-   want:=1;if code==syscall.ENOPROTOOPT{want=2};if b.txCount!=want{t.Fatal("next plan",b.txCount,want)}
+   want:=1;if code==syscall.ENOPROTOOPT||code==syscall.EOPNOTSUPP{want=2};if b.txCount!=want{t.Fatal("next plan",b.txCount,want)}
    if b.stats.GSOFallbacks!=1{t.Fatal(b.stats)}
    // A non-aggregate failure must not trigger a useless GSO retry.
    b.txCall=func(uintptr){calls++;b.txResult=0;b.txErrno=syscall.EINVAL}
