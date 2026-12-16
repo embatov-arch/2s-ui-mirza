@@ -1,5 +1,6 @@
 from pathlib import Path
 import re
+import textwrap
 import sys
 
 root=Path(sys.argv[1]).resolve()
@@ -53,6 +54,12 @@ for mode in ("default","previous"):
         )
         assert n==1,n
 
+    s=replace(
+        s,
+        "HZ=os.sysconf",
+        'ENV["MQ_HY2_RX_STATS"]="1"\nHZ=os.sysconf'
+    )
+
     marker="def one(variant,proto,rate,direction,rep,sc,cc):"
 
     helper='''def udp_counters():
@@ -83,7 +90,7 @@ for mode in ("default","previous"):
         "h1=host();after=link();udp1=udp_counters();"
     )
 
-    marker=" (folder/'metrics.json').write_text"
+    marker="  (folder/'metrics.json').write_text"
 
     addition=f''' out["mode"]="{mode}"
  out["udp_kernel_delta"]={{
@@ -96,7 +103,7 @@ for mode in ("default","previous"):
   )
 '''
 
-    s=replace(s,marker,addition+marker)
+    s=replace(s,marker,textwrap.indent(addition," ")+marker)
 
     s=replace(
         s,

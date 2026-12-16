@@ -1,0 +1,40 @@
+//go:build linux && (amd64 || arm64)
+
+package transport
+
+import (
+ "context"
+ "testing"
+)
+
+func TestDatagramInboxSharedBudget(t *testing.T){
+ b:=&DatagramReceiveBudget{limit:1000}
+ released:=0
+
+ a:=NewDatagramInbox[int](b,func(int){released++})
+ c:=NewDatagramInbox[int](b,func(int){released++})
+
+ for i:=0;i<100;i++{
+  if !a.Push(i,10){t.Fatal("unexpected fixed packet limit",i)}
+ }
+
+ if c.Push(999,10){t.Fatal("shared budget exceeded")}
+
+ dst:=make([]int,80)
+
+ n,e:=a.Read(context.Background(),nil,dst)
+
+ if e!=nil || n!=80{t.Fatal(n,e)}
+
+ for i,v:=range dst{
+  if v!=i{t.Fatal("packet order changed",i,v)}
+ }
+
+ if !c.Push(999,10){t.Fatal("receive credit not returned")}
+
+ a.Close()
+ c.Close()
+
+ if released!=21{t.Fatal("incorrect ownership",released)}
+ if b.used.Load()!=0{t.Fatal("receive budget leak")}
+}

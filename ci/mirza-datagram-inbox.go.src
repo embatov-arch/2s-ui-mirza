@@ -1,0 +1,186 @@
+//go:build linux && (amd64 || arm64)
+
+package transport
+
+import (
+ "context"
+ "io"
+ "os"
+ "sync"
+ "sync/atomic"
+)
+
+// Shared by all UDP associations on one native peer.
+// This is a memory safety budget, not a packet-count or speed limit.
+type DatagramReceiveBudget struct {
+ limit uint64
+ used atomic.Uint64
+}
+
+func NewDatagramReceiveBudget() *DatagramReceiveBudget {
+ return &DatagramReceiveBudget{
+  limit: uint64(DatagramPrefetchSafety),
+ }
+}
+
+func(b *DatagramReceiveBudget) reserve(n uint64) bool {
+ for {
+  used:=b.used.Load()
+  if used>b.limit || n>b.limit-used {return false}
+  if b.used.CompareAndSwap(used,used+n){return true}
+ }
+}
+
+func(b *DatagramReceiveBudget) release(n uint64){
+ if n!=0 {b.used.Add(^uint64(n-1))}
+}
+
+type DatagramInboxStats struct {
+ Accepted,Dropped,Peak,PeakBytes uint64
+}
+
+type datagramEntry[T any] struct {
+ value T
+ cost uint64
+}
+
+// Replaces the application-owned fixed-size packet channel.
+// No worker, timer, polling loop or second packet scheduler.
+type DatagramInbox[T any] struct {
+ mu sync.Mutex
+ budget *DatagramReceiveBudget
+ entries []datagramEntry[T]
+ head int
+ bytes uint64
+ ready,done chan struct{}
+ closed bool
+ release func(T)
+ stats DatagramInboxStats
+}
+
+func NewDatagramInbox[T any](
+ b *DatagramReceiveBudget,
+ release func(T),
+)*DatagramInbox[T]{
+ return &DatagramInbox[T]{
+  budget:b,
+  ready:make(chan struct{},1),
+  done:make(chan struct{}),
+  release:release,
+ }
+}
+
+func(q *DatagramInbox[T]) signal(){
+ select{case q.ready<-struct{}{}:default:}
+}
+
+// Ownership transfers only on successful admission.
+func(q *DatagramInbox[T]) Push(v T,cost uint64)bool{
+ q.mu.Lock()
+ defer q.mu.Unlock()
+
+ cost=max(1,cost)
+
+ if q.closed || !q.budget.reserve(cost){
+  q.stats.Dropped++
+  return false
+ }
+
+ if q.head>0 && len(q.entries)==cap(q.entries){
+  n:=copy(q.entries,q.entries[q.head:])
+  clear(q.entries[n:])
+  q.entries=q.entries[:n]
+  q.head=0
+ }
+
+ empty:=len(q.entries)==q.head
+
+ q.entries=append(q.entries,datagramEntry[T]{v,cost})
+ q.bytes+=cost
+ q.stats.Accepted++
+ q.stats.Peak=max(q.stats.Peak,uint64(len(q.entries)-q.head))
+ q.stats.PeakBytes=max(q.stats.PeakBytes,q.bytes)
+
+ if empty{q.signal()}
+
+ return true
+}
+
+// Read only the already-ready prefix.
+// The destination is caller scratch, not a fixed queue capacity.
+func(q *DatagramInbox[T]) Read(
+ ctx context.Context,
+ deadline <-chan struct{},
+ dst []T,
+)(int,error){
+ if len(dst)==0{return 0,nil}
+
+ for {
+  select{
+  case <-ctx.Done():return 0,io.ErrClosedPipe
+  case <-deadline:return 0,os.ErrDeadlineExceeded
+  default:
+  }
+
+  q.mu.Lock()
+
+  if q.closed{
+   q.mu.Unlock()
+   return 0,io.ErrClosedPipe
+  }
+
+  n:=min(len(dst),len(q.entries)-q.head)
+
+  var released uint64
+
+  for i:=0;i<n;i++{
+   entry:=q.entries[q.head+i]
+   dst[i]=entry.value
+   released+=entry.cost
+  }
+
+  clear(q.entries[q.head:q.head+n])
+  q.head+=n
+  q.bytes-=released
+  q.budget.release(released)
+
+  if q.head==len(q.entries){
+   q.entries=q.entries[:0]
+   q.head=0
+  }else{
+   q.signal()
+  }
+
+  q.mu.Unlock()
+
+  if n>0{return n,nil}
+
+  select{
+  case <-q.ready:
+  case <-q.done:return 0,io.ErrClosedPipe
+  case <-ctx.Done():return 0,io.ErrClosedPipe
+  case <-deadline:return 0,os.ErrDeadlineExceeded
+  }
+ }
+}
+
+func(q *DatagramInbox[T]) Close()DatagramInboxStats{
+ q.mu.Lock()
+ defer q.mu.Unlock()
+
+ if !q.closed{
+  q.closed=true
+  close(q.done)
+
+  for _,entry:=range q.entries[q.head:]{
+   q.release(entry.value)
+  }
+
+  q.budget.release(q.bytes)
+  q.bytes=0
+  q.entries=nil
+  q.head=0
+ }
+
+ return q.stats
+}
