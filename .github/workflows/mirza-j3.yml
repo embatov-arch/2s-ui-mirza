@@ -510,6 +510,33 @@ jobs:
           ! grep -F 'github.com/shenaba/2s-ui/core/quicgrace' dependencies.log
           echo MIRZA_QUICGRACE_DEPENDENCY=ABSENT
           go list -tags "$TAGS" -deps -f '{{.ImportPath}}{{range .Imports}} {{.}}{{end}}' ./core/... | python3 -c 'import sys; p=("github.com/sagernet/quic-go","github.com/sagernet/sing-quic"); rows=[line.split() for line in sys.stdin]; print("\n".join(sorted({r[0]+" -> "+x for r in rows if r for x in r[1:] if any(x==q or x.startswith(q+"/") for q in p) and not any(r[0]==q or r[0].startswith(q+"/") for q in p)})))' | tee quic-importers.log
+      - name: Remove legacy production QUIC implementations
+        run: |
+          set -Eeuo pipefail
+          TAGS=with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip,with_mirzaquic_purego,with_purego
+
+          python3 ci/native-only.py .mirza-j3
+
+          echo "=== NATIVE ONLY PANEL BUILD ==="
+          CGO_ENABLED=1 go build -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 -o /dev/null .
+
+          echo "=== NATIVE ONLY STANDALONE BUILD ==="
+          (
+            cd .mirza-j3/sing-box
+            CGO_ENABLED=1 go build -p=2 -tags "$TAGS" -ldflags=-checklinkname=0 -o /dev/null ./cmd/sing-box
+          )
+
+          echo "=== NATIVE ONLY V2RAY TEST ==="
+          (
+            cd .mirza-j3/sing-box
+            CGO_ENABLED=1 go test -tags "$TAGS" -ldflags=-checklinkname=0 ./transport/v2rayquic -run '^TestMirzaV2RayQUICInterop$/^(h3|mirza-raw-test)$/^server-1-client-1$' -count=1 -v
+          )
+
+          python3 ci/audit-legacy-quic.py .mirza-j3 "$TAGS" | tee native-only-dependencies.log
+
+          grep -F 'LEGACY_PACKAGE_COUNT github.com/quic-go/quic-go 0' native-only-dependencies.log
+
+          echo MIRZA_NATIVE_ONLY_BUILD=PASS
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -542,6 +569,7 @@ jobs:
             gecko-tests.log
             sing-quic-common-tests.log
             legacy-quic-audit.log
+            native-only-dependencies.log
             sing-quic-framing-tests.log
             native-quicgrace-tests.log
             hy2-options-tests.log
