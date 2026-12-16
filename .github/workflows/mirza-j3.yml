@@ -1,7 +1,7 @@
 name: Mirza J3 Native Transport Audit
 on:
   push:
-    branches: [integrate/networkquality-audit, mirza/audit-fixes, mirza/udp-ready-experiment]
+    branches: [mirza/gso-safe]
   workflow_dispatch:
     inputs:
       full_audit:
@@ -133,6 +133,7 @@ jobs:
           python3 ci/audit-core-fix.py .mirza-j3
           python3 ci/shared-hy2-tx.py .mirza-j3
           python3 ci/udp-ready-experiment.py .mirza-j3
+          python3 ci/gso-safe.py .mirza-j3
 
           test ! -d .mirza-j3/trace-deps/quic-go
           test ! -d .mirza-j3/trace-deps/sing-quic
@@ -832,34 +833,41 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version: '1.27.5'
-          cache: false
       - uses: actions/download-artifact@v8
         with:
           name: mirza-audit-core-linux-amd64
-          run-id: 49777413751
+          run-id: 49798667640
           github-token: ${{ github.token }}
           path: old-core
       - uses: actions/download-artifact@v8
         with:
           name: mirza-audit-core-linux-amd64
           path: new-core
-      - name: Compare old and new cores, no additional build
+      - name: Prepare proven GSRO generator
         run: |
           set -Eeuo pipefail
           sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq iperf3 iproute2 openssl
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential libssl-dev iproute2 openssl curl
+          curl --retry 3 -fL https://downloads.es.net/pub/iperf/iperf-3.22.1.tar.gz -o "$RUNNER_TEMP/iperf.tar.gz"
+          tar -xzf "$RUNNER_TEMP/iperf.tar.gz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/iperf-3.22.1"
+          ./configure --prefix="$RUNNER_TEMP/iperf" --disable-shared --enable-static
+          make -j2
+          make install
+          "$RUNNER_TEMP/iperf/bin/iperf3" --help > "$RUNNER_TEMP/iperf-help.txt"
+          grep -F -- --gsro "$RUNNER_TEMP/iperf-help.txt"
+      - name: Compare existing and new binary
+        run: |
+          set -Eeuo pipefail
           test -c /dev/net/tun
           (cd old-core; sha256sum -c SHA256SUMS)
           (cd new-core; sha256sum -c SHA256SUMS)
           chmod +x old-core/sing-box-mirza new-core/sing-box-mirza
-          python3 ci/udp-ready-compare.py --binary /dev/null --out /tmp/unused --self-test
+          python3 ci/gso-safe-compare.py --binary /dev/null --out /tmp/unused --self-test
           mkdir -p report
           failed=0
           for build in old new; do
-            if ! sudo env PATH="$PATH" python3 ci/udp-ready-compare.py --binary "$build-core/sing-box-mirza" --out "report/$build" | tee "report/$build.log"; then failed=1; fi
+            if ! sudo env PATH="$RUNNER_TEMP/iperf/bin:$PATH" python3 ci/gso-safe-compare.py --binary "$build-core/sing-box-mirza" --out "report/$build" | tee "report/$build.log"; then failed=1; fi
           done
           sudo chown -R "$(id -u):$(id -g)" report
           python3 - <<'COMPARE'
@@ -867,35 +875,32 @@ jobs:
           import json
           rows={}
           for build in ('old','new'):
-              path=Path('report')/build/'all.json'
-              if not path.exists(): continue
-              for r in json.loads(path.read_text()):
-                  if r['profile']:continue
-                  k=(r['proxy'],r['traffic'],r['target_mbps'],r['direction'])
-                  rows.setdefault(k,{})[build]=dict(received_mbps=r['received_mbps'],loss_pct=r['loss_pct'],client=r['client'],server=r.get('server'),process_cpu_pct=r['process_cpu_pct'])
-          for k,v in sorted(rows.items()):
-              print('UDP_READY_AB '+json.dumps(dict(proxy=k[0],traffic=k[1],rate=k[2],direction=k[3],**v)),flush=True)
-          assert len(rows)==30 and all(set(v)=={'old','new'} for v in rows.values()),'incomplete A/B'
-          print('MIRZA_UDP_READY_AB=60',flush=True)
+              p=Path('report')/build/'all.json'
+              if not p.exists():continue
+              for r in json.loads(p.read_text()):
+                  key=tuple(r[k] for k in ('proxy','ingress','traffic','target_mbps','payload_bytes','mode','direction'))
+                  rows.setdefault(key,{})[build]=r
+          for key,value in sorted(rows.items(),key=lambda x:str(x[0])):
+              print('GSO_SAFE_AB '+json.dumps(dict(case=key,**value)),flush=True)
+          assert len(rows)==24 and all(set(v)=={'old','new'} for v in rows.values()),'incomplete A/B'
+          for v in rows.values():
+              for r in v.values():
+                  assert r['receiver_target_reached'],r
+                  assert r['loss_pct'] is None or r['loss_pct']<=0.1,r
+                  assert r['mode']!='gsro' or (r['generator_gso_reported']==1 and r['generator_gro_reported']==1),r
+          print('MIRZA_GSO_SAFE_AB=48',flush=True)
           COMPARE
           test "$failed" = 0
-      - name: Report actual wake and socket counters
+      - name: Sanitize test reports
         if: always()
         run: |
-          set -Eeuo pipefail
           if test -d report; then
             sudo chown -R "$(id -u):$(id -g)" report
-            find report -name key.pem -o -name cert.pem | xargs -r rm -f
-            find report -path '*/profile/*/*.log' -type f -print0 | xargs -0 -r grep -H -E 'MQTUN_POLL|MQTUN_IO|MQTUN_OFFLOAD|MQSOCKET_IO|MQSOCKET_OFFLOAD|MQDATAGRAM_DIRECT|MQNAT_DROP_TOTAL' || true
-            while IFS= read -r -d '' p; do
-              test -s "$p"
-              echo "CPU_PROFILE $p"
-              go tool pprof -top -nodecount=15 "$p" | tee "$p.top.txt"
-            done < <(find report -name '*.cpu' -type f -print0)
+            find report -type f \( -name key.pem -o -name cert.pem -o -name client.json -o -name server.json \) -delete
           fi
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: mirza-udp-ready-comparison
+          name: mirza-gso-safe-comparison
           path: report/
           retention-days: 14
