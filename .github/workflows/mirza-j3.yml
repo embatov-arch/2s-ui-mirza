@@ -281,7 +281,7 @@ jobs:
 
   binary-benchmark:
     needs: linux-amd64
-    if: ${{ !cancelled() && (needs.linux-amd64.result == 'success' || needs.linux-amd64.result == 'skipped') && github.event_name == 'push' && contains(github.event.head_commit.message, '[binary-bench]') }}
+    if: ${{ !cancelled() && (needs.linux-amd64.result == 'success' || needs.linux-amd64.result == 'skipped') && github.event_name == 'push' && contains(github.event.head_commit.message, '[binary-bench]') && !contains(github.event.head_commit.message, '[cpu-audit]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -589,5 +589,194 @@ jobs:
         if: always()
         with:
           name: mirza-runtime-performance-report
+          path: report/
+          retention-days: 14
+
+  cpu-audit:
+    if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[cpu-audit]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.5'
+          cache: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: mirza-panel-linux-amd64
+          run-id: 49760387163
+          github-token: ${{ github.token }}
+          path: candidate
+
+      - uses: actions/checkout@v7
+        with:
+          repository: embatov-arch/SFA-Mieru
+          ref: 4e9391dc7ab5ddd6ab5a62898d5baf42b3b9b112
+          path: .bench-source
+
+      - name: Prepare CPU diagnostics without rebuilding
+        run: |
+          set -Eeuo pipefail
+
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            iperf3 iproute2 openssl
+
+          test -c /dev/net/tun
+
+          mkdir -p report .bench-source/dist
+
+          (
+            cd candidate
+            sha256sum -c SHA256SUMS
+          )
+
+          chmod +x candidate/sing-box-mirza
+
+          cp candidate/sing-box-mirza \
+             .bench-source/dist/sing-box-trace
+
+          cmp candidate/sing-box-mirza \
+              .bench-source/dist/sing-box-trace
+
+          sha256sum candidate/sing-box-mirza \
+            | tee report/binary-sha256.txt
+
+          python3 ci/prepare-native-benchmark.py .bench-source
+          python3 ci/prepare-udp-audit.py .bench-source
+          python3 ci/prepare-cpu-audit.py .bench-source
+
+          echo MIRZA_REBUILD=NONE
+
+      - name: Measure CPU and collect native profiles
+        run: |
+          set -Eeuo pipefail
+
+          failed=0
+
+          for phase in baseline profile; do
+            for proxy in tuic hysteria2; do
+              for mode in default previous; do
+
+                echo "=== $phase / $proxy / $mode ==="
+
+                if ! sudo env \
+                  PATH="$PATH" \
+                  MIRZA_BENCH_PROTOCOL="$proxy" \
+                  MIRZA_BENCH_COMMIT=76b4d28787def7cf9e8504cefdae412e3ec3e730 \
+                  python3 ".bench-source/ci/cpu-$mode-$phase.py" \
+                  2>&1 | tee "report/$proxy-$mode-$phase.log"
+                then
+                  failed=1
+                fi
+
+              done
+            done
+          done
+
+          for d in .bench-source/cpu-results-*; do
+            if test -d "$d"; then
+              sudo chown -R "$(id -u):$(id -g)" "$d"
+            fi
+          done
+
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import json
+          import shutil
+
+          rows=[]
+
+          for src in sorted(Path(".bench-source").glob("cpu-results-*")):
+              if not src.is_dir():
+                  continue
+
+              shutil.copytree(
+                  src,Path("report")/src.name,
+                  ignore=shutil.ignore_patterns(
+                      "*.pem","server.json","client.json"
+                  )
+              )
+
+              f=src/"all.json"
+              if f.exists():
+                  rows.extend(json.loads(f.read_text()))
+
+          Path("report/cpu-all.json").write_text(
+              json.dumps(rows,indent=2)
+          )
+
+          baseline=[r for r in rows if r["phase"]=="baseline"]
+          profiles=[r for r in rows if r["phase"]=="profile"]
+
+          for r in baseline:
+              print("CPU_BASELINE "+json.dumps({
+                  "proxy":r["proxy"],
+                  "mode":r["mode"],
+                  "rate":r["target_mbps"],
+                  "direction":r["direction"],
+                  "received_mbps":r["received_mbps"],
+                  "loss_pct":r["loss_pct"],
+                  "client":r["client"],
+                  "server":r["server"],
+                  "idle":r.get("idle_after_traffic"),
+                  "kernel":r["udp_kernel_delta"]
+              }))
+
+          print("MIRZA_CPU_BASELINE_COUNT="+str(len(baseline)))
+          print("MIRZA_CPU_PROFILE_CASES="+str(len(profiles)))
+
+          assert len(baseline)==32,len(baseline)
+          assert len(profiles)==16,len(profiles)
+          PYTHON
+
+          test "$failed" = 0
+
+      - name: Identify CPU hotspots
+        if: always()
+        run: |
+          set -Eeuo pipefail
+
+          count=0
+
+          while IFS= read -r -d '' profile; do
+            test -s "$profile"
+
+            echo "=== CPU_PROFILE $profile ==="
+
+            go tool pprof -top -nodecount=20 "$profile" \
+              | tee "${profile}.top.txt"
+
+            go tool pprof -top -cum -nodecount=20 "$profile" \
+              > "${profile}.cumulative.txt"
+
+            count=$((count+1))
+
+          done < <(find report -type f -name '*.cpu' -print0)
+
+          echo "MIRZA_CPU_PROFILES=$count"
+
+          test "$count" = 32
+
+          find report -name 'client.log' -o -name 'server.log' \
+            | while read -r file; do
+                grep -E \
+                  'MQSOCKET_IO|MQSOCKET_OFFLOAD|MQTUN_IO|MQDIRECT_COPY|MQTXRING|MQHY2_RX|MQGRANT|MQDATAGRAM' \
+                  "$file" | sed "s|^|$file: |" || true
+              done > report/io-and-grant-counters.txt
+
+          echo MIRZA_CPU_AUDIT=PASS
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mirza-cpu-audit-report
           path: report/
           retention-days: 14
