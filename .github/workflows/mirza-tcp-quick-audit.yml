@@ -1,0 +1,65 @@
+name: Mirza quick TCP and UDP CPU audit (existing binary)
+on:
+  push:
+    branches: [mirza/tcp-quick-audit]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: mirza-audit-core-linux-amd64
+          run-id: 49777413751
+          github-token: ${{ github.token }}
+          path: existing-core
+      - name: Verify existing binary and install test utilities
+        run: |
+          set -Eeuo pipefail
+          (cd existing-core; sha256sum -c SHA256SUMS)
+          chmod +x existing-core/sing-box-mirza
+          go version -m existing-core/sing-box-mirza
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq iperf3 iproute2 openssl
+          test -c /dev/net/tun
+          echo MIRZA_REBUILD=NONE
+          python3 ci/tcp-quick-audit.py --binary existing-core/sing-box-mirza --out report --self-test
+      - name: Measure TCP and selected UDP paths
+        run: |
+          set -Eeuo pipefail
+          sudo env PATH="$PATH" python3 ci/tcp-quick-audit.py --binary existing-core/sing-box-mirza --out report
+      - name: Summarize profiles
+        if: always()
+        run: |
+          set -Eeuo pipefail
+          if test -d report; then
+            sudo chown -R "$(id -u):$(id -g)" report
+            rm -f report/key.pem report/cert.pem
+            n=0
+            while IFS= read -r -d '' p; do
+              test -s "$p"
+              echo "CPU_PROFILE $p"
+              go tool pprof -top -nodecount=15 "$p" | tee "$p.top.txt"
+              go tool pprof -top -cum -nodecount=15 "$p" > "$p.cum.txt"
+              n=$((n+1))
+            done < <(find report -name '*.cpu' -type f -print0)
+            echo MIRZA_TCP_PROFILES="$n"
+            test "$n" = 22
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mirza-tcp-quick-audit-report
+          path: report/
+          retention-days: 14
