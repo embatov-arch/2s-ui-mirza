@@ -7,6 +7,9 @@ ap.add_argument('binary', type=pathlib.Path)
 ap.add_argument('--transport-options',action='store_true',help='also exercise explicit TUIC QUIC settings')
 ap.add_argument('--internet', action='store_true', help='also require external HTTPS through each proxy')
 ap.add_argument('--logs', type=pathlib.Path, default=pathlib.Path('mirza-e2e-logs'))
+ap.add_argument('--client-netns',default='')
+ap.add_argument('--server-address',default='127.0.0.1')
+ap.add_argument('--client-address',default='127.0.0.1')
 a=ap.parse_args(); binary=a.binary.resolve(); logs=a.logs.resolve(); logs.mkdir(parents=True,exist_ok=True)
 assert binary.is_file(), binary
 uid='b831381d-6324-4d53-ad4f-8cda48b30811'; payload=os.urandom(1024*1024)
@@ -40,6 +43,9 @@ def running(p,name):
     cmd=[str(p/'sui')]
     if os.getuid()==0:
         cmd=['setpriv','--reuid=nobody','--regid=nogroup','--clear-groups','--no-new-privs',*cmd]
+    if a.client_netns and name.endswith('-client'):
+        assert os.getuid()==0,'network namespace requires root'
+        cmd=['ip','netns','exec',a.client_netns,*cmd]
     with path.open('w') as f:
         pr=subprocess.Popen(cmd,cwd=p,env=env(p),stdout=f,stderr=subprocess.STDOUT)
         try: yield pr,path
@@ -66,7 +72,7 @@ def exact(s,n):
     return bytes(b)
 
 def udp_probe(proxy,target):
-    with socket.create_connection(('127.0.0.1',proxy),timeout=10) as c, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as u:
+    with socket.create_connection((a.client_address,proxy),timeout=10) as c, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as u:
         c.sendall(b'\x05\x01\x00'); assert exact(c,2)==b'\x05\x00'
         c.sendall(b'\x05\x03\x00\x01'+b'\x00'*6)
         h=exact(c,4); assert h[:3]==b'\x05\x00\x00',h
@@ -74,7 +80,7 @@ def udp_probe(proxy,target):
         elif h[3]==3: host=exact(c,exact(c,1)[0]).decode()
         elif h[3]==4: host=socket.inet_ntop(socket.AF_INET6,exact(c,16))
         else: raise RuntimeError(h)
-        if host in ('0.0.0.0','::'): host='127.0.0.1'
+        if host in ('0.0.0.0','::'): host=a.client_address
         relay=(host,struct.unpack('!H',exact(c,2))[0]); u.settimeout(3)
         header=b'\x00\x00\x00\x01'+socket.inet_aton('127.0.0.1')+struct.pack('!H',target)
         for n in (64,1200,4096,4097,8192,9000):
@@ -136,7 +142,7 @@ with tempfile.TemporaryDirectory(prefix='mirza-e2e-') as tmp:
                     if mode=='tuic': user['uuid']=uid
                     if mode=='naive': user={'username':'test','password':'test'}
                     if server:
-                        typ=mode;opts={'listen':'127.0.0.1','listen_port':qp,'tls':{**tls,'key_path':str(key)}}
+                        typ=mode;opts={'listen':a.server_address,'listen_port':qp,'tls':{**tls,'key_path':str(key)}}
                         if mode=='tuic':opts['congestion_control']=cc
                         if mode=='naive':
                             opts['network']='tcp' if naive_tcp else 'udp'
@@ -145,8 +151,8 @@ with tempfile.TemporaryDirectory(prefix='mirza-e2e-') as tmp:
                         if obfs:opts['obfs']={'type':'salamander','password':'audit-test'}
                         c.execute('insert into outbounds(type,tag,options) values(?,?,?)',('direct','direct',b'{}'))
                     else:
-                        typ='mixed';opts={'listen':'127.0.0.1','listen_port':sp}
-                        o={'server':'127.0.0.1','server_port':qp,'password':'test','tls':{**tls,'server_name':'t.example.com'}}
+                        typ='mixed';opts={'listen':a.client_address,'listen_port':sp}
+                        o={'server':a.server_address,'server_port':qp,'password':'test','tls':{**tls,'server_name':'t.example.com'}}
                         if mode=='naive':
                             del o['tls']['alpn']
                             o.update(username='test',quic=not naive_tcp,udp_over_tcp={'enabled':True})
@@ -170,7 +176,7 @@ with tempfile.TemporaryDirectory(prefix='mirza-e2e-') as tmp:
                     if mode=='naive':
                         wait_log(cli,cl,'NaiveProxy started' if naive_tcp else 'MIRZA_NAIVE_QUIC_OUTBOUND=OK')
                         if not naive_tcp: assert 'NaiveProxy started' not in cl.read_text(errors='replace')
-                    curl=['curl','-fsS','--noproxy','','--socks5',f'127.0.0.1:{sp}','--max-time','20']
+                    curl=['curl','-fsS','--noproxy','','--socks5',f'{a.client_address}:{sp}','--max-time','20']
                     got=subprocess.check_output([*curl,f'http://127.0.0.1:{http.server_port}/'],env=env(dirs[1]));assert got==payload,(label,len(got))
                     print('TCP HTTP PASS',len(got),flush=True)
                     udp_probe(sp,udp_port)

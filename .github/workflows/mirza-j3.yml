@@ -1,7 +1,7 @@
 name: Mirza Linux Panel Release Candidate
 on:
   push:
-    branches: [mirza/release-candidate, mirza/audit-artifact-e2e-20261216, mirza/transport-audit-v2-20261216, mirza/unified-native-v5-20261216]
+    branches: [mirza/release-candidate, mirza/audit-artifact-e2e-20261216, mirza/transport-audit-v2-20261216, mirza/unified-native-v5-20261216, mirza/path-recovery-v6-20261216]
   workflow_dispatch:
 permissions:
   contents: read
@@ -131,6 +131,7 @@ jobs:
           python3 ci/audit-hy2-udp-limit.py .mirza-j3
           python3 ci/audit-tuic-options.py .mirza-j3
           python3 ci/naive-native-v5.py .mirza-j3
+          python3 ci/path-recovery-v6.py .mirza-j3
 
           test ! -d .mirza-j3/trace-deps/quic-go
           test ! -d .mirza-j3/trace-deps/sing-quic
@@ -274,7 +275,7 @@ jobs:
               -ldflags=-checklinkname=0 -count=1 -v -timeout=3m \
               mirzaquic/purego/transport mirzaquic/purego/tuicbridge \
               mirzaquic/purego/netbatch \
-              -run '^(TestMirzaExplicitKeepAlive|TestAuditSharedDatagramCodec|TestAuditPinnedCertificate|TestBatchGSOSafeFallback)$'
+              -run '^(TestMirzaExplicitKeepAlive|TestAuditSharedDatagramCodec|TestAuditPinnedCertificate|TestBatchGSOSafeFallback|TestMirzaV6AsyncReceiveEMSGSIZE|TestMirzaV6ScalarSendEMSGSIZE|TestMirzaV6PathSearchAfterError|TestMirzaV6ActivePathRaise|TestMirzaV6PeerCloseReason)$'
           ) 2>&1
           echo MIRZA_PANEL_TARGETED_REGRESSION=PASS
 
@@ -315,6 +316,34 @@ jobs:
           mkdir -p "$RUNNER_TEMP/mirza-e2e-logs"
           python3 ci/audit-artifact-e2e.py "$TMP/s-ui/sui" --internet --transport-options \
             --logs "$RUNNER_TEMP/mirza-e2e-logs" 2>&1 | tee "$RUNNER_TEMP/mirza-e2e-logs/results.txt"
+
+      - name: Test release over a real constrained IPv4 veth path (MTU 1280)
+        run: |
+          set -Eeuo pipefail
+          TMP=$(mktemp -d "$RUNNER_TEMP/mirza-v6-veth.XXXXXX")
+          NS=mzv6test
+          cleanup() {
+            sudo ip netns del "$NS" 2>/dev/null || true
+            sudo ip link del mzv6host 2>/dev/null || true
+            rm -rf "$TMP"
+          }
+          trap cleanup EXIT
+          (cd dist && sha256sum -c SHA256SUMS)
+          tar -xzf dist/s-ui-mirza-linux-amd64.tar.gz -C "$TMP"
+          sudo ip netns add "$NS"
+          sudo ip link add mzv6host type veth peer name mzv6client
+          sudo ip link set mzv6client netns "$NS"
+          sudo ip addr add 198.18.96.1/30 dev mzv6host
+          sudo ip link set mzv6host mtu 1280 up
+          sudo ip -n "$NS" link set lo up
+          sudo ip -n "$NS" addr add 198.18.96.2/30 dev mzv6client
+          sudo ip -n "$NS" link set mzv6client mtu 1280 up
+          sudo ip -n "$NS" route show
+          mkdir -p "$RUNNER_TEMP/mirza-e2e-logs/veth1280"
+          sudo python3 ci/audit-artifact-e2e.py "$TMP/s-ui/sui" --internet \
+            --client-netns "$NS" --server-address 198.18.96.1 --client-address 198.18.96.2 \
+            --logs "$RUNNER_TEMP/mirza-e2e-logs/veth1280" 2>&1 | tee "$RUNNER_TEMP/mirza-e2e-logs/veth1280/results.txt"
+          echo MIRZA_REAL_VETH_MTU1280_PASS
 
       - name: Upload artifact E2E logs even on failure
         if: ${{ always() }}
