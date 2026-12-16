@@ -73,9 +73,11 @@ rep(p,'complete := c.Completed()','''if errors.Is(err,syscall.EMSGSIZE)&&c.fragm
 p=M/'tuicbridge/writer_linux.go'
 # Existing isolated error branches recognize EMSGSIZE. Extend them only to
 # real transient local UDP errors, not arbitrary protocol errors.
-s=get(p);n=s.count('errors.Is(e, syscall.EMSGSIZE)');assert n>=1,(p,n)
-s=s.replace('errors.Is(e, syscall.EMSGSIZE)','(errors.Is(e, syscall.EMSGSIZE)||errors.Is(e,syscall.ENOBUFS)||errors.Is(e,syscall.ECONNREFUSED))')
-s=s.replace('errors.Is(err, syscall.EMSGSIZE)','(errors.Is(err, syscall.EMSGSIZE)||errors.Is(err,syscall.ENOBUFS)||errors.Is(err,syscall.ECONNREFUSED))');F[p]=s
+# Only the original scalar raw API and packet cursor remain. Preserve the
+# caller's actual local error without making it a QUIC connection error.
+section(p,'if w.raw != nil {','out, err := w.scratch.Send',lambda s:sub(s,'if e != nil && !errors.Is(e, syscall.EAGAIN) {\n\t\t\tw.finishLocked(e)\n\t\t\treturn false, out, e','if e != nil && !errors.Is(e, syscall.EAGAIN) {\n w.finishLocked(e)\n if errors.Is(e,syscall.EMSGSIZE)||errors.Is(e,syscall.ENOBUFS)||errors.Is(e,syscall.ECONNREFUSED){return false,out,nil}\n return false,out,e'))
+s=get(p);n=s.count('errors.Is(err, syscall.EMSGSIZE)');assert n>=1,(p,n)
+F[p]=s.replace('errors.Is(err, syscall.EMSGSIZE)','(errors.Is(err,syscall.EMSGSIZE)||errors.Is(err,syscall.ENOBUFS)||errors.Is(err,syscall.ECONNREFUSED))')
 p=M/'tuicbridge/owned_linux.go'
 # Unreliable UDP may be lost, but its local send error must not kill TCP streams.
 # The prior accepted prefix remains committed and only the failing datagram

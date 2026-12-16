@@ -181,40 +181,6 @@ func(c *nativeClientConn) ReadBuffer(b *buf.Buffer)error{
  return c.Conn.(interface{ReadBuffer(*buf.Buffer)error}).ReadBuffer(b)
 }
 '''
-# The raw rendezvous can borrow multiple header/payload pairs directly; use
-# the existing Sender.SendDatagramParts and its grant/partial-send logic.
-p=mod/'tuicbridge/writer_linux.go'
-regex(p,r'(type BatchWriter struct \{)',r'\1\n rawParts []transport.DatagramParts\n rawIndex int')
-replace(p,'w.err = err\n\tw.packets = nil','''if w.rawParts!=nil{w.result=WriteResult{Completed:w.rawIndex}}
- w.rawParts=nil;w.rawIndex=0
- w.err = err
- w.packets = nil''')
-replace(p,'func (w *BatchWriter) write(ctx context.Context, p []Packet, raw []byte) (WriteResult, error) {','''func(w *BatchWriter) WriteRawParts(ctx context.Context,p []transport.DatagramParts)error{
- if len(p)==0{return nil};_,e:=w.write(ctx,nil,nil,p);return e
-}
-func (w *BatchWriter) write(ctx context.Context, p []Packet, raw []byte, parts ...[]transport.DatagramParts) (WriteResult, error) {
- var rawParts []transport.DatagramParts;if len(parts)>0{rawParts=parts[0]}''')
-replace(p,'if len(p) == 0 && raw == nil {','if len(p) == 0 && raw == nil && len(rawParts)==0 {')
-replace(p,'w.packets, w.cursor, w.raw = p, Cursor{}, raw','w.packets, w.cursor, w.raw = p, Cursor{}, raw\n w.rawParts=rawParts;w.rawIndex=0')
-replace(p,'if w.raw != nil {','''if w.rawParts!=nil{
- suffix:=w.rawParts[w.rawIndex:]
- for _,part:=range suffix{if len(part.Header)+len(part.Payload)>q.MaxDatagramSize(){w.finishLocked(syscall.EMSGSIZE);return false,transport.SendResult{},nil}}
- out,e:=q.SendDatagramParts(now,suffix);w.rawIndex+=out.Accepted
- if w.rawIndex==len(w.rawParts){w.finishLocked(e);return false,out,e}
- if e!=nil&&!errors.Is(e,syscall.EAGAIN){w.finishLocked(e);if errors.Is(e,syscall.EMSGSIZE){return false,out,nil};return false,out,e}
- return true,out,e
- }
- if w.raw != nil {''')
-new(mod/'tuicbridge/raw_parts_test.go',(panel/'ci/unified-raw-parts-test.go.src').read_text())
-p=MQ/'native_peer_linux.go'
-F[p]=get(p)+'''
-func(p *NativePeer) SendDatagramParts(headers,payloads [][]byte)error{
- if len(headers)!=len(payloads){return errors.New("native DATAGRAM parts mismatch")}
- p.writeMu.Lock();defer p.writeMu.Unlock();if e:=p.Context.Err();e!=nil{return e}
- parts:=make([]transport.DatagramParts,len(headers));for i:=range headers{parts[i]=transport.DatagramParts{Header:headers[i],Payload:payloads[i]}}
- return p.writer.WriteRawParts(p.Context,parts)
-}
-'''
 # Hysteria2 uses the existing native packetizer to add the header and encrypt
 # directly, without allocating a contiguous application packet per fragment.
 p=quic/'hysteria2/packet.go'

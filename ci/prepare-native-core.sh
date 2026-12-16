@@ -4,7 +4,6 @@
 set -Eeuo pipefail
 case "${1:-}" in
   native)
-    python3 ci/native-data-path.py snapshot .mirza-j3
     python3 ci/integrate-hysteria.py .mirza-j3
     python3 ci/integrate-hysteria2.py .mirza-j3
     python3 ci/integrate-http3-native.py .mirza-j3
