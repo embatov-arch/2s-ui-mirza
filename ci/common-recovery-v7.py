@@ -26,7 +26,7 @@ rep(p,'restoreGSO = errno != syscall.ENOPROTOOPT','restoreGSO = errno == syscall
 # A single unauthenticated malformed/truncated datagram cannot take down a
 # shared server socket. Skip just that message; process the valid suffix.
 rep(p,'if errno == syscall.EMSGSIZE {\n\t\treturn 0, nil\n\t}', 'if errno == syscall.EMSGSIZE || errno == syscall.ENOBUFS || errno == syscall.ECONNREFUSED {\n  return 0,nil\n }')
-rep(p,'for i := 0; i < int(got); i++ {','receiveMessage:\n for i := 0; i < int(got); i++ {')
+rep(p,'for i := 0; i < int(got); i++ {\n\t\th := &b.rx[i].Header','receiveMessage:\n for i := 0; i < int(got); i++ {\n h := &b.rx[i].Header')
 for msg in ('truncated UDP packet','UDP source differs from connected peer','invalid UDP control','short GRO control','invalid GRO size'):
  rep(p,'return total, errors.New("'+msg+'")','continue receiveMessage')
 # decode() errors are input metadata failures, not an error on the fd itself.
