@@ -1,0 +1,44 @@
+//go:build linux && (amd64 || arm64)
+
+package tuicbridge
+
+import (
+ "bytes"
+ "encoding/binary"
+ "testing"
+ "mirzaquic/purego/tuicwire"
+)
+
+func TestAuditSharedDatagramCodec(t *testing.T){
+ for _,dst:=range []string{"127.0.0.1:53",string(bytes.Repeat([]byte("a"),255))+":65535"}{
+  var addr [MaxDatagramAddress]byte
+  n,e:=EncodeHysteria2Address(addr[:],0xfedcba98,dst);if e!=nil{t.Fatal(e)}
+  payload:=bytes.Repeat([]byte{0xa5},3000)
+  p:=Packet{Sequence:0x1234,Address:addr[:n],Payload:payload}
+  chunk,total,e:=packetFragmentPlan(p,1200);if e!=nil||total<2{t.Fatal(chunk,total,e)}
+  var b Batch
+  count,e:=b.prepareGroup([]Packet{p},Cursor{},1200,100000,func(n int)uint64{return uint64(n+32)})
+  if e!=nil||count!=total{t.Fatal(count,total,e)}
+  var result []byte
+  for i,part:=range b.parts[:count]{
+   h:=part.Header
+   if binary.BigEndian.Uint32(h[:4])!=0xfedcba98||binary.BigEndian.Uint16(h[4:6])!=0x1234||int(h[6])!=i||int(h[7])!=total{t.Fatal("wrong wire metadata",h)}
+   off:=9;size:=int(h[8]);if h[8]&0xc0==0x40{off=10;size=int(binary.BigEndian.Uint16(h[8:10])&0x3fff)}
+   if size!=len(dst)||string(h[off:])!=dst||len(h)+len(part.Payload)>1200{t.Fatal("wrong Hysteria2 wire address or MTU")}
+   result=append(result,part.Payload...)
+  }
+  if !bytes.Equal(result,payload){t.Fatal("payload changed")}
+  var c Cursor
+  if e=b.commit(&c,count,1);e!=nil{t.Fatal(e)}
+  if c.Completed()!=0{t.Fatal("partial UDP message retired too early")}
+  rest,e:=b.prepareGroup([]Packet{p},c,1200,100000,func(n int)uint64{return uint64(n+32)})
+  if e!=nil||rest!=total-1||b.parts[0].Header[6]!=1{t.Fatal("partial cursor lost",rest,e)}
+  if e=b.commit(&c,rest,rest);e!=nil||c.Completed()!=1{t.Fatal("message not retired",c,e)}
+ }
+ // Verify that the exact original TUIC header still comes from its codec.
+ p:=Packet{Association:7,Sequence:9,Address:[]byte{1,127,0,0,1,0,53},Payload:[]byte("udp")}
+ var h,want [maxDatagramHeader]byte
+ got,e:=packetHeader(h[:0],p,1,0,p.Address,len(p.Payload));if e!=nil{t.Fatal(e)}
+ old,e:=tuicwire.Header(want[:0],7,9,1,0,p.Address,len(p.Payload))
+ if e!=nil||!bytes.Equal(got,old){t.Fatal("TUIC wire changed",e)}
+}

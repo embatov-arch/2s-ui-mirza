@@ -21,21 +21,32 @@ edit(mod/'transport/establish_linux.go','c.TLS.InsecureSkipVerify || ',guard('c.
 # keep that invariant for custom VerifyPeerCertificate callbacks.
 p=mod/'handshake/tls.go';s=p.read_text()
 assert 'SessionTicketsDisabled = true' in s and 'ClientSessionCache = nil' in s
-# Enable the measured group as defaults, while preserving explicit 0 for A/B.
-# Only production Go files and only the six measured switches are changed.
+# prepare-android-j.py already wraps these switches in mqAndroidDefault.
+# Retain a single helper per package and explicit 0 for A/B.
 flags=('MQ_DIRECT_PATH','MQ_TX_RING','MQ_UNIFIED_GRANT','MQ_ALL_GRANTS','MQ_GRANT_OVERLAP','MQ_TUN_QUANTUM')
-pattern=re.compile(r'os\.Getenv\("('+ '|'.join(flags)+r')"\)\s*(==|!=)\s*"1"')
+pattern=re.compile(r'mqAndroidDefault\(os\.Getenv\("('+'|'.join(flags)+r')"\)\)')
 counts={k:0 for k in flags}
-def default(m):
- name,op=m.groups();counts[name]+=1
- return f'os.Getenv("{name}") {"!=" if op=="==" else "=="} "0"'
-for tree in (core,mod,root/'trace-deps/sing',root/'trace-deps/sing-tun'):
+helpers=set()
+for tree in (core,mod,root/'trace-deps'):
  for p in tree.rglob('*.go'):
-  if p.name.endswith('_test.go'):continue
-  s=p.read_text();t=pattern.sub(default,s)
-  if t!=s:p.write_text(t);changed.add(p)
-assert counts['MQ_DIRECT_PATH'] and counts['MQ_TX_RING'] and counts['MQ_UNIFIED_GRANT'],counts
+  if p.name.endswith('_test.go') or p.is_symlink():continue
+  matches=pattern.findall(p.read_text())
+  if not matches:continue
+  for name in matches:counts[name]+=1
+  helpers.add(p.parent/'mq_android_defaults.go')
+for p in sorted(helpers):
+ s=p.read_text()
+ assert 'func mqAndroidDefault(' in s,p
+ s,n=re.subn(r'value\s*==\s*""\s*&&\s*runtime\.GOOS\s*==\s*"android"','value == ""',s)
+ assert n==1,(p,n)
+ s,n=re.subn(r'^import "runtime"\n','',s,flags=re.M)
+ assert n==1 and 'runtime.' not in s,p
+ p.write_text(s);changed.add(p)
+# The upstream preparer explicitly allows removal of TUN_QUANTUM diagnostics.
+assert all(counts[k]>0 for k in flags[:-1]),counts
+assert helpers,counts
 for k,v in counts.items():print('MIRZA_OPTIMIZATION_DEFAULT',k,v,flush=True)
+print('MIRZA_DEFAULT_HELPERS',len(helpers),flush=True)
 for src,dst in (
  ('audit-pin-test.go.src',mod/'transport/audit_pin_test.go'),
  ('audit-hy2-batch-test.go.src',core/'common/hysteria2wire/audit_batch_test.go'),

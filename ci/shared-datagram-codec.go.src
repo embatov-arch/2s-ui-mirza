@@ -1,0 +1,55 @@
+//go:build linux && (amd64 || arm64)
+
+package tuicbridge
+
+import (
+ "encoding/binary"
+ "mirzaquic/purego/tuicwire"
+)
+
+// 0xfe is not a valid TUIC address type. It exists only inside the shared
+// descriptor, never on the network. The Hysteria2 association is 32-bit.
+const hy2MetadataTag byte = 0xfe
+const maxHY2Destination = 261 // 255-byte host, colon, five-digit port
+const MaxDatagramAddress = max(tuicwire.MaxAddress, 5+maxHY2Destination)
+const maxDatagramHeader = max(tuicwire.MaxPacketHeader, 8+2+maxHY2Destination)
+
+func EncodeHysteria2Address(dst []byte, session uint32, address string)(int,error){
+ if len(address)==0||len(address)>maxHY2Destination||len(dst)<5+len(address){return 0,tuicwire.ErrPacket}
+ dst[0]=hy2MetadataTag
+ binary.BigEndian.PutUint32(dst[1:5],session)
+ copy(dst[5:],address)
+ return 5+len(address),nil
+}
+func hy2Address(a []byte)bool{return len(a)>0&&a[0]==hy2MetadataTag}
+func hy2VarintLen(n int)int{if n<64{return 1};return 2}
+func packetHeaderLen(a []byte)int{
+ if hy2Address(a){n:=max(0,len(a)-5);return 8+hy2VarintLen(n)+n}
+ return tuicwire.FixedPacketHeader+len(a)
+}
+func packetFragmentPlan(p Packet,limit int)(int,int,error){
+ if !hy2Address(p.Address){return tuicwire.FragmentPlan(len(p.Payload),limit,len(p.Address),1)}
+ n:=len(p.Address)-5
+ if n<1||n>maxHY2Destination||len(p.Payload)>65535{return 0,0,tuicwire.ErrPacket}
+ chunk:=min(65535,limit-packetHeaderLen(p.Address))
+ if chunk<=0{return 0,0,tuicwire.ErrPacket}
+ total:=max(1,(len(p.Payload)+chunk-1)/chunk)
+ if total>255{return 0,0,tuicwire.ErrPacket}
+ return chunk,total,nil
+}
+func packetFragmentAddress(a []byte,index int)[]byte{
+ if index!=0&&!hy2Address(a){return []byte{0xff}}
+ return a
+}
+func packetHeader(dst []byte,p Packet,total,index int,address []byte,payloadLen int)([]byte,error){
+ if !hy2Address(address){return tuicwire.Header(dst,p.Association,p.Sequence,total,index,address,payloadLen)}
+ n:=len(address)-5
+ size:=packetHeaderLen(address)
+ if n<1||n>maxHY2Destination||total<1||total>255||index<0||index>=total||payloadLen<0||payloadLen>65535||cap(dst)<size{return nil,tuicwire.ErrPacket}
+ dst=dst[:size]
+ copy(dst[:4],address[1:5])
+ binary.BigEndian.PutUint16(dst[4:6],p.Sequence)
+ dst[6],dst[7]=byte(index),byte(total)
+ if n<64{dst[8]=byte(n);copy(dst[9:],address[5:])}else{binary.BigEndian.PutUint16(dst[8:10],uint16(n)|0x4000);copy(dst[10:],address[5:])}
+ return dst,nil
+}

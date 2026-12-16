@@ -131,6 +131,7 @@ jobs:
           python3 ci/repair-clean-panel.py .mirza-j3
           python3 ci/hy2-controller.py .mirza-j3
           python3 ci/audit-core-fix.py .mirza-j3
+          python3 ci/shared-hy2-tx.py .mirza-j3
 
           test ! -d .mirza-j3/trace-deps/quic-go
           test ! -d .mirza-j3/trace-deps/sing-quic
@@ -147,7 +148,7 @@ jobs:
             -o "$GITHUB_WORKSPACE/dist/sing-box-mirza" ./cmd/sing-box
           CGO_ENABLED=1 go test -race -p=2 -tags "$TAGS" \
             -ldflags=-checklinkname=0 -count=1 -v -timeout=5m \
-            ./common/hysteria2wire mirzaquic/purego/transport \
+            ./common/hysteria2wire mirzaquic/purego/transport mirzaquic/purego/tuicbridge \
             -run '^(TestAudit|TestDatagramInbox|TestMirzaNativeUDP|TestEstablishAndTransfer$)' \
             2>&1 | tee "$GITHUB_WORKSPACE/dist/core-race.log"
           cd "$GITHUB_WORKSPACE/dist"
