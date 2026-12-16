@@ -186,14 +186,53 @@ for directory in (panel / "core", core, quic):
             changed.append(p)
             print("MOVED_SHARED_IMPORT", p)
 
+
+# Retain the old Brutal implementation exclusively for
+# the remaining legacy Hysteria2 interoperability path.
+# Mirza QUIC uses its own existing recovery controller.
+
+old_cc = old / "congestion"
+new_cc = quic / "hysteria2/internal/legacycongestion"
+
+assert old_cc.is_dir(), old_cc
+assert not new_cc.exists(), new_cc
+
+shutil.copytree(old_cc, new_cc)
+
+old_import = base + "/hysteria/congestion"
+new_import = base + "/hysteria2/internal/legacycongestion"
+
+for p in new_cc.rglob("*.go"):
+    changed.append(p)
+
+for name in ("client.go", "service.go"):
+    p = quic / "hysteria2" / name
+    s = p.read_text()
+
+    assert s.count('"' + old_import + '"') == 1, p
+
+    s = s.replace(
+        '"' + old_import + '"',
+        '"' + new_import + '"'
+    )
+
+    p.write_text(s)
+    changed.append(p)
+
+    print("MOVED_LEGACY_CONGESTION_IMPORT", p)
+
+print("MIRZA_LEGACY_BRUTAL_ISOLATED=PASS")
+
 # Verify that nothing still imports Hysteria1.
 for directory in (panel / "core", core, quic):
     for p in directory.rglob("*.go"):
         if old in p.parents:
             continue
-        assert not pattern(base + "/hysteria").search(
-            p.read_text()
-        ), p
+        source = p.read_text()
+        assert not re.search(
+            r'"' + re.escape(base + "/hysteria") + r'(?:/[^"]*)?"',
+            source
+        ), ("Retired Hysteria1 import remains", p)
 
 sp.check_call([
     "gofmt", "-w",
