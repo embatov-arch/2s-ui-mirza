@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Exercise the packaged S-UI executable, not an independently built test core."""
+import argparse, contextlib, http.server, json, os, pathlib, shutil, socket, sqlite3, struct, subprocess, tempfile, threading, time
+
+ap=argparse.ArgumentParser()
+ap.add_argument('binary', type=pathlib.Path)
+ap.add_argument('--internet', action='store_true', help='also require external HTTPS through each proxy')
+ap.add_argument('--logs', type=pathlib.Path, default=pathlib.Path('mirza-e2e-logs'))
+a=ap.parse_args(); binary=a.binary.resolve(); logs=a.logs.resolve(); logs.mkdir(parents=True,exist_ok=True)
+assert binary.is_file(), binary
+uid='b831381d-6324-4d53-ad4f-8cda48b30811'; payload=os.urandom(1024*1024)
+reserved=set(); failures=[]
+def port(kind=socket.SOCK_STREAM):
+    while True:
+        with socket.socket(socket.AF_INET,kind) as s:
+            s.bind(('127.0.0.1',0)); p=s.getsockname()[1]
+        if p not in reserved: reserved.add(p); return p
+
+def put(c,k,v):
+    cur=c.execute('update settings set value=? where key=?',(str(v),k))
+    if cur.rowcount!=1: raise RuntimeError('missing setting '+k)
+
+def blob(x): return json.dumps(x).encode()
+
+def prepare(p):
+    p.mkdir(); shutil.copy2(binary,p/'sui')
+    lib=binary.parent/'libcronet.so'
+    if lib.exists(): shutil.copy2(lib,p/lib.name)
+    if os.getuid()==0:
+        import pwd
+        u=pwd.getpwnam('nobody'); os.chown(p,u.pw_uid,u.pw_gid)
+        for f in p.iterdir(): os.chown(f,u.pw_uid,u.pw_gid)
+
+def env(p): return {'PATH':os.environ.get('PATH','/usr/bin:/bin'),'HOME':str(p),'LD_LIBRARY_PATH':str(p)}
+
+@contextlib.contextmanager
+def running(p,name):
+    path=logs/(name+'.log')
+    cmd=[str(p/'sui')]
+    if os.getuid()==0:
+        cmd=['setpriv','--reuid=nobody','--regid=nogroup','--clear-groups','--no-new-privs',*cmd]
+    with path.open('w') as f:
+        pr=subprocess.Popen(cmd,cwd=p,env=env(p),stdout=f,stderr=subprocess.STDOUT)
+        try: yield pr,path
+        finally:
+            if pr.poll() is None: pr.terminate()
+            try: pr.wait(timeout=5)
+            except subprocess.TimeoutExpired: pr.kill(); pr.wait()
+
+def wait_log(pr,path,needle,limit=15):
+    end=time.monotonic()+limit
+    while time.monotonic()<end:
+        s=path.read_text(errors='replace')
+        if needle in s: return
+        if pr.poll() is not None or 'start sing-box err:' in s: break
+        time.sleep(.1)
+    raise RuntimeError(f'{path.name}: missing {needle!r}\n{path.read_text(errors="replace")}')
+
+def exact(s,n):
+    b=bytearray()
+    while len(b)<n:
+        v=s.recv(n-len(b))
+        if not v: raise EOFError('SOCKS closed')
+        b.extend(v)
+    return bytes(b)
+
+def udp_probe(proxy,target):
+    with socket.create_connection(('127.0.0.1',proxy),timeout=10) as c, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as u:
+        c.sendall(b'\x05\x01\x00'); assert exact(c,2)==b'\x05\x00'
+        c.sendall(b'\x05\x03\x00\x01'+b'\x00'*6)
+        h=exact(c,4); assert h[:3]==b'\x05\x00\x00',h
+        if h[3]==1: host=socket.inet_ntoa(exact(c,4))
+        elif h[3]==3: host=exact(c,exact(c,1)[0]).decode()
+        elif h[3]==4: host=socket.inet_ntop(socket.AF_INET6,exact(c,16))
+        else: raise RuntimeError(h)
+        if host in ('0.0.0.0','::'): host='127.0.0.1'
+        relay=(host,struct.unpack('!H',exact(c,2))[0]); u.settimeout(3)
+        header=b'\x00\x00\x00\x01'+socket.inet_aton('127.0.0.1')+struct.pack('!H',target)
+        for n in (64,1200,4096,4097,8192,9000):
+            v=os.urandom(n);u.sendto(header+v,relay)
+            try:
+                got,_=u.recvfrom(65535)
+                assert got==header+v,(n,len(got),got[:10])
+                print('UDP PASS',n,flush=True)
+            except (TimeoutError,AssertionError) as e:
+                failures.append((label,n,type(e).__name__));print('UDP FAIL',label,n,type(e).__name__,flush=True)
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200);self.send_header('Content-Length',str(len(payload)));self.end_headers();self.wfile.write(payload)
+    def log_message(self,*args): pass
+
+with tempfile.TemporaryDirectory(prefix='mirza-e2e-') as tmp:
+    root=pathlib.Path(tmp);root.chmod(0o755)
+    cert=root/'cert.pem';key=root/'key.pem'
+    subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-keyout',str(key),'-out',str(cert),'-days','1','-subj','/CN=t.example.com','-addext','subjectAltName=DNS:t.example.com'],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    cert.chmod(0o644)
+    if os.getuid()==0:
+        import pwd
+        u=pwd.getpwnam('nobody');os.chown(key,u.pw_uid,u.pw_gid)
+    # Initialize separate seed database and immediately stop; never touch production.
+    seed=root/'seed';prepare(seed)
+    cmd=[str(seed/'sui'),'setting','-port',str(port()),'-subPort',str(port())]
+    if os.getuid()==0:cmd=['setpriv','--reuid=nobody','--regid=nogroup','--clear-groups','--no-new-privs',*cmd]
+    subprocess.run(cmd,cwd=seed,env=env(seed),check=True,stdout=subprocess.DEVNULL,timeout=20)
+    http=http.server.ThreadingHTTPServer(('127.0.0.1',port()),Handler)
+    threading.Thread(target=http.serve_forever,daemon=True).start()
+    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+        udp.bind(('127.0.0.1',0)); udp_port=udp.getsockname()[1]
+        def echo():
+            try:
+                while True:
+                    b,addr=udp.recvfrom(65535);udp.sendto(b,addr)
+            except OSError: pass
+        threading.Thread(target=echo,daemon=True).start()
+        for mode,obfs in [('tuic',False),('hysteria2',False),('hysteria2',True)]:
+            label=mode+('-salamander' if obfs else ''); print('TEST',label,flush=True)
+            qp=port(socket.SOCK_DGRAM); sp=port(); dirs=[]
+            for server in (True,False):
+                p=root/(label+('-server' if server else '-client'));prepare(p);dirs.append(p)
+                (p/'db').mkdir()
+                with sqlite3.connect(seed/'db/s-ui.db') as c,sqlite3.connect(p/'db/s-ui.db') as d: c.backup(d)
+                with sqlite3.connect(p/'db/s-ui.db') as c:
+                    for table in ('inbounds','outbounds','clients'):c.execute('delete from '+table)
+                    for k,v in [('webPort',port()),('subPort',port()),('webListen','127.0.0.1'),('subListen','127.0.0.1')]:put(c,k,v)
+                    put(c,'config',json.dumps({'log':{'level':'debug'},'route':{'final':'direct' if server else 'proxy'}}))
+                    tls={'enabled':True,'alpn':['h3'],'certificate_path':str(cert)}
+                    user={'name':'test','password':'test'}
+                    if mode=='tuic': user['uuid']=uid
+                    if server:
+                        typ=mode;opts={'listen':'127.0.0.1','listen_port':qp,'tls':{**tls,'key_path':str(key)}}
+                        if mode=='tuic':opts['congestion_control']='bbr'
+                        if obfs:opts['obfs']={'type':'salamander','password':'audit-test'}
+                        c.execute('insert into outbounds(type,tag,options) values(?,?,?)',('direct','direct',b'{}'))
+                    else:
+                        typ='mixed';opts={'listen':'127.0.0.1','listen_port':sp}
+                        o={'server':'127.0.0.1','server_port':qp,'password':'test','tls':{**tls,'server_name':'t.example.com'}}
+                        if mode=='tuic':o.update(uuid=uid,congestion_control='bbr',udp_relay_mode='native')
+                        if obfs:o['obfs']={'type':'salamander','password':'audit-test'}
+                        c.execute('insert into outbounds(type,tag,options) values(?,?,?)',(mode,'proxy',blob(o)))
+                    cur=c.execute('insert into inbounds(type,tag,enable,options,addrs,out_json) values(?,?,?,?,?,?)',(typ,'probe-in',1,blob(opts),b'[]',b'{}'))
+                    if server:c.execute('insert into clients(enable,name,config,inbounds,links,volume,expiry,up,down) values(?,?,?,?,?,?,?,?,?)',(1,'test',blob({mode:user}),blob([cur.lastrowid]),b'[]',0,0,0,0))
+                if os.getuid()==0:
+                    import pwd
+                    u=pwd.getpwnam('nobody')
+                    for f in [p/'db',*(p/'db').iterdir()]:os.chown(f,u.pw_uid,u.pw_gid)
+            with running(dirs[0],label+'-server') as (srv,sl),running(dirs[1],label+'-client') as (cli,cl):
+                wait_log(srv,sl,'INFO - sing-box started');wait_log(cli,cl,'INFO - sing-box started')
+                wait_log(srv,sl,'MIRZAQUIC_NATIVE_SERVER=OK' if mode=='tuic' else 'MIRZA_HYSTERIA2_NATIVE_INBOUND')
+                curl=['curl','-fsS','--noproxy','','--socks5',f'127.0.0.1:{sp}','--max-time','20']
+                got=subprocess.check_output([*curl,f'http://127.0.0.1:{http.server_port}/'],env=env(dirs[1]));assert got==payload,(label,len(got))
+                print('TCP HTTP PASS',len(got),flush=True)
+                udp_probe(sp,udp_port)
+                if a.internet:
+                    # --socks5 resolves the hostname on the runner; the HTTPS/TLS connection itself is relayed.
+                    try:
+                        result=subprocess.check_output([*curl,'https://example.com/'],env=env(dirs[1]));assert b'Example Domain' in result
+                        print('EXTERNAL HTTPS PASS',len(result),flush=True)
+                    except (subprocess.CalledProcessError,AssertionError) as e:
+                        failures.append((label,'internet',type(e).__name__));print('EXTERNAL HTTPS FAIL',label,flush=True)
+                if mode=='tuic':wait_log(cli,cl,'MIRZAQUIC_PUREGO_SESSION=OK')
+                assert f'outbound/{mode}[proxy]' in cl.read_text(errors='replace')
+            print('ARTIFACT '+('FAIL' if any(f[0]==label for f in failures) else 'PASS'),label,flush=True)
+    http.shutdown();http.server_close()
+if failures: raise SystemExit('MIRZA_ARTIFACT_E2E_FAIL '+repr(failures))
+print('MIRZA_ARTIFACT_E2E_PASS',flush=True)
