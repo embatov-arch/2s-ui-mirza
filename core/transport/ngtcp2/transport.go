@@ -30,6 +30,7 @@ const (
 type Conn struct {
 	engine *C.mq_engine
 	file   *os.File
+	previous *os.File
 }
 
 func ptr(b []byte) *C.uint8_t { return (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(b))) }
@@ -135,6 +136,7 @@ func (c *Conn) Close() {
 		C.mq_free(c.engine)
 		c.engine = nil
 		c.file.Close()
+		if c.previous!=nil{c.previous.Close();c.previous=nil}
 	}
 }
 

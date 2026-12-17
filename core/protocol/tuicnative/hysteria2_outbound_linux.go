@@ -9,6 +9,7 @@ import (
     "os"
     "slices"
     "strings"
+    "time"
 
     "github.com/sagernet/sing-box/adapter"
     "github.com/sagernet/sing-box/adapter/outbound"
@@ -24,16 +25,16 @@ func RegisterHysteria2Outbound(registry *outbound.Registry) {
     outbound.Register[option.Hysteria2OutboundOptions](registry,C.TypeHysteria2,NewHysteria2Outbound)
 }
 
-// First native profile: verified TLS, optional Salamander/Gecko, no Realm/hopping,
+// First native profile: verified TLS, optional Salamander/Gecko and port hopping, no Realm,
 // BBR auto bandwidth. Unsupported options fail closed. No quic-go fallback.
 func NewHysteria2Outbound(ctx context.Context,router adapter.Router,logger log.ContextLogger,tag string,options option.Hysteria2OutboundOptions)(adapter.Outbound,error){
     t:=options.TLS
     if t==nil||!t.Enabled{return nil,C.ErrTLSRequired}
     if err:=validateNativeOptions(t,options.QUICOptions);err!=nil{return nil,err}
     if options.Password==""||strings.IndexByte(options.Password,0)>=0{return nil,errors.New("invalid Hysteria2 password")}
-    if options.Realm!=nil||len(options.ServerPorts)>0||options.HopInterval!=0||options.HopIntervalMax!=0 {
-        return nil,errors.New("native Hysteria2: Realm and port hopping are not implemented")
-    }
+    if options.Realm!=nil{return nil,errors.New("native Hysteria2: Realm not implemented")}
+    hops,hopMin,hopMax,err:=parseHopOptions(options.ServerPorts,time.Duration(options.HopInterval),time.Duration(options.HopIntervalMax))
+    if err!=nil{return nil,err}
     salamander:=""
     gecko:=false
     minp,maxp:=0,0
@@ -68,6 +69,7 @@ func NewHysteria2Outbound(ctx context.Context,router adapter.Router,logger log.C
     client.hysteria2=true
     client.salamander=salamander
     client.gecko,client.geckoMin,client.geckoMax=gecko,minp,maxp
+    client.hopPorts,client.hopMin,client.hopMax=hops,hopMin,hopMax
     client.udpDisabled=!slices.Contains(network,N.NetworkUDP)
     logger.Info("mirzaquic native Hysteria2 outbound enabled (ngtcp2 + nghttp3)")
     return &Outbound{Adapter:outbound.NewAdapterWithDialerOptions(C.TypeHysteria2,tag,network,options.DialerOptions),logger:logger,client:client},nil

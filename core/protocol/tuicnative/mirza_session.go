@@ -34,6 +34,8 @@ type mirzaClient struct {
 	salamander string
 	gecko bool
 	geckoMin,geckoMax int
+	hopPorts []hopRange
+	hopMin,hopMax time.Duration
 	mu                       sync.Mutex
 	current                  *mirzaSession
 	pending                  *mirzaOffer
@@ -50,6 +52,7 @@ type mirzaSession struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	raw       net.Conn
+	hopPeer M.Socksaddr
 	conn      *mq.EventConn
 	closeOnce sync.Once
 	users     int // owner.mu
@@ -122,7 +125,9 @@ func mirzaSocketFile(raw net.Conn) (*os.File, error) {
 	return nil, errors.New("mirzaquic: nil socket")
 }
 func (c *mirzaClient) openSession(ctx context.Context) (*mirzaSession, error) {
-	raw, e := c.dialer.DialContext(ctx, "udp", c.server)
+	destination:=c.server
+	if len(c.hopPorts)>0 {destination.Port=pickHopPort(c.hopPorts)}
+	raw, e := c.dialer.DialContext(ctx, "udp", destination)
 	if e != nil {
 		return nil, e
 	}
@@ -132,6 +137,11 @@ func (c *mirzaClient) openSession(ctx context.Context) (*mirzaSession, error) {
 			_ = raw.Close()
 		}
 	}()
+	var hopPeer M.Socksaddr
+	if len(c.hopPorts)>0 {
+		hopPeer=M.SocksaddrFromNet(raw.RemoteAddr()).Unwrap()
+		if !hopPeer.IsIP()||hopPeer.Port!=destination.Port{return nil,errors.New("port hopping requires a connected UDP peer matching the selected port")}
+	}
 	file, e := mirzaSocketFile(raw)
 	if e != nil {
 		return nil, e
@@ -174,7 +184,7 @@ func (c *mirzaClient) openSession(ctx context.Context) (*mirzaSession, error) {
 		}
 	}
 	sessionCtx, cancel := context.WithCancel(c.ctx)
-	s := &mirzaSession{owner: c, ctx: sessionCtx, cancel: cancel, raw: raw, conn: conn, packets: make(map[uint32]*mirzaPacketConn), udpOK: udpOK}
+	s := &mirzaSession{owner: c, ctx: sessionCtx, cancel: cancel, raw: raw, hopPeer: hopPeer, conn: conn, packets: make(map[uint32]*mirzaPacketConn), udpOK: udpOK}
 	ok = true
 	fmt.Fprintln(os.Stderr, "MIRZAQUIC_NATIVE_SESSION=OK")
 	return s, nil
@@ -229,6 +239,7 @@ func (c *mirzaClient) complete(p *mirzaOffer, ctx context.Context) {
 	if e == nil {
 		c.current = s
 		go s.receive()
+		if len(c.hopPorts)>0 {go s.hopLoop()}
 		if !c.hysteria2 && c.heartbeat > 0 {
 			go s.heartbeats(c.heartbeat)
 		}

@@ -64,7 +64,7 @@ struct mq_engine {
     ngtcp2_crypto_conn_ref ref;
     SSL_CTX *ctx;
     SSL *ssl;
-    int fd,failed;
+    int fd,prev_fd,failed;
     uint8_t alpn[256];
     struct sockaddr_storage local,remote;
     ngtcp2_path path;
@@ -257,7 +257,7 @@ mq_engine *mq_new_with_obfs(int fd, const char *ca_file, const char *hostname, c
     if (!p) return NULL;
     SSL_CTX *ctx=NULL; SSL *ssl=NULL;
     int rv=0; const char *stage="socket";
-    p->fd=fd;
+    p->fd=fd;p->prev_fd=-1;
     if(password && *password) {
         if(strlen(password)>HY2_OBFS_PASS_MAX)goto done;
         hy2_salamander_init(&p->sm,password);p->salamander=1;
@@ -305,6 +305,36 @@ mq_engine *mq_new_with_salamander(int fd,const char *ca_file,const char *hostnam
 }
 mq_engine *mq_new(int fd,const char *ca_file,const char *hostname,const char *alpn,int cc) {
     return mq_new_with_salamander(fd,ca_file,hostname,alpn,cc,NULL);
+}
+/* Same logical QUIC path across Hysteria2 port hops, as in Steer.
+ * The Go control plane creates/protects the connected UDP sockets.
+ * The engine exclusively polls and reads the current and previous socket.
+ * Ownership of both descriptors stays with Conn. No packet relay in Go. */
+int mq_rotate_socket(mq_engine *p,int fd) {
+    if(!p||p->failed||fd<0||fd==p->fd||fd==p->prev_fd)return -1;
+    struct sockaddr_storage peer={0};socklen_t n=sizeof(peer);
+    if(getpeername(fd,(struct sockaddr*)&peer,&n)!=0||peer.ss_family!=p->remote.ss_family)return -1;
+    if(peer.ss_family==AF_INET){
+        struct sockaddr_in *a=(void*)&peer,*b=(void*)&p->remote;
+        if(a->sin_addr.s_addr!=b->sin_addr.s_addr)return -1;
+    }else if(peer.ss_family==AF_INET6){
+        struct sockaddr_in6 *a=(void*)&peer,*b=(void*)&p->remote;
+        if(memcmp(&a->sin6_addr,&b->sin6_addr,sizeof(a->sin6_addr))||a->sin6_scope_id!=b->sin6_scope_id)return -1;
+    }else return -1;
+    int type=0;socklen_t tl=sizeof(type);
+    if(getsockopt(fd,SOL_SOCKET,SO_TYPE,&type,&tl)!=0||type!=SOCK_DGRAM)return -1;
+    if(p->gro){int one=1;if(setsockopt(fd,IPPROTO_UDP,UDP_GRO,&one,sizeof(one))!=0)return -1;}
+    /* Keep the native receive/send buffer sizing after the dialer has
+     * already applied bind, mark, network and socket-protect policy. */
+    const int opts[]={SO_RCVBUF,SO_SNDBUF};
+    for(size_t i=0;i<sizeof(opts)/sizeof(opts[0]);i++){
+        int val=0;socklen_t vl=sizeof(val);
+        if(getsockopt(p->fd,SOL_SOCKET,opts[i],&val,&vl)==0&&val>0){
+            val/=2;(void)setsockopt(fd,SOL_SOCKET,opts[i],&val,sizeof(val));
+        }
+    }
+    p->prev_fd=p->fd;p->fd=fd;
+    return 0;
 }
 int mq_ready(mq_engine *p) {
     if (!p || p->failed) return -1;
@@ -651,13 +681,22 @@ int mq_step(mq_engine *p,int wait_ms) {
     if(!p || p->failed)return -1;
     p->steps++;
     int progress=0,rv=0;
+    for(unsigned sockidx=0;sockidx<2;sockidx++) {
+    int rxfd=sockidx?p->prev_fd:p->fd;
+    if(rxfd<0)continue;
     for(unsigned i=0;i<64;i++) {
         struct iovec iov={.iov_base=p->input,.iov_len=sizeof(p->input)};
         union {struct cmsghdr align; unsigned char data[CMSG_SPACE(sizeof(int))];} ctrl={0};
         struct msghdr m={.msg_iov=&iov,.msg_iovlen=1,.msg_control=ctrl.data,.msg_controllen=sizeof(ctrl.data)};
         p->rx_calls++;
-        ssize_t n=recvmsg(p->fd,&m,MSG_DONTWAIT);
-        if(n<0){if(errno==EAGAIN || errno==EWOULDBLOCK)break;if(errno==EINTR)continue;goto fail;}
+        ssize_t n=recvmsg(rxfd,&m,MSG_DONTWAIT);
+        if(n<0){
+            if(errno==EAGAIN||errno==EWOULDBLOCK)break;
+            if(errno==EINTR||errno==EMSGSIZE)continue;
+            /* ICMP from the retired socket cannot kill the live path. */
+            if(sockidx)break;
+            goto fail;
+        }
         if(!n)continue;
         if(m.msg_flags&(MSG_TRUNC|MSG_CTRUNC)){rv=NGTCP2_ERR_CALLBACK_FAILURE;goto fail;}
         size_t seg=(size_t)n;
@@ -683,6 +722,7 @@ int mq_step(mq_engine *p,int wait_ms) {
             p->rx_packets++;progress=1;
         }
     }
+    }
     uint64_t now=mq_now();
     if(ngtcp2_conn_get_expiry2(p->conn)<=now){rv=ngtcp2_conn_handle_expiry(p->conn,now);if(rv!=0)goto fail;}
     if(mq_ready(p)<0)goto fail;
@@ -695,9 +735,9 @@ int mq_step(mq_engine *p,int wait_ms) {
         now=mq_now();uint64_t expiry=ngtcp2_conn_get_expiry2(p->conn);
         uint64_t delay=expiry>now?expiry-now:0;uint64_t ms=delay/1000000+!!(delay%1000000);
         if(ms<(uint64_t)wait_ms)wait_ms=(int)ms;
-        struct pollfd fd={.fd=p->fd,.events=POLLIN|(p->pending_packet?POLLOUT:0)};
+        struct pollfd fds[2]={{.fd=p->fd,.events=POLLIN|(p->pending_packet?POLLOUT:0)},{.fd=p->prev_fd,.events=POLLIN}};
         p->poll_calls++;
-        if(poll(&fd,1,wait_ms)<0 && errno!=EINTR)goto fail;
+        if(poll(fds,2,wait_ms)<0 && errno!=EINTR)goto fail;
     }
     for(mq_stream *t=p->streams,*next;t;t=next){
         next=t->next;
@@ -762,15 +802,16 @@ int mq_wake_signal(int fd){
     return n==sizeof(one)||(n<0&&errno==EAGAIN)?0:-1;
 }
 /* This function owns no engine pointer and is safe outside the Go mutex. */
-int mq_poll_fds(int sock,int wake,int want_write,int timeout){
-    struct pollfd fds[2]={{.fd=sock,.events=POLLIN|(want_write?POLLOUT:0)},
-                         {.fd=wake,.events=POLLIN}};
-    int n=poll(fds,2,timeout);
+int mq_poll_fds_with_previous(int sock,int previous,int wake,int want_write,int timeout){
+    struct pollfd fds[3]={{.fd=sock,.events=POLLIN|(want_write?POLLOUT:0)},
+                         {.fd=wake,.events=POLLIN},{.fd=previous,.events=POLLIN}};
+    int n=poll(fds,3,timeout);
     if(n<0)return errno==EINTR?0:-1;
     if(fds[0].revents&POLLNVAL || fds[1].revents&(POLLNVAL|POLLERR|POLLHUP))return -1;
     if(fds[1].revents&POLLIN){uint64_t v;ssize_t r;do{r=read(wake,&v,sizeof(v));}while(r<0&&errno==EINTR);}
     return 0;
 }
+int mq_poll_fds(int sock,int wake,int want_write,int timeout){return mq_poll_fds_with_previous(sock,-1,wake,want_write,timeout);}
 /* Partial admission is bounded only by the existing shared memory budget. */
 int64_t mq_write_some(mq_engine *p,int64_t id,const uint8_t *data,size_t len,int fin){
     mq_stream *s=find_stream(p,id);

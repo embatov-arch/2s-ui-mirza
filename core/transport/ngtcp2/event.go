@@ -32,7 +32,10 @@ type EventConn struct {
 	sleeping, closing bool
 	err               error
 	done              chan struct{}
+	rotation *socketRotation
 }
+
+type socketRotation struct {file *os.File;done chan error}
 
 func DialEvent(ctx context.Context, sock *net.UDPConn, ca, host, alpn string, cc CongestionControl) (*EventConn, error) {
 	raw, e := New(sock, ca, host, alpn, cc)
@@ -110,10 +113,36 @@ func (c *EventConn) signalLocked() {
 		c.err = errors.New("eventfd signal failed")
 	}
 }
+// RotateSocket transfers ownership of a protected, connected UDP fd.
+// The event-loop owner switches descriptors after poll has returned; no
+// other goroutine can close a descriptor still in a native poll call.
+func (c *EventConn) RotateSocket(file *os.File) error {
+    if file==nil{return errors.New("missing hop socket")}
+    c.mu.Lock()
+    if err:=c.stateLocked(context.Background());err!=nil{
+        c.mu.Unlock();file.Close();return err
+    }
+    if c.rotation!=nil{c.mu.Unlock();file.Close();return errors.New("socket rotation already pending")}
+    r:=&socketRotation{file:file,done:make(chan error,1)}
+    c.rotation=r;c.signalLocked();c.mu.Unlock()
+    return <-r.done
+}
+func (c *EventConn) applyRotationLocked(){
+    r:=c.rotation
+    if r==nil{return}
+    c.rotation=nil
+    if C.mq_rotate_socket(c.raw.engine,C.int(r.file.Fd()))!=0{
+        r.file.Close();r.done<-errors.New("native port hop socket rejected");return
+    }
+    if c.raw.previous!=nil{c.raw.previous.Close()}
+    c.raw.previous=c.raw.file;c.raw.file=r.file
+    r.done<-nil
+}
 func (c *EventConn) loop() {
 	c.mu.Lock()
 	defer func() {
 		c.closing = true
+		if r:=c.rotation;r!=nil{c.rotation=nil;r.file.Close();r.done<-net.ErrClosed}
 		c.raw.Close()
 		C.mq_wake_close(c.wake)
 		c.cond.Broadcast()
@@ -121,6 +150,7 @@ func (c *EventConn) loop() {
 		close(c.done)
 	}()
 	for !c.closing && c.err == nil {
+		c.applyRotationLocked()
 		rv := C.mq_step(c.raw.engine, 0)
 		if rv < 0 {
 			c.err = errors.New("native QUIC processing failed")
@@ -135,9 +165,11 @@ func (c *EventConn) loop() {
 		var write C.int
 		timeout := C.mq_wait_state(c.raw.engine, &write)
 		fd := C.int(c.raw.file.Fd())
+		prev:=C.int(-1)
+		if c.raw.previous!=nil{prev=C.int(c.raw.previous.Fd())}
 		c.sleeping = true
 		c.mu.Unlock()
-		rv = C.mq_poll_fds(fd, c.wake, write, timeout)
+		rv = C.mq_poll_fds_with_previous(fd,prev,c.wake,write,timeout)
 		c.mu.Lock()
 		c.sleeping = false
 		if rv < 0 {

@@ -9,6 +9,7 @@ mq_engine *mq_new_with_salamander(int fd,const char *ca,const char *host,const c
 mq_engine *mq_new_with_obfs(int fd,const char *ca,const char *host,const char *alpn,int cc,const char *password,int gecko,unsigned minp,unsigned maxp);
 void mq_free(mq_engine *p);
 int mq_ready(mq_engine *p);
+int mq_rotate_socket(mq_engine *p,int fd);
 int mq_h3_start(mq_engine *p,const char *password);
 int mq_h3_status(mq_engine *p,int *udp);
 int mq_step(mq_engine *p, int wait_ms);
@@ -30,6 +31,7 @@ int mq_wake_new(void);
 void mq_wake_close(int fd);
 int mq_wake_signal(int fd);
 int mq_poll_fds(int sock,int wake,int want_write,int timeout);
+int mq_poll_fds_with_previous(int sock,int previous,int wake,int want_write,int timeout);
 int64_t mq_write_some(mq_engine *p,int64_t id,const uint8_t *data,size_t len,int fin);
 int mq_abort(mq_engine *p,int64_t id,uint64_t code);
 size_t mq_max_datagram(mq_engine *p);
