@@ -103,7 +103,34 @@ jobs:
             echo "Legacy QUIC still reachable from native TUIC package" >&2
             exit 1
           fi
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.16.0
+      - name: Build patched Zeptun for the combined native core
+        run: |
+          git clone --no-checkout https://github.com/Noisemux/zeptun.git "$RUNNER_TEMP/zeptun"
+          git -C "$RUNNER_TEMP/zeptun" checkout --detach 7b584572a46facce35cbc2ba1657fa4ce1973d13
+          bash scripts/prepare-zeptun-native.sh "$RUNNER_TEMP/zeptun"
+          (cd "$RUNNER_TEMP/zeptun" && zig build -Doptimize=ReleaseSafe --summary all)
       - name: Compile panel registry with native QUIC selected
         run: |
           source "$RUNNER_TEMP/native-quic/cgo.env"
           go test -mod=mod -tags with_ngtcp2,with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip -ldflags=-checklinkname=0 ./core -run '^$'
+      - name: Build combined native core and inspect remaining legacy consumers
+        run: |
+          source "$RUNNER_TEMP/native-quic/cgo.env"
+          export CGO_CFLAGS="$CGO_CFLAGS -I$RUNNER_TEMP/zeptun/include"
+          export CGO_LDFLAGS="$CGO_LDFLAGS -L$RUNNER_TEMP/zeptun/zig-out/lib -Wl,-rpath,$RUNNER_TEMP/zeptun/zig-out/lib -lzeptun"
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/zeptun/zig-out/lib:${LD_LIBRARY_PATH:-}"
+          tags=with_ngtcp2,with_zeptun,with_zeptun_native,with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip
+          go test -mod=mod -tags "$tags" -ldflags=-checklinkname=0 -c -o "$RUNNER_TEMP/zeptun-e2e" ./core
+          go list -mod=mod -tags "$tags" -deps -f '{{.ImportPath}} {{join .Imports " "}}' ./core > "$RUNNER_TEMP/native-all-deps"
+          if grep -E '^github.com/sagernet/sing-box/protocol/tun ' "$RUNNER_TEMP/native-all-deps"; then
+            echo "Legacy TUN inbound package still reachable" >&2
+            exit 1
+          fi
+          echo "Remaining sing-tun and legacy QUIC importers:"
+          grep -E ' github.com/(sagernet/(sing-tun|sing-quic|quic-go)|quic-go/quic-go)(/| |$)' "$RUNNER_TEMP/native-all-deps" || true
+      - name: Actual TUN TCP/UDP through Direct and native Hysteria2
+        run: |
+          sudo -n env LD_LIBRARY_PATH="$RUNNER_TEMP/zeptun/zig-out/lib" bash scripts/test-zeptun-e2e.sh "$RUNNER_TEMP/zeptun-e2e"
