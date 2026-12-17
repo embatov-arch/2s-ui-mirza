@@ -1,6 +1,12 @@
 #include "hy2wire.h"
 #include <assert.h>
 #include <string.h>
+struct capture {uint8_t data[8][2700];size_t len[8];unsigned count;};
+static void capture_packet(void *ctx,const uint8_t *data,size_t n){
+    struct capture *c=ctx;
+    assert(c->count<8&&n>0&&n<=sizeof(c->data[0]));
+    memcpy(c->data[c->count],data,n);c->len[c->count++]=n;
+}
 int main(void) {
     uint8_t b[320];
     static const uint8_t want[]={0x44,1,13,'1','9','2','.','0','.','2','.','1',':','4','4','3',0};
@@ -27,5 +33,25 @@ int main(void) {
     assert(hy2_salamander_tx_salt(&sm,salt,b,(const uint8_t*)"hello",5)==13);
     assert(memcmp(b,expected,13)==0);
     assert(hy2_salamander_rx(&sm,b,b,13)==5&&memcmp(b,"hello",5)==0);
+    struct hy2_gecko tx,rx;
+    assert(hy2_gecko_init(&tx,"secret",512,1200)==0);
+    assert(hy2_gecko_init(&rx,"secret",512,1200)==0);
+    uint8_t longpkt[1200],decoded[12000];
+    memset(longpkt,0x9b,sizeof(longpkt));
+    struct capture frames={0};
+    assert(hy2_gecko_tx(&tx,longpkt,sizeof(longpkt),capture_packet,&frames)==0);
+    assert(frames.count>=2&&frames.count<=8);
+    size_t assembled=0;
+    for(unsigned i=frames.count;i>0;i--){
+        assert(frames.len[i-1]>=512&&frames.len[i-1]<=1200);
+        assembled=hy2_gecko_rx(&rx,decoded,frames.data[i-1],frames.len[i-1]);
+        if(i>1)assert(!assembled);
+    }
+    assert(assembled==sizeof(longpkt)&&memcmp(decoded,longpkt,assembled)==0);
+    frames.count=0;longpkt[0]=0x40;
+    assert(hy2_gecko_tx(&tx,longpkt,sizeof(longpkt),capture_packet,&frames)==0&&frames.count==1);
+    assert(hy2_gecko_rx(&rx,decoded,frames.data[0],frames.len[0])==sizeof(longpkt));
+    assert(memcmp(decoded,longpkt,sizeof(longpkt))==0);
+    hy2_gecko_free(&tx);hy2_gecko_free(&rx);
     return 0;
 }

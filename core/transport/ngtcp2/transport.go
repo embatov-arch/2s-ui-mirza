@@ -48,6 +48,9 @@ func NewFile(file *os.File, ca, host, alpn string, cc CongestionControl) (*Conn,
 
 // NewFileWithSalamander takes ownership of the same connected UDP socket.
 func NewFileWithSalamander(file *os.File,ca,host,alpn string,cc CongestionControl,password string)(*Conn,error){
+    return NewFileWithObfs(file,ca,host,alpn,cc,password,false,0,0)
+}
+func NewFileWithObfs(file *os.File,ca,host,alpn string,cc CongestionControl,password string,gecko bool,minp,maxp int)(*Conn,error){
 	a, h, l := C.CString(ca), C.CString(host), C.CString(alpn)
 	defer C.free(unsafe.Pointer(a))
 	defer C.free(unsafe.Pointer(h))
@@ -55,7 +58,10 @@ func NewFileWithSalamander(file *os.File,ca,host,alpn string,cc CongestionContro
     if len(password)>128 || strings.IndexByte(password,0)>=0 {file.Close();return nil,errors.New("invalid Salamander password")}
     p:=C.CString(password)
     defer C.free(unsafe.Pointer(p))
-	engine := C.mq_new_with_salamander(C.int(file.Fd()), a, h, l, C.int(cc),p)
+    var mode C.int
+    if gecko {mode=1}
+    if minp<0||maxp<0||minp>2048||maxp>2048 {file.Close();return nil,errors.New("invalid Gecko packet size")}
+	engine := C.mq_new_with_obfs(C.int(file.Fd()), a, h, l, C.int(cc),p,mode,C.uint(minp),C.uint(maxp))
 	if engine == nil {
 		file.Close()
 		return nil, errors.New("native QUIC init failed")

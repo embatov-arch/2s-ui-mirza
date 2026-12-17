@@ -15,3 +15,6 @@ Pinned upstream splify2/steer 0418206867c5306d9f06cac9c0081d73abc834f2, GPL-3.0.
 ## Native Salamander
 
 The Steer BLAKE2b-256 and Salamander functions now run in the same native socket engine, before send and after receive. Each original QUIC packet gets an independent random salt. Aggregate expansion is performed backwards in place, updating the GSO segment length; GRO input is decoded separately per segment. Retries reuse already encoded bytes. The RNG fallback is changed to fail closed, and transport uses one BoringSSL RAND_bytes call per aggregate. QUIC max packet payload reserves the 8-byte wire overhead. No new socket, QUIC implementation or crypto library. C known-answer vector added. Gecko, port hopping, fixed-rate Brutal and real network interop are not yet ported/verified. TUIC remains unchanged.
+## Gecko wire support
+
+The upstream Steer Gecko codec and handshake reassembly are included. Normal short-header groups use the same Salamander GSO path; long-header fragments use bounded sendmmsg with retry retention. The receiver decodes each GRO segment separately using a bounded reassembly buffer. Added C roundtrip vectors for reordered handshake fragments and short packets. This is code integration, not yet verified by real network tests. Port hopping and Brutal are separate work.

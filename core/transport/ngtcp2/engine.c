@@ -44,6 +44,8 @@ typedef struct mq_stream {
     mq_chunk *tx_head,*tx_tail,*tx_cur,*rx_head,*rx_tail;
 } mq_stream;
 typedef struct mq_dslab mq_dslab;
+/* Only Gecko handshake fragments have variable wire lengths. */
+typedef struct mq_gecko_frame {size_t len;uint8_t data[2700];} mq_gecko_frame;
 typedef struct mq_datagram {
     struct mq_datagram *next;
     size_t len;
@@ -80,6 +82,11 @@ struct mq_engine {
     int aggregate,gso,gro;
     int salamander;
     struct hy2_salamander sm;
+    int gecko;
+    struct hy2_gecko gk;
+    mq_gecko_frame *gecko_frames;
+    size_t gecko_count,gecko_sent,gecko_cap;
+    int gecko_error;
     uint64_t tx_calls,tx_packets,gso_calls,gso_packets;
     uint64_t split_calls,gso_fallbacks,rx_calls,rx_packets;
     uint64_t gro_batches,gro_packets,poll_calls,steps;
@@ -245,7 +252,7 @@ static int mq_load_trust(SSL_CTX *ctx, const char *path) {
     return loaded;
 }
 
-mq_engine *mq_new_with_salamander(int fd, const char *ca_file, const char *hostname, const char *alpn, int cc,const char *password) {
+mq_engine *mq_new_with_obfs(int fd, const char *ca_file, const char *hostname, const char *alpn, int cc,const char *password,int gecko,unsigned minp,unsigned maxp) {
     mq_engine *p=calloc(1,sizeof(*p));
     if (!p) return NULL;
     SSL_CTX *ctx=NULL; SSL *ssl=NULL;
@@ -254,7 +261,8 @@ mq_engine *mq_new_with_salamander(int fd, const char *ca_file, const char *hostn
     if(password && *password) {
         if(strlen(password)>HY2_OBFS_PASS_MAX)goto done;
         hy2_salamander_init(&p->sm,password);p->salamander=1;
-    }
+        if(gecko){if(hy2_gecko_init(&p->gk,password,minp,maxp)!=0)goto done;p->gecko=1;}
+    } else if(gecko)goto done;
     /* Shared resource budget, not allocated in advance or a rate limiter. */
     size_t budget=384U*1024U*1024U;
     const char *mem=getenv("MQ_MEMORY_BUDGET_MIB");
@@ -291,6 +299,9 @@ done:
     ERR_print_errors_fp(stderr);
     p->ctx=ctx; p->ssl=ssl; p->failed=1;
     mq_free(p); return NULL;
+}
+mq_engine *mq_new_with_salamander(int fd,const char *ca_file,const char *hostname,const char *alpn,int cc,const char *password) {
+    return mq_new_with_obfs(fd,ca_file,hostname,alpn,cc,password,0,0,0);
 }
 mq_engine *mq_new(int fd,const char *ca_file,const char *hostname,const char *alpn,int cc) {
     return mq_new_with_salamander(fd,ca_file,hostname,alpn,cc,NULL);
@@ -438,6 +449,30 @@ static int would_block(void) {
 }
 static int flush_packet(mq_engine *p) {
     if(!p->pending_packet)return 0;
+    if(p->gecko_count) {
+        struct mmsghdr msgs[MQ_BATCH]={0};
+        struct iovec iov[MQ_BATCH];
+        size_t count=p->gecko_count-p->gecko_sent;
+        if(count>MQ_BATCH)count=MQ_BATCH;
+        for(size_t i=0;i<count;i++){
+            mq_gecko_frame *f=&p->gecko_frames[p->gecko_sent+i];
+            iov[i]=(struct iovec){.iov_base=f->data,.iov_len=f->len};
+            msgs[i].msg_hdr.msg_iov=&iov[i];msgs[i].msg_hdr.msg_iovlen=1;
+        }
+        p->tx_calls++;
+        int n=sendmmsg(p->fd,msgs,(unsigned)count,MSG_DONTWAIT);
+        if(n<0&&would_block())return 0;
+        if(n<=0)return -1;
+        for(int i=0;i<n;i++)if(msgs[i].msg_len!=iov[i].iov_len)return -1;
+        p->gecko_sent+=(size_t)n;p->tx_packets+=(unsigned)n;p->split_calls++;
+        if(p->gecko_sent==p->gecko_count){
+            free(p->gecko_frames);p->gecko_frames=NULL;
+            p->gecko_cap=p->gecko_count=p->gecko_sent=0;
+            p->pending_packet=p->pending_offset=0;
+            ngtcp2_conn_update_pkt_tx_time(p->conn,mq_now());
+        }
+        return 1;
+    }
     size_t remain=p->pending_packet-p->pending_offset;
     size_t seg=p->segment;
     if(!remain || !seg)return -1;
@@ -554,6 +589,36 @@ static int mq_salamander_group(mq_engine *p,size_t *total,size_t *seg) {
     *seg+=HY2_SALT;
     return 0;
 }
+static void mq_gecko_out(void *ctx,const uint8_t *data,size_t len) {
+    mq_engine *p=ctx;
+    if(!len||len>sizeof(p->gecko_frames[0].data)||p->gecko_count>=p->gecko_cap){p->gecko_error=1;return;}
+    mq_gecko_frame *f=&p->gecko_frames[p->gecko_count++];
+    f->len=len;memcpy(f->data,data,len);
+}
+/* Ordinary short-header packets use the existing in-place Salamander
+ * aggregate/GSO path. Long-header packets use the upstream Gecko encoder
+ * and a bounded temporary sendmmsg vector; retain it across EAGAIN. */
+static int mq_obfs_group(mq_engine *p,size_t *total,size_t *seg) {
+    if(!p->gecko||!*total)return mq_salamander_group(p,total,seg);
+    if(!*seg)return -1;
+    size_t count=(*total+*seg-1)/ *seg;
+    if(count>MQ_BATCH)return -1;
+    int long_header=0;
+    for(size_t i=0;i<count;i++)if(p->packet[i* *seg]&0x80){long_header=1;break;}
+    if(!long_header)return mq_salamander_group(p,total,seg);
+    p->gecko_cap=count*8;
+    p->gecko_frames=calloc(p->gecko_cap,sizeof(*p->gecko_frames));
+    if(!p->gecko_frames)return -1;
+    p->gecko_count=p->gecko_sent=0;p->gecko_error=0;
+    for(size_t i=0;i<count;i++){
+        size_t off=i* *seg,n=*total-off;if(n> *seg)n= *seg;
+        if(hy2_gecko_tx(&p->gk,p->packet+off,n,mq_gecko_out,p)!=0||p->gecko_error){
+            free(p->gecko_frames);p->gecko_frames=NULL;
+            p->gecko_count=p->gecko_cap=0;return -1;
+        }
+    }
+    return p->gecko_count?0:-1;
+}
 static int build_packet(mq_engine *p) {
     uint64_t now=mq_now();
     ngtcp2_pkt_info pi={0};
@@ -576,7 +641,7 @@ static int build_packet(mq_engine *p) {
     if(n>0 && (!segment || segment>MQ_PACKET || (size_t)n>sizeof(p->packet)))
         return NGTCP2_ERR_CALLBACK_FAILURE;
     size_t total=(size_t)n;
-    if(mq_salamander_group(p,&total,&segment)!=0)return NGTCP2_ERR_CALLBACK_FAILURE;
+    if(mq_obfs_group(p,&total,&segment)!=0)return NGTCP2_ERR_CALLBACK_FAILURE;
     p->pending_packet=total;
     p->pending_offset=0;p->segment=segment;
     return n>0;
@@ -609,8 +674,11 @@ int mq_step(mq_engine *p,int wait_ms) {
         for(size_t off=0;off<(size_t)n;off+=seg) {
             size_t len=(size_t)n-off;if(len>seg)len=seg;
             ngtcp2_pkt_info pi={0};
-            if(p->salamander){len=hy2_salamander_rx(&p->sm,p->input+off,p->input+off,len);if(!len)continue;}
-            rv=ngtcp2_conn_read_pkt(p->conn,&p->path,&pi,p->input+off,len,mq_now());
+            uint8_t gecko_decoded[8*1500];
+            uint8_t *data=p->input+off;
+            if(p->gecko){len=hy2_gecko_rx(&p->gk,gecko_decoded,data,len);data=gecko_decoded;if(!len)continue;}
+            else if(p->salamander){len=hy2_salamander_rx(&p->sm,data,data,len);if(!len)continue;}
+            rv=ngtcp2_conn_read_pkt(p->conn,&p->path,&pi,data,len,mq_now());
             if(rv!=0)goto fail;
             p->rx_packets++;progress=1;
         }
@@ -658,7 +726,13 @@ void mq_free(mq_engine *p) {
     if(p->conn){
         if(!p->failed){ngtcp2_ccerr e;ngtcp2_ccerr_default(&e);
             ngtcp2_ssize n=ngtcp2_conn_write_connection_close(p->conn,NULL,NULL,p->packet,MQ_PACKET,&e,mq_now());
-            if(n>0){size_t total=(size_t)n,seg=total;if(mq_salamander_group(p,&total,&seg)==0)send(p->fd,p->packet,total,MSG_DONTWAIT);}}
+            if(n>0 && !p->gecko_count){
+                size_t total=(size_t)n,seg=total;
+                if(mq_obfs_group(p,&total,&seg)==0){
+                    p->pending_packet=total;p->pending_offset=0;p->segment=seg;
+                    (void)flush_packet(p);
+                }
+            }}
         ngtcp2_conn_del(p->conn);
     }
     fprintf(stderr,"PEAK_TX_ALLOC_BYTES=%zu\nPEAK_RX_ALLOC_BYTES=%zu\nPEAK_DATAGRAM_ALLOC_BYTES=%zu\nPEAK_STREAM_COUNT=%zu\n",p->max_tx_mem,p->max_rx_mem,p->max_d_mem,p->max_streams);
@@ -666,7 +740,8 @@ void mq_free(mq_engine *p) {
     while(p->d_slabs){mq_dslab *slab=p->d_slabs;p->d_slabs=slab->next;free(slab);}
     if(p->h3)nghttp3_conn_del(p->h3);
     if(p->ssl)SSL_free(p->ssl);if(p->ctx)SSL_CTX_free(p->ctx);
-    OPENSSL_cleanse(&p->sm,sizeof(p->sm));free(p);
+    free(p->gecko_frames);hy2_gecko_free(&p->gk);
+    OPENSSL_cleanse(&p->gk,sizeof(p->gk));OPENSSL_cleanse(&p->sm,sizeof(p->sm));free(p);
 }
 
 /* Called under the Go connection mutex. No allocation or pacing duplication. */

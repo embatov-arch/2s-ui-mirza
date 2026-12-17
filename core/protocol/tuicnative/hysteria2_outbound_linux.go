@@ -24,7 +24,7 @@ func RegisterHysteria2Outbound(registry *outbound.Registry) {
     outbound.Register[option.Hysteria2OutboundOptions](registry,C.TypeHysteria2,NewHysteria2Outbound)
 }
 
-// First native profile: verified TLS, optional Salamander, no Realm/hopping,
+// First native profile: verified TLS, optional Salamander/Gecko, no Realm/hopping,
 // BBR auto bandwidth. Unsupported options fail closed. No quic-go fallback.
 func NewHysteria2Outbound(ctx context.Context,router adapter.Router,logger log.ContextLogger,tag string,options option.Hysteria2OutboundOptions)(adapter.Outbound,error){
     t:=options.TLS
@@ -35,8 +35,18 @@ func NewHysteria2Outbound(ctx context.Context,router adapter.Router,logger log.C
         return nil,errors.New("native Hysteria2: Realm and port hopping are not implemented")
     }
     salamander:=""
+    gecko:=false
+    minp,maxp:=0,0
     if options.Obfs!=nil {
-        if options.Obfs.Type!="salamander" {return nil,errors.New("native Hysteria2: only Salamander is currently implemented")}
+        switch options.Obfs.Type {
+        case "salamander":
+        case "gecko":
+            gecko=true
+            minp,maxp=options.Obfs.GeckoOptions.MinPacketSize,options.Obfs.GeckoOptions.MaxPacketSize
+            if minp==0{minp=512};if maxp==0{maxp=1200}
+            if minp<1||minp>maxp||maxp>2048{return nil,errors.New("invalid Gecko packet sizes")}
+        default:return nil,errors.New("unknown Hysteria2 obfuscation")
+        }
         salamander=options.Obfs.Password
         if salamander==""||len(salamander)>128||strings.IndexByte(salamander,0)>=0{return nil,errors.New("invalid Salamander password")}
     }
@@ -57,6 +67,7 @@ func NewHysteria2Outbound(ctx context.Context,router adapter.Router,logger log.C
     client:=newMirzaClient(ctx,d,options.ServerOptions.Build(),ca,host,"h3",mq.BBR,[16]byte{},options.Password,0)
     client.hysteria2=true
     client.salamander=salamander
+    client.gecko,client.geckoMin,client.geckoMax=gecko,minp,maxp
     client.udpDisabled=!slices.Contains(network,N.NetworkUDP)
     logger.Info("mirzaquic native Hysteria2 outbound enabled (ngtcp2 + nghttp3)")
     return &Outbound{Adapter:outbound.NewAdapterWithDialerOptions(C.TypeHysteria2,tag,network,options.DialerOptions),logger:logger,client:client},nil

@@ -32,6 +32,8 @@ type mirzaClient struct {
 	heartbeat                time.Duration
 	hysteria2, udpDisabled    bool
 	salamander string
+	gecko bool
+	geckoMin,geckoMax int
 	mu                       sync.Mutex
 	current                  *mirzaSession
 	pending                  *mirzaOffer
@@ -134,7 +136,7 @@ func (c *mirzaClient) openSession(ctx context.Context) (*mirzaSession, error) {
 	if e != nil {
 		return nil, e
 	}
-	conn, e := mq.DialEventFileWithSalamander(ctx, file, c.ca, c.host, c.alpn, c.cc,c.salamander)
+	conn, e := mq.DialEventFileWithObfs(ctx, file, c.ca, c.host, c.alpn, c.cc,c.salamander,c.gecko,c.geckoMin,c.geckoMax)
 	if e != nil {
 		return nil, e
 	}

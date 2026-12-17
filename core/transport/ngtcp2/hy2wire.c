@@ -283,3 +283,124 @@ size_t hy2_salamander_rx(void *user, uint8_t *dst, const uint8_t *src, size_t n)
     return m;
 }
 
+
+/* ---- Gecko ---------------------------------------------------------------------------------- */
+
+#include <time.h>
+
+#define GK_HDR 5                /* geckoHeaderSize */
+#define GK_CHUNK 1500           /* место под кусок при сборке: датаграмма QUIC не длиннее */
+#define GK_TTL_MS 8000          /* geckoReassemblyTTL */
+
+static uint32_t gk_rand(uint32_t n) {
+    uint32_t r;
+    if (getrandom(&r, sizeof r, 0) != (ssize_t)sizeof r) r = (uint32_t)time(NULL) * 2654435761u;
+    return n <= 1 ? 0 : r % n;
+}
+
+static uint64_t gk_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
+
+int hy2_gecko_init(struct hy2_gecko *g, const char *password, unsigned minp, unsigned maxp) {
+    memset(g, 0, sizeof *g);
+    if (!minp) minp = HY2_GECKO_MIN_DEF;
+    if (!maxp) maxp = HY2_GECKO_MAX_DEF;
+    if (minp > maxp || maxp > 2048) return -1;
+    hy2_salamander_init(&g->sm, password);
+    g->minp = minp;
+    g->maxp = maxp;
+    return 0;
+}
+
+void hy2_gecko_free(struct hy2_gecko *g) {
+    for (int i = 0; i < HY2_GECKO_SLOTS; i++) { free(g->slot[i].buf); g->slot[i].buf = NULL; g->slot[i].used = 0; }
+}
+
+int hy2_gecko_tx(void *user, const uint8_t *src, size_t n,
+                 void (*out)(void *ctx, const uint8_t *d, size_t n), void *ctx) {
+    struct hy2_gecko *g = user;
+    uint8_t frame[2600], wire[2700];
+    if (!n || n > 2048) return -1;
+    if (!(src[0] & 0x80)) {                                 /* короткий заголовок — как есть */
+        size_t l = hy2_salamander_tx(&g->sm, wire, src, n);
+        if (!l) return -1;
+        out(ctx, wire, l);
+        return 0;
+    }
+    unsigned chunks = 2 + gk_rand(7);                       /* 2..8 */
+    size_t csz = n / chunks;
+    uint8_t msgid = ++g->msgid;
+    for (unsigned i = 0; i < chunks; i++) {
+        size_t start = i * csz, end = i < chunks - 1 ? start + csz : n, clen = end - start;
+        /* Набивка доводит итоговую датаграмму (соль + заголовок + набивка + кусок) до случайного
+         * размера в [minp, maxp]; кусок больше maxp остаётся без набивки (randomPadLen эталона). */
+        size_t base = HY2_SALT + GK_HDR + clen, lo = base > g->minp ? base : g->minp, pad = 0;
+        if (lo <= g->maxp) pad = lo - base + gk_rand((uint32_t)(g->maxp - lo + 1));
+        if (GK_HDR + pad + clen > sizeof frame) return -1;
+        frame[0] = 0x80;
+        frame[1] = msgid;
+        frame[2] = (uint8_t)(i << 4 | (chunks & 0x0f));
+        frame[3] = (uint8_t)(pad >> 8);
+        frame[4] = (uint8_t)pad;
+        if (pad && getrandom(frame + GK_HDR, pad, 0) != (ssize_t)pad) memset(frame + GK_HDR, 0x5a, pad);
+        memcpy(frame + GK_HDR + pad, src + start, clen);
+        size_t l = hy2_salamander_tx(&g->sm, wire, frame, GK_HDR + pad + clen);
+        if (!l) return -1;
+        out(ctx, wire, l);
+    }
+    return 0;
+}
+
+/* dst вмещает собранный пакет — до 8 кусков по GK_CHUNK (QUIC даёт фильтру свой буфер
+ * QC_FILTER_RX_MAX, а не слот приёма: сборка на месте писала за его границу, I-517). */
+size_t hy2_gecko_rx(void *user, uint8_t *dst, const uint8_t *src, size_t n) {
+    struct hy2_gecko *g = user;
+    uint8_t *buf=dst;
+    if (n > 2200 + HY2_SALT) return 0;
+    size_t m = hy2_salamander_rx(&g->sm, buf, src, n);
+    if (!m) return 0;
+    if (!(buf[0] & 0x80)) { return m; }        /* обычный пакет */
+    if (m < GK_HDR) return 0;
+    uint8_t msgid = buf[1], idx = buf[2] >> 4, total = buf[2] & 0x0f;
+    size_t pad = (size_t)buf[3] << 8 | buf[4];
+    if (total < 2 || total > 8 || idx >= total || GK_HDR + pad > m) return 0;
+    const uint8_t *chunk = buf + GK_HDR + pad;
+    size_t clen = m - GK_HDR - pad;
+    if (clen > GK_CHUNK) return 0;
+    uint64_t now = gk_now_ms();
+    struct hy2_gecko_slot *s = NULL, *use = &g->slot[0];
+    for (int i = 0; i < HY2_GECKO_SLOTS; i++) {
+        struct hy2_gecko_slot *c = &g->slot[i];
+        if (c->used && now - c->at_ms > GK_TTL_MS) c->used = 0;     /* протухшая сборка */
+        if (c->used && c->msgid == msgid) s = c;
+        if (!c->used) use = c;
+    }
+    if (s && s->total != total) return 0;                   /* несогласованное число кусков */
+    if (!s) {
+        /* Новая сборка в хвосте. При равном времени приёма порядок
+         * сохраняется. Сдвигаем только описания, сами куски остаются на месте. */
+        uint8_t *buf = use->buf ? use->buf : malloc((size_t)8 * GK_CHUNK);
+        if (!buf) return 0;
+        s = &g->slot[HY2_GECKO_SLOTS - 1];
+        if (use != s) memmove(use, use + 1, (size_t)(s - use) * sizeof *s);
+        s->buf = buf;
+        s->used = 1; s->msgid = msgid; s->total = total; s->got = 0; s->at_ms = now;
+        memset(s->len, 0, sizeof s->len);
+    }
+    if (s->len[idx]) return 0;                              /* повтор куска */
+    memcpy(s->buf + (size_t)idx * GK_CHUNK, chunk, clen);
+    s->len[idx] = (uint16_t)(clen ? clen : 0xffff);         /* 0xffff — пустой кусок помечен, но занят */
+    if (++s->got < s->total) return 0;
+    size_t tot = 0;
+    for (unsigned i = 0; i < s->total; i++) {
+        size_t l = s->len[i] == 0xffff ? 0 : s->len[i];
+        memcpy(dst + tot, s->buf + (size_t)i * GK_CHUNK, l);
+        tot += l;
+    }
+    s->used = 0;
+    return tot;
+}
+

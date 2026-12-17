@@ -75,4 +75,35 @@ size_t hy2_salamander_tx_salt(const struct hy2_salamander *s, const uint8_t salt
                               uint8_t *dst, const uint8_t *src, size_t n);
 
 
+/* ---- Gecko (extras/obfs/gecko.go эталона) ----
+ * Salamander плюс форма: пакеты QUIC с длинным заголовком (рукопожатие) режутся на 2..8 кусков
+ * случайной набивки и размера, короткие идут как есть. Кадр (до Salamander): байт 0x80, msgID,
+ * (номер куска << 4 | число кусков), длина набивки (2 байта), набивка, кусок. Датаграмма с
+ * нулевым старшим битом после снятия Salamander — обычный пакет. */
+#define HY2_GECKO_MIN_DEF 512
+#define HY2_GECKO_MAX_DEF 1200
+#define HY2_GECKO_SLOTS 4
+struct hy2_gecko_slot {
+    uint8_t used, msgid, total, got;
+    uint64_t at_ms;
+    uint16_t len[8];
+    uint8_t *buf;               /* 8 кусков по 1500 */
+};
+struct hy2_gecko {
+    struct hy2_salamander sm;
+    unsigned minp, maxp;        /* размер итоговой датаграммы UDP: наименьший и наибольший */
+    uint8_t msgid;
+    struct hy2_gecko_slot slot[HY2_GECKO_SLOTS];
+};
+/* min/max равные нулю — умолчания эталона (512, 1200). -1, если размеры негодны (эталон:
+ * 0 < min <= max <= 2048). */
+int hy2_gecko_init(struct hy2_gecko *g, const char *password, unsigned minp, unsigned maxp);
+void hy2_gecko_free(struct hy2_gecko *g);
+/* Швы фильтра QUIC (src/proto/quic/quic.h): отправка — датаграммы выдаёт out; приём — 0, пока
+ * пакет не собран, иначе длина собранного в dst. */
+int hy2_gecko_tx(void *user, const uint8_t *src, size_t n,
+                 void (*out)(void *ctx, const uint8_t *d, size_t n), void *ctx);
+size_t hy2_gecko_rx(void *user, uint8_t *dst, const uint8_t *src, size_t n);
+
+
 #endif
