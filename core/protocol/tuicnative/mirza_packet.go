@@ -11,7 +11,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	mq "github.com/shenaba/2s-ui/core/transport/ngtcp2"
 )
 
@@ -40,6 +42,7 @@ type mirzaPacketConn struct {
 	wmu         sync.Mutex
 	seq         uint16
 	once        sync.Once
+	readWaitOptions N.ReadWaitOptions
 }
 
 func (c *mirzaClient) ListenPacket(ctx context.Context) (net.PacketConn, error) {
@@ -230,49 +233,66 @@ func (p *mirzaPacketConn) inputHY2Fragments(wire []byte,addr M.Socksaddr) {
     p.s.freeUDP(reserved+before-after-charge)
 }
 
-func (p *mirzaPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
+// takePacket transfers one complete UDP message, including all fragments.
+// The caller owns its budget charge until it has copied or consumed it.
+func (p *mirzaPacketConn) takePacket() (*mirzaPacket,error) {
 	ctx, done := p.rd.begin(p.ctx)
 	defer done()
 	for {
-		if e := ctx.Err(); e != nil {
-			return 0, nil, mirzaOperationError(ctx, e)
-		}
+		if e := ctx.Err(); e != nil {return nil,mirzaOperationError(ctx,e)}
 		p.mu.Lock()
-		if p.closed {
-			p.mu.Unlock()
-			return 0, nil, net.ErrClosed
-		}
+		if p.closed {p.mu.Unlock();return nil,net.ErrClosed}
 		m := p.first
 		if m != nil {
-			p.first = m.next
-			if p.first == nil {
-				p.last = nil
-			} else {
-				p.notify()
-			}
+			p.first=m.next
+			m.next=nil
+			if p.first==nil {p.last=nil} else {p.notify()}
 		}
 		p.mu.Unlock()
-		if m != nil {
-			n := 0
-			for _, part := range m.parts {
-				n += copy(b[n:], part)
-				if n == len(b) {
-					break
-				}
-			}
-			p.s.freeUDP(m.charge)
-			if m.addr.IsDomain() {
-				return n, m.addr, nil
-			}
-			return n, m.addr.UDPAddr(), nil
-		}
+		if m!=nil{return m,nil}
 		select {
-		case <-ctx.Done():
-			return 0, nil, mirzaOperationError(ctx, ctx.Err())
+		case <-ctx.Done():return nil,mirzaOperationError(ctx,ctx.Err())
 		case <-p.ready:
 		}
 	}
 }
+
+// NetPacketConn + PacketReadWaiter let Router preserve the complete
+// datagram instead of wrapping ReadFrom in a fixed-size buffer.
+func (p *mirzaPacketConn) ReadFrom(b []byte) (int,net.Addr,error) {
+	m,e:=p.takePacket();if e!=nil{return 0,nil,e}
+	defer p.s.freeUDP(m.charge)
+	if len(b)<m.size{return 0,nil,N.ErrPacketTooBig}
+	n:=0;for _,part:=range m.parts{n+=copy(b[n:],part)}
+	if m.addr.IsDomain(){return n,m.addr,nil}
+	return n,m.addr.UDPAddr(),nil
+}
+func (p *mirzaPacketConn) ReadPacket(b *buf.Buffer)(M.Socksaddr,error){
+	m,e:=p.takePacket();if e!=nil{return M.Socksaddr{},e}
+	defer p.s.freeUDP(m.charge)
+	if b.FreeLen()<m.size{return M.Socksaddr{},N.ErrPacketTooBig}
+	for _,part:=range m.parts{n,e:=b.Write(part);if e!=nil{return M.Socksaddr{},e};if n!=len(part){return M.Socksaddr{},N.ErrPacketTooBig}}
+	return m.addr,nil
+}
+func (p *mirzaPacketConn) InitializeReadWaiter(o N.ReadWaitOptions)bool{p.readWaitOptions=o;return false}
+func (p *mirzaPacketConn) WaitReadPacket()(*buf.Buffer,M.Socksaddr,error){
+	m,e:=p.takePacket();if e!=nil{return nil,M.Socksaddr{},e}
+	defer p.s.freeUDP(m.charge)
+	b:=p.readWaitOptions.NewBufferSize(m.size)
+	if b.FreeLen()<m.size{b.Release();return nil,M.Socksaddr{},N.ErrPacketTooBig}
+	for _,part:=range m.parts{n,e:=b.Write(part);if e!=nil{b.Release();return nil,M.Socksaddr{},e};if n!=len(part){b.Release();return nil,M.Socksaddr{},N.ErrPacketTooBig}}
+	p.readWaitOptions.PostReturn(b)
+	return b,m.addr,nil
+}
+func (p *mirzaPacketConn) WritePacket(b *buf.Buffer,dst M.Socksaddr)error{
+	defer b.Release()
+	n,e:=p.WriteTo(b.Bytes(),dst)
+	if e==nil&&n!=b.Len(){return N.ErrPacketTooBig}
+	return e
+}
+var _ N.NetPacketConn=(*mirzaPacketConn)(nil)
+var _ N.PacketReadWaiter=(*mirzaPacketConn)(nil)
+
 func (p *mirzaPacketConn) WriteTo(data []byte, addr net.Addr) (int, error) {
 	p.wmu.Lock()
 	defer p.wmu.Unlock()
