@@ -52,14 +52,7 @@ func TestObfuscatedQUICInboundsAnswerTheirClients(t *testing.T) {
 		{"hysteria2 gecko sized",
 			map[string]any{"type": "hysteria2", "obfs": geckoSized, "users": []any{map[string]any{"name": "u", "password": "p"}}},
 			map[string]any{"type": "hysteria2", "obfs": geckoSized, "password": "p"}},
-		{"hysteria",
-			map[string]any{"type": "hysteria", "up_mbps": 100, "down_mbps": 100,
-				"users": []any{map[string]any{"name": "u", "auth_str": "p"}}},
-			map[string]any{"type": "hysteria", "up_mbps": 100, "down_mbps": 100, "auth_str": "p"}},
-		{"hysteria obfs",
-			map[string]any{"type": "hysteria", "up_mbps": 100, "down_mbps": 100, "obfs": "obfs-pass",
-				"users": []any{map[string]any{"name": "u", "auth_str": "p"}}},
-			map[string]any{"type": "hysteria", "up_mbps": 100, "down_mbps": 100, "obfs": "obfs-pass", "auth_str": "p"}},
+
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

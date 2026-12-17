@@ -66,6 +66,7 @@ int mq_h3_start(mq_engine *p,const char *password,uint64_t tx_bps,uint64_t rx_bp
     nghttp3_settings_default(&settings);
     settings.qpack_max_dtable_capacity=0;
     settings.qpack_blocked_streams=0;
+    settings.h3_datagram=1;
     settings.max_field_section_size=65536;
     p->h3_auth_id=-1;p->h3_udp=-1;
     p->h3_client_tx=tx_bps;p->h3_brutal_debug=debug;

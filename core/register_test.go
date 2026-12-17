@@ -23,10 +23,10 @@ func TestInboundRegistry(t *testing.T) {
 	assertRegistered(t, "inbound", InboundRegistry().OptionTypes(),
 		// carried over from 1.13
 		C.TypeMixed, C.TypeSOCKS, C.TypeHTTP, C.TypeShadowsocks, C.TypeVMess,
-		C.TypeTrojan, C.TypeVLESS, C.TypeAnyTLS, C.TypeHysteria, C.TypeHysteria2,
+		C.TypeTrojan, C.TypeVLESS, C.TypeAnyTLS, C.TypeHysteria2,
 		C.TypeTUIC, C.TypeShadowTLS, C.TypeNaive, C.TypeTun, C.TypeDirect,
 		// new in 1.14
-		C.TypeSnell, C.TypeCloudflared,
+		C.TypeSnell, 
 	)
 }
 
@@ -35,7 +35,7 @@ func TestOutboundRegistry(t *testing.T) {
 		C.TypeDirect, C.TypeBlock, C.TypeSelector, C.TypeURLTest,
 		C.TypeSOCKS, C.TypeHTTP, C.TypeShadowsocks, C.TypeVMess, C.TypeTrojan,
 		C.TypeVLESS, C.TypeAnyTLS, C.TypeSSH, C.TypeTor, C.TypeShadowTLS,
-		C.TypeHysteria, C.TypeHysteria2, C.TypeTUIC,
+		C.TypeHysteria2, C.TypeTUIC,
 		// new in 1.14
 		C.TypeSnell, C.TypeBridge,
 	)
@@ -43,9 +43,7 @@ func TestOutboundRegistry(t *testing.T) {
 
 func TestEndpointRegistry(t *testing.T) {
 	assertRegistered(t, "endpoint", EndpointRegistry().OptionTypes(),
-		C.TypeWireGuard, C.TypeTailscale,
-		// new in 1.14
-		C.TypeOpenConnect, C.TypeOpenVPNClient, C.TypeOpenVPNServer,
+		C.TypeWireGuard, 
 	)
 }
 
@@ -53,13 +51,13 @@ func TestDNSTransportRegistry(t *testing.T) {
 	assertRegistered(t, "dns transport", DNSTransportRegistry().OptionTypes(),
 		C.DNSTypeLocal, C.DNSTypeHosts, C.DNSTypeTCP, C.DNSTypeUDP, C.DNSTypeTLS,
 		C.DNSTypeHTTPS, C.DNSTypeQUIC, C.DNSTypeHTTP3, C.DNSTypeDHCP,
-		C.DNSTypeFakeIP, C.DNSTypeTailscale,
+		C.DNSTypeFakeIP, 
 	)
 }
 
 func TestServiceRegistry(t *testing.T) {
 	assertRegistered(t, "service", ServiceRegistry().OptionTypes(),
-		C.TypeResolved, C.TypeSSMAPI, C.TypeDERP, C.TypeCCM, C.TypeOCM,
+		C.TypeResolved, C.TypeSSMAPI, C.TypeCCM, C.TypeOCM,
 		// new in 1.14
 		C.TypeAPI, C.TypeOOMKiller, C.TypeUSBIPServer, C.TypeUSBIPClient,
 		C.TypeHysteriaRealm,
@@ -71,6 +69,17 @@ func TestServiceRegistry(t *testing.T) {
 // the stubs register too, so the set is the same in every build.
 func TestCertificateProviderRegistry(t *testing.T) {
 	assertRegistered(t, "certificate provider", CertificateProviderRegistry().OptionTypes(),
-		C.TypeACME, C.TypeTailscale, C.TypeCloudflareOriginCA,
+		C.TypeACME, C.TypeCloudflareOriginCA,
 	)
+}
+
+func TestRemovedProtocolsNotRegistered(t *testing.T) {
+ for _, tc := range []struct{ got []string; removed []string }{
+  {InboundRegistry().OptionTypes(), []string{"hysteria","cloudflared"}},
+  {OutboundRegistry().OptionTypes(), []string{"hysteria"}},
+  {EndpointRegistry().OptionTypes(), []string{"tailscale","openconnect","openvpn-client","openvpn-server"}},
+  {DNSTransportRegistry().OptionTypes(), []string{"tailscale","openconnect","openvpn"}},
+  {ServiceRegistry().OptionTypes(), []string{"derp"}},
+  {CertificateProviderRegistry().OptionTypes(), []string{"tailscale"}},
+ } {for _, name:=range tc.removed{if slices.Contains(tc.got,name){t.Errorf("removed protocol still registered: %s",name)}}}
 }

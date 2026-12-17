@@ -15,10 +15,6 @@ import (
 // must be startable without further editing, and a type that does not listen
 // must not be handed listen options. Both are silent failures otherwise, since
 // the UI happily saves a config sing-box then refuses.
-// A syntactically valid Cloudflare tunnel token: base64 of the account tag,
-// tunnel id and secret. Cloudflare issues the real one.
-const cloudflaredTestToken = "eyJhIjogIjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmIiwgInQiOiAiMTExMTExMTEtMjIyMi0zMzMzLTQ0NDQtNTU1NTU1NTU1NTU1IiwgInMiOiAiZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIZz0ifQ=="
-
 func TestInboundDefaults(t *testing.T) {
 	certPath, keyPath := writeTestCert(t)
 	tlsOptions := map[string]any{
@@ -46,8 +42,6 @@ func TestInboundDefaults(t *testing.T) {
 		{name: "vless", listens: true, options: map[string]any{"type": "vless"}},
 		{name: "trojan", listens: true, options: map[string]any{"type": "trojan"}},
 		{name: "anytls", listens: true, options: map[string]any{"type": "anytls", "tls": tlsOptions}},
-		{name: "hysteria", listens: true, options: map[string]any{
-			"type": "hysteria", "up_mbps": 100, "down_mbps": 100, "tls": quicTLSOptions}},
 		{name: "hysteria2", listens: true, options: map[string]any{"type": "hysteria2", "tls": quicTLSOptions}},
 		{name: "tuic", listens: true, options: map[string]any{
 			"type": "tuic", "congestion_control": "cubic", "tls": quicTLSOptions}},
@@ -67,11 +61,7 @@ func TestInboundDefaults(t *testing.T) {
 		{name: "shadowtls-v2", listens: true, options: map[string]any{
 			"type": "shadowtls", "version": 2, "password": "0123456789abcdef",
 			"handshake": map[string]any{"server": "example.com", "server_port": 443}}},
-		// cloudflared dials out to the Cloudflare edge, so it has no listen
-		// options. Its token is issued by Cloudflare and cannot be generated;
-		// the operator has to paste one in before the inbound will start.
-		{name: "cloudflared", listens: false, options: map[string]any{
-			"type": "cloudflared", "token": cloudflaredTestToken, "protocol": "auto"}},
+
 	}
 
 	port := 43100

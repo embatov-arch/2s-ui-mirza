@@ -10,7 +10,6 @@ import (
 	_ "github.com/sagernet/sing-box/experimental/clashapi"
 	_ "github.com/sagernet/sing-box/experimental/v2rayapi"
 	"github.com/sagernet/sing-box/option"
-	_ "github.com/sagernet/sing-box/transport/v2rayquic"
 )
 
 type Core struct {

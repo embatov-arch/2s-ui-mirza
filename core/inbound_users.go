@@ -2,7 +2,6 @@ package core
 
 import (
 	suiAnytls "github.com/shenaba/2s-ui/core/protocol/anytls"
-	suiHysteria "github.com/shenaba/2s-ui/core/protocol/hysteria"
 	suiHysteria2 "github.com/shenaba/2s-ui/core/protocol/hysteria2"
 	suiMieru "github.com/shenaba/2s-ui/core/protocol/mieru"
 	suiTrojan "github.com/shenaba/2s-ui/core/protocol/trojan"
@@ -43,10 +42,6 @@ func (c *Core) UpdateInboundUsers(config []byte) (bool, error) {
 		}
 	case *option.TUICInboundOptions:
 		if in, ok := inb.(*suiTuic.Inbound); ok {
-			return true, in.UpdateUsers(options.Users)
-		}
-	case *option.HysteriaInboundOptions:
-		if in, ok := inb.(*suiHysteria.Inbound); ok {
 			return true, in.UpdateUsers(options.Users)
 		}
 	case *option.Hysteria2InboundOptions:

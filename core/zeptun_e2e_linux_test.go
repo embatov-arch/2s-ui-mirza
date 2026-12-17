@@ -25,7 +25,7 @@ func TestZeptunNetworkServer(t *testing.T){
  go func(){b:=make([]byte,65535);for{n,a,err:=pc.ReadFrom(b);if err!=nil{return};_,_=pc.WriteTo(b[:n],a)}}()
  dir:=os.Getenv("MIRZA_ZEPTUN_TEST_DIR")
  config:=map[string]any{
-  "log":map[string]any{"level":"warn"},
+  "log":map[string]any{"level":"debug"},
   "inbounds":[]any{map[string]any{"type":"hysteria2","tag":"hy-server","listen":"198.18.1.2","listen_port":5443,
     "users":[]any{map[string]any{"name":"test","password":"test-password"}},
     "tls":map[string]any{"enabled":true,"alpn":[]string{"h3"},"certificate_path":filepath.Join(dir,"cert.pem"),"key_path":filepath.Join(dir,"key.pem")}}},
@@ -49,7 +49,7 @@ func TestZeptunNetworkClient(t *testing.T){
     "tls":map[string]any{"enabled":true,"server_name":"t.example.com","alpn":[]string{"h3"},"certificate_path":filepath.Join(dir,"cert.pem")},
    })}
   b,e:=json.Marshal(map[string]any{
-   "log":map[string]any{"level":"warn"},
+   "log":map[string]any{"level":"debug"},
    "inbounds":[]any{map[string]any{"type":"tun","tag":"tun-in","interface_name":"btun","address":[]string{"198.18.2.1/30"},"mtu":9000,"dns_mode":"disabled"}},
    "outbounds":outbounds,"route":map[string]any{"final":outbound},
   });if e!=nil{t.Fatal(e)}

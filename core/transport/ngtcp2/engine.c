@@ -749,7 +749,13 @@ int mq_step(mq_engine *p,int wait_ms) {
     }
     return progress;
 fail:
-    fprintf(stderr,"ENGINE_STEP_FAILED=%d %s\n",rv,ngtcp2_strerror(rv));p->failed=1;return -1;
+    fprintf(stderr,"ENGINE_STEP_FAILED=%d %s\n",rv,ngtcp2_strerror(rv));
+    if(p->conn && rv==NGTCP2_ERR_DRAINING){
+        const ngtcp2_ccerr *err=ngtcp2_conn_get_ccerr2(p->conn);
+        if(err)fprintf(stderr,"QUIC_PEER_CLOSE type=%d code=0x%llx frame=0x%llx reason=%.*s\n",(int)err->type,(unsigned long long)err->error_code,(unsigned long long)err->frame_type,(int)err->reasonlen,err->reason?(const char*)err->reason:"");
+    }
+    if(p->h3)fprintf(stderr,"H3_AUTH_STATUS=%d DONE=%d\n",p->h3_status,p->h3_done);
+    p->failed=1;return -1;
 }
 uint64_t mq_ack_bytes(mq_engine *p){return p->ack_bytes;}
 uint64_t mq_max_pending(mq_engine *p){return p->max_pending;}

@@ -2,7 +2,6 @@ package core
 
 import (
 	suiAnytls "github.com/shenaba/2s-ui/core/protocol/anytls"
-	suiHysteria "github.com/shenaba/2s-ui/core/protocol/hysteria"
 	suiHysteria2 "github.com/shenaba/2s-ui/core/protocol/hysteria2"
 	suiMieru "github.com/shenaba/2s-ui/core/protocol/mieru"
 	suiNaive "github.com/shenaba/2s-ui/core/protocol/naive"
@@ -30,7 +29,6 @@ import (
 	"github.com/sagernet/sing-box/protocol/direct"
 	"github.com/sagernet/sing-box/protocol/group"
 	"github.com/sagernet/sing-box/protocol/http"
-	"github.com/sagernet/sing-box/protocol/hysteria"
 	"github.com/sagernet/sing-box/protocol/hysteria2"
 	"github.com/sagernet/sing-box/protocol/mixed"
 	"github.com/sagernet/sing-box/protocol/redirect"
@@ -50,7 +48,6 @@ import (
 	originca "github.com/sagernet/sing-box/service/origin_ca"
 	"github.com/sagernet/sing-box/service/resolved"
 	"github.com/sagernet/sing-box/service/ssmapi"
-	_ "github.com/sagernet/sing-box/transport/v2rayquic"
 )
 
 func InboundRegistry() *inbound.Registry {
@@ -75,11 +72,9 @@ func InboundRegistry() *inbound.Registry {
 	suiAnytls.RegisterInbound(registry)
 	suiMieru.RegisterInbound(registry)
 
-	suiHysteria.RegisterInbound(registry)
 	suiTuic.RegisterInbound(registry)
 	suiHysteria2.RegisterInbound(registry)
 
-	registerCloudflaredInbound(registry)
 
 	return registry
 }
@@ -108,7 +103,6 @@ func OutboundRegistry() *outbound.Registry {
 	vless.RegisterOutbound(registry)
 	anytls.RegisterOutbound(registry)
 
-	hysteria.RegisterOutbound(registry)
 	registerTUICOutbound(registry)
 	registerHysteria2Outbound(registry)
 
@@ -119,9 +113,6 @@ func EndpointRegistry() *endpoint.Registry {
 	registry := endpoint.NewRegistry()
 
 	wireguard.RegisterEndpoint(registry)
-	registerOpenConnectEndpoint(registry)
-	registerOpenVPNEndpoints(registry)
-	registerTailscaleEndpoint(registry)
 
 	return registry
 }
@@ -142,9 +133,6 @@ func DNSTransportRegistry() *dns.TransportRegistry {
 	registerDoQ(registry)
 	quic.RegisterHTTP3Transport(registry)
 	dhcp.RegisterTransport(registry)
-	registerTailscaleTransport(registry)
-	registerOpenConnectDNSTransport(registry)
-	registerOpenVPNDNSTransport(registry)
 
 	return registry
 }
@@ -161,7 +149,6 @@ func ServiceRegistry() *service.Registry {
 	// same place the QUIC inbounds and outbounds do.
 	hysteria2.RegisterRealmService(registry)
 
-	registerDERPService(registry)
 	ccm.RegisterService(registry)
 	ocm.RegisterService(registry)
 	registerOOMKillerService(registry)
@@ -174,7 +161,6 @@ func CertificateProviderRegistry() *sbCertificate.Registry {
 	registry := sbCertificate.NewRegistry()
 
 	registerACMECertificateProvider(registry)
-	registerTailscaleCertificateProvider(registry)
 	originca.RegisterCertificateProvider(registry)
 
 	return registry

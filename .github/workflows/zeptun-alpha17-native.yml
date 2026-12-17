@@ -50,7 +50,7 @@ jobs:
           export CGO_CFLAGS="-I$RUNNER_TEMP/zeptun/include"
           export CGO_LDFLAGS="-L$RUNNER_TEMP/zeptun/zig-out/lib -Wl,-rpath,$RUNNER_TEMP/zeptun/zig-out/lib -lzeptun -lpthread -ldl -lm"
           export LD_LIBRARY_PATH="$RUNNER_TEMP/zeptun/zig-out/lib:${LD_LIBRARY_PATH:-}"
-          go test -mod=mod -tags with_zeptun,with_zeptun_native,with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip -ldflags=-checklinkname=0 ./core -run '^$'
+          go test -mod=mod -tags with_zeptun,with_zeptun_native,with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_usbip -ldflags=-checklinkname=0 ./core -run '^$'
           go list -mod=mod -tags with_zeptun,with_zeptun_native,with_quic -f '{{range .Imports}}{{println .}}{{end}}' ./core > "$RUNNER_TEMP/core-imports"
           if grep -Fx github.com/sagernet/sing-box/protocol/tun "$RUNNER_TEMP/core-imports"; then exit 1; fi
       - name: Verify exact sing-box and sing-tun version
@@ -116,14 +116,14 @@ jobs:
       - name: Compile panel registry with native QUIC selected
         run: |
           source "$RUNNER_TEMP/native-quic/cgo.env"
-          go test -mod=mod -tags with_ngtcp2,with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip -ldflags=-checklinkname=0 ./core -run '^$'
+          go test -mod=mod -tags with_ngtcp2,with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_usbip -ldflags=-checklinkname=0 ./core -run '^$'
       - name: Build combined native core and inspect remaining legacy consumers
         run: |
           source "$RUNNER_TEMP/native-quic/cgo.env"
           export CGO_CFLAGS="$CGO_CFLAGS -I$RUNNER_TEMP/zeptun/include"
           export CGO_LDFLAGS="$CGO_LDFLAGS -L$RUNNER_TEMP/zeptun/zig-out/lib -Wl,-rpath,$RUNNER_TEMP/zeptun/zig-out/lib -lzeptun"
           export LD_LIBRARY_PATH="$RUNNER_TEMP/zeptun/zig-out/lib:${LD_LIBRARY_PATH:-}"
-          tags=with_ngtcp2,with_zeptun,with_zeptun_native,with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip
+          tags=with_ngtcp2,with_zeptun,with_zeptun_native,with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_usbip
           go test -mod=mod -tags "$tags" -ldflags=-checklinkname=0 -c -o "$RUNNER_TEMP/zeptun-e2e" ./core
           go list -mod=mod -tags "$tags" -deps -f '{{.ImportPath}} {{join .Imports " "}}' ./core > "$RUNNER_TEMP/native-all-deps"
           if grep -E '^github.com/sagernet/sing-box/protocol/tun ' "$RUNNER_TEMP/native-all-deps"; then

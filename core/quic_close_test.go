@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/sagernet/quic-go"
-	"github.com/sagernet/sing-quic/hysteria"
 	"github.com/sagernet/sing-quic/hysteria2"
 )
 
@@ -41,11 +40,6 @@ func TestRemovingAQUICInboundTellsItsClients(t *testing.T) {
 		options map[string]any
 		obfs    quic.PacketCodec
 	}{
-		{"hysteria", map[string]any{"type": "hysteria", "up_mbps": 100, "down_mbps": 100,
-			"users": []any{map[string]any{"name": "u", "auth_str": "p"}}}, nil},
-		{"hysteria obfs", map[string]any{"type": "hysteria", "up_mbps": 100, "down_mbps": 100, "obfs": "o",
-			"users": []any{map[string]any{"name": "u", "auth_str": "p"}}},
-			hysteria.NewXPlusCodec([]byte("o"))},
 		{"hysteria2", map[string]any{"type": "hysteria2",
 			"users": []any{map[string]any{"name": "u", "password": "p"}}}, nil},
 		{"hysteria2 salamander", map[string]any{"type": "hysteria2", "obfs": map[string]any{"type": "salamander", "password": "o"},
