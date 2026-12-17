@@ -111,7 +111,7 @@ func OutboundRegistry() *outbound.Registry {
 
 	hysteria.RegisterOutbound(registry)
 	registerTUICOutbound(registry)
-	hysteria2.RegisterOutbound(registry)
+	registerHysteria2Outbound(registry)
 
 	return registry
 }

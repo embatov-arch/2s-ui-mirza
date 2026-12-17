@@ -10,3 +10,5 @@ import (
 func registerTUICOutbound(registry *outbound.Registry) {
     tuicnative.RegisterOutbound(registry)
 }
+
+func registerHysteria2Outbound(registry *outbound.Registry) {tuicnative.RegisterHysteria2Outbound(registry)}

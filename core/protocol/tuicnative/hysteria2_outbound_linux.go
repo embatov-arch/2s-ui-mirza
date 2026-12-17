@@ -1,0 +1,56 @@
+//go:build linux && cgo && with_ngtcp2
+
+package tuicnative
+
+import (
+    "context"
+    "errors"
+    "net"
+    "os"
+    "slices"
+    "strings"
+
+    "github.com/sagernet/sing-box/adapter"
+    "github.com/sagernet/sing-box/adapter/outbound"
+    "github.com/sagernet/sing-box/common/dialer"
+    C "github.com/sagernet/sing-box/constant"
+    "github.com/sagernet/sing-box/log"
+    "github.com/sagernet/sing-box/option"
+    N "github.com/sagernet/sing/common/network"
+    mq "github.com/shenaba/2s-ui/core/transport/ngtcp2"
+)
+
+func RegisterHysteria2Outbound(registry *outbound.Registry) {
+    outbound.Register[option.Hysteria2OutboundOptions](registry,C.TypeHysteria2,NewHysteria2Outbound)
+}
+
+// First native profile: verified TLS, no obfuscation/realm/hopping,
+// BBR auto bandwidth. Unsupported options fail closed. No quic-go fallback.
+func NewHysteria2Outbound(ctx context.Context,router adapter.Router,logger log.ContextLogger,tag string,options option.Hysteria2OutboundOptions)(adapter.Outbound,error){
+    t:=options.TLS
+    if t==nil||!t.Enabled{return nil,C.ErrTLSRequired}
+    if err:=validateNativeOptions(t,options.QUICOptions);err!=nil{return nil,err}
+    if options.Password==""||strings.IndexByte(options.Password,0)>=0{return nil,errors.New("invalid Hysteria2 password")}
+    if options.Obfs!=nil||options.Realm!=nil||len(options.ServerPorts)>0||options.HopInterval!=0||options.HopIntervalMax!=0 {
+        return nil,errors.New("native Hysteria2: obfuscation, Realm and port hopping are not implemented")
+    }
+    if options.UpMbps!=0||options.DownMbps!=0||options.BrutalDebug||(options.BBRProfile!=""&&options.BBRProfile!="standard"){
+        return nil,errors.New("native Hysteria2: BBR auto bandwidth only")
+    }
+    if !options.DisableChromeParrot{return nil,errors.New("native Hysteria2: set disable_chrome_parrot=true; native TLS does not implement Chrome imitation")}
+    if len(t.ALPN)>0&&(len(t.ALPN)!=1||t.ALPN[0]!="h3"){return nil,errors.New("native Hysteria2 requires h3 ALPN")}
+    host:=t.ServerName
+    if host==""{host=options.Server}
+    if host==""||net.ParseIP(host)!=nil{return nil,errors.New("native Hysteria2 requires verified DNS server_name")}
+    ca:=t.CertificatePath
+    if ca==""{ca=mirzaDefaultCA()}
+    if _,err:=os.Stat(ca);err!=nil{return nil,err}
+    d,err:=dialer.New(ctx,options.DialerOptions,options.ServerIsDomain())
+    if err!=nil{return nil,err}
+    network:=options.Network.Build()
+    client:=newMirzaClient(ctx,d,options.ServerOptions.Build(),ca,host,"h3",mq.BBR,[16]byte{},options.Password,0)
+    client.hysteria2=true
+    client.udpDisabled=!slices.Contains(network,N.NetworkUDP)
+    logger.Info("mirzaquic native Hysteria2 outbound enabled (ngtcp2 + nghttp3)")
+    return &Outbound{Adapter:outbound.NewAdapterWithDialerOptions(C.TypeHysteria2,tag,network,options.DialerOptions),logger:logger,client:client},nil
+}

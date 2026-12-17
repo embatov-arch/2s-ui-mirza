@@ -26,7 +26,7 @@ type mirzaPacket struct {
 }
 type mirzaPacketConn struct {
 	s           *mirzaSession
-	id          uint16
+	id          uint32
 	ctx         context.Context
 	cancel      context.CancelFunc
 	mu          sync.Mutex
@@ -45,6 +45,7 @@ func (c *mirzaClient) ListenPacket(ctx context.Context) (net.PacketConn, error) 
 	if e != nil {
 		return nil, e
 	}
+	if !s.udpOK {c.release(s);return nil,errors.New("native QUIC peer does not permit UDP")}
 	pctx, cancel := context.WithCancel(s.ctx)
 	p := &mirzaPacketConn{s: s, ctx: pctx, cancel: cancel, ready: make(chan struct{}, 1), fragments: make(map[uint16]*mirzaPacket)}
 	s.mu.Lock()
@@ -54,9 +55,23 @@ func (c *mirzaClient) ListenPacket(ctx context.Context) (net.PacketConn, error) 
 		c.release(s)
 		return nil, net.ErrClosed
 	}
+	// Hysteria2 requires a unique 32-bit association ID per connection.
+	// TUIC v5 uses a 16-bit ID and an explicit Dissociate.
+	if c.hysteria2 {
+		if s.idExhausted {
+			s.mu.Unlock();cancel();c.release(s)
+			return nil,errors.New("Hysteria2 association IDs exhausted")
+		}
+		p.id=s.nextID
+		s.nextID++
+		if s.nextID==0 {s.idExhausted=true}
+		s.packets[p.id]=p
+		s.mu.Unlock()
+		return p,nil
+	}
 	// 16-bit association ID is a wire protocol limit, not a wrapper limit.
 	for attempts := 0; attempts < 65536; attempts++ {
-		id := s.nextID
+		id := uint32(uint16(s.nextID))
 		s.nextID++
 		if _, exists := s.packets[id]; !exists {
 			p.id = id
@@ -87,24 +102,27 @@ func (p *mirzaPacketConn) enqueue(m *mirzaPacket) {
 }
 func (p *mirzaPacketConn) drop() { p.s.udpDrops.Add(1) }
 func (p *mirzaPacketConn) input(b []byte) {
-	if len(b) < 10 {
-		return
+	var seq uint16
+	var total,index int
+	var addr M.Socksaddr
+	var data []byte
+	if p.s.owner.hysteria2 {
+		f,err:=parseHY2Packet(b)
+		if err!=nil || f.id!=p.id{return}
+		seq,total,index,addr,data=f.seq,f.total,f.index,f.addr,f.data
+	} else {
+		if len(b)<10{return}
+		seq=binary.BigEndian.Uint16(b[4:6])
+		total,index=int(b[6]),int(b[7])
+		size:=int(binary.BigEndian.Uint16(b[8:10]))
+		r:=bytes.NewReader(b[10:])
+		var err error
+		addr,err=addressSerializer.ReadAddrPort(r)
+		if err!=nil || r.Len()!=size{return}
+		data=b[len(b)-size:]
 	}
-	seq := binary.BigEndian.Uint16(b[4:6])
-	total, index := int(b[6]), int(b[7])
-	size := int(binary.BigEndian.Uint16(b[8:10]))
-	if total < 1 || index >= total {
-		return
-	}
-	r := bytes.NewReader(b[10:])
-	addr, e := addressSerializer.ReadAddrPort(r)
-	if e != nil || r.Len() != size {
-		return
-	}
-	data := b[len(b)-size:]
-	if index == 0 && !addr.IsValid() {
-		return
-	}
+	size:=len(data)
+	if total<1 || index>=total || size>65535 || (index==0 && !addr.IsValid()) {return}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
@@ -142,6 +160,12 @@ func (p *mirzaPacketConn) input(b []byte) {
 		}
 		m = &mirzaPacket{parts: make([][]byte, total), total: total, charge: charge, expires: now.Add(10 * time.Second)}
 		p.fragments[seq] = m
+	}
+	if p.s.owner.hysteria2 {
+		if m.addr.IsValid() && m.addr!=addr {
+			delete(p.fragments,seq);p.s.freeUDP(m.charge);p.drop();return
+		}
+		m.addr=addr
 	}
 	if m.parts[index] != nil {
 		return
@@ -237,6 +261,7 @@ func (p *mirzaPacketConn) WriteTo(data []byte, addr net.Addr) (int, error) {
 	if !dst.IsValid() {
 		return 0, errors.New("invalid UDP address")
 	}
+	if p.s.owner.hysteria2 {return p.writeHY2(ctx,data,dst)}
 	var first, empty bytes.Buffer
 	if e := addressSerializer.WriteAddrPort(&first, dst); e != nil {
 		return 0, e
@@ -274,7 +299,7 @@ func (p *mirzaPacketConn) WriteTo(data []byte, addr net.Addr) (int, error) {
 		b := make([]byte, 10+len(ab)+n)
 		b[0] = 5
 		b[1] = 2
-		binary.BigEndian.PutUint16(b[2:4], p.id)
+		binary.BigEndian.PutUint16(b[2:4], uint16(p.id))
 		binary.BigEndian.PutUint16(b[4:6], seq)
 		b[6] = byte(total)
 		b[7] = byte(i)
@@ -314,14 +339,14 @@ func (p *mirzaPacketConn) Close() error {
 		p.s.mu.Lock()
 		delete(p.s.packets, p.id)
 		p.s.mu.Unlock()
-		if p.s.active() {
+		if !p.s.owner.hysteria2 && p.s.active() {
 			ctx, cancel := context.WithTimeout(p.s.ctx, 2*time.Second)
 			id, e := p.s.conn.Open(ctx, true)
 			if e == nil {
 				var b [4]byte
 				b[0] = 5
 				b[1] = 3
-				binary.BigEndian.PutUint16(b[2:], p.id)
+				binary.BigEndian.PutUint16(b[2:], uint16(p.id))
 				if _, e = p.s.conn.Write(ctx, id, b[:]); e == nil {
 					e = p.s.conn.CloseWrite(ctx, id)
 				}

@@ -30,6 +30,7 @@ type mirzaClient struct {
 	cc                       mq.CongestionControl
 	uuid                     [16]byte
 	heartbeat                time.Duration
+	hysteria2, udpDisabled    bool
 	mu                       sync.Mutex
 	current                  *mirzaSession
 	pending                  *mirzaOffer
@@ -50,8 +51,9 @@ type mirzaSession struct {
 	closeOnce sync.Once
 	users     int // owner.mu
 	mu        sync.Mutex
-	packets   map[uint16]*mirzaPacketConn
-	nextID    uint16
+	packets   map[uint32]*mirzaPacketConn
+	nextID    uint32
+	udpOK, idExhausted bool
 	udpMem    atomic.Int64
 	udpDrops  atomic.Uint64
 }
@@ -140,29 +142,36 @@ func (c *mirzaClient) openSession(ctx context.Context) (*mirzaSession, error) {
 			conn.Close()
 		}
 	}()
-	var auth [50]byte
-	auth[0] = 5
-	auth[1] = 0
-	copy(auth[2:18], c.uuid[:])
-	defer clear(auth[:])
-	if e = conn.Export(ctx, c.uuid[:], []byte(c.password), auth[18:]); e != nil {
-		return nil, e
-	}
-	id, e := conn.Open(ctx, true)
-	if e != nil {
-		return nil, e
-	}
-	if _, e = conn.Write(ctx, id, auth[:]); e != nil {
-		return nil, e
-	}
-	if e = conn.CloseWrite(ctx, id); e != nil {
-		return nil, e
-	}
-	if e = conn.Release(ctx, id); e != nil {
-		return nil, e
+	udpOK := !c.udpDisabled
+	if c.hysteria2 {
+		allowed, err := conn.AuthenticateHysteria2(ctx,c.password)
+		if err != nil {return nil,err}
+		udpOK = udpOK && allowed
+	} else {
+		var auth [50]byte
+		auth[0] = 5
+		auth[1] = 0
+		copy(auth[2:18], c.uuid[:])
+		defer clear(auth[:])
+		if e = conn.Export(ctx, c.uuid[:], []byte(c.password), auth[18:]); e != nil {
+			return nil, e
+		}
+		id, e := conn.Open(ctx, true)
+		if e != nil {
+			return nil, e
+		}
+		if _, e = conn.Write(ctx, id, auth[:]); e != nil {
+			return nil, e
+		}
+		if e = conn.CloseWrite(ctx, id); e != nil {
+			return nil, e
+		}
+		if e = conn.Release(ctx, id); e != nil {
+			return nil, e
+		}
 	}
 	sessionCtx, cancel := context.WithCancel(c.ctx)
-	s := &mirzaSession{owner: c, ctx: sessionCtx, cancel: cancel, raw: raw, conn: conn, packets: make(map[uint16]*mirzaPacketConn)}
+	s := &mirzaSession{owner: c, ctx: sessionCtx, cancel: cancel, raw: raw, conn: conn, packets: make(map[uint32]*mirzaPacketConn), udpOK: udpOK}
 	ok = true
 	fmt.Fprintln(os.Stderr, "MIRZAQUIC_NATIVE_SESSION=OK")
 	return s, nil
@@ -217,7 +226,7 @@ func (c *mirzaClient) complete(p *mirzaOffer, ctx context.Context) {
 	if e == nil {
 		c.current = s
 		go s.receive()
-		if c.heartbeat > 0 {
+		if !c.hysteria2 && c.heartbeat > 0 {
 			go s.heartbeats(c.heartbeat)
 		}
 	}
@@ -319,16 +328,14 @@ func (s *mirzaSession) receive() {
 			return
 		}
 		b := buf[:n]
-		if len(b) < 2 || b[0] != 5 {
-			continue
+		var id uint32
+		if s.owner.hysteria2 {
+			if len(b)<9 {continue}
+			id=binary.BigEndian.Uint32(b[:4])
+		} else {
+			if len(b)<10 || b[0]!=5 || b[1]!=2 {continue}
+			id=uint32(binary.BigEndian.Uint16(b[2:4]))
 		}
-		if b[1] == 4 {
-			continue
-		}
-		if b[1] != 2 || len(b) < 10 {
-			continue
-		}
-		id := binary.BigEndian.Uint16(b[2:4])
 		s.mu.Lock()
 		p := s.packets[id]
 		s.mu.Unlock()

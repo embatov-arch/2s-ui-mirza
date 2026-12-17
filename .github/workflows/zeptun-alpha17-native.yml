@@ -68,7 +68,7 @@ jobs:
       - name: Native handoff unit tests
         working-directory: ${{ runner.temp }}/sing-box
         run: go test -mod=mod -ldflags=-checklinkname=0 ./route -run '^TestNativeHandoff' -count=1
-  native-tuic:
+  native-quic:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -79,9 +79,9 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Build pinned ngtcp2 and BoringSSL
+      - name: Build pinned ngtcp2, nghttp3 and BoringSSL
         run: bash scripts/build-native-ngtcp2.sh "$RUNNER_TEMP/native-quic"
-      - name: Verify native TUIC transport and codec
+      - name: Verify native TUIC and Hysteria2 transport and codecs
         run: |
           source "$RUNNER_TEMP/native-quic/cgo.env"
           go test -mod=mod -tags with_ngtcp2,with_quic,tfogo_checklinkname0 -ldflags=-checklinkname=0 ./core/protocol/tuicnative ./core/transport/ngtcp2
@@ -90,7 +90,7 @@ jobs:
             echo "Legacy QUIC still reachable from native TUIC package" >&2
             exit 1
           fi
-      - name: Compile panel registry with native TUIC selected
+      - name: Compile panel registry with native QUIC selected
         run: |
           source "$RUNNER_TEMP/native-quic/cgo.env"
           go test -mod=mod -tags with_ngtcp2,with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip -ldflags=-checklinkname=0 ./core -run '^$'

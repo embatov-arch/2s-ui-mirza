@@ -11,6 +11,7 @@ import (
 	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
+	mq "github.com/shenaba/2s-ui/core/transport/ngtcp2"
 )
 
 // Explicit net.Conn deadlines, not transport polling. Each direction has
@@ -102,16 +103,24 @@ func (c *mirzaClient) DialConn(ctx context.Context, dst M.Socksaddr) (net.Conn, 
 		return nil, e
 	}
 	var header bytes.Buffer
-	header.Write([]byte{5, 1})
-	if e = addressSerializer.WriteAddrPort(&header, dst); e != nil {
-		_ = s.conn.Abort(id, 0)
-		c.release(s)
-		return nil, e
+	if c.hysteria2 {
+		request,err:=hy2TCPRequest(dst)
+		if err!=nil{_ = s.conn.Abort(id,0);c.release(s);return nil,err}
+		header.Write(request)
+	} else {
+		header.Write([]byte{5,1})
+		if e=addressSerializer.WriteAddrPort(&header,dst);e!=nil {
+			_ = s.conn.Abort(id,0);c.release(s);return nil,e
+		}
 	}
-	if _, e = s.conn.Write(ctx, id, header.Bytes()); e != nil {
-		_ = s.conn.Abort(id, 0)
-		c.release(s)
-		return nil, e
+	if _,e=s.conn.Write(ctx,id,header.Bytes());e!=nil {
+		_ = s.conn.Abort(id,0);c.release(s);return nil,e
+	}
+	if c.hysteria2 {
+		reader:=mq.ContextStream{Conn:s.conn,ID:id,Context:ctx}
+		if e=readHY2TCPResponse(reader);e!=nil {
+			_ = s.conn.Abort(id,0);c.release(s);return nil,e
+		}
 	}
 	rctx, rcancel := context.WithCancelCause(s.ctx)
 	wctx, wcancel := context.WithCancelCause(s.ctx)
