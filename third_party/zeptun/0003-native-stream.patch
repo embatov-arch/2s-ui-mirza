@@ -139,7 +139,7 @@ diff --git a/src/stack/tcp.zig b/src/stack/tcp.zig
 -            if (w.engine.native_tcp) |open| {
 +            var native_token: u64 = 0;
 +            // Undo successful open if the local flow cannot be allocated.
-+            defer if (native_token != 0) streamOps(w).?.close.?(streamCtx(w), workerId(w), native_token);
++            defer if (native_token != 0) if (streamOps(w)) |ops| ops.close.?(streamCtx(w), workerId(w), native_token);
 +            if (streamOps(w)) |ops| {
 +                if (t.next_native_token == std.math.maxInt(u64)) {
 +                    t.sendRstFor(w, data, pkt);
@@ -352,7 +352,7 @@ diff --git a/src/stack/tcp.zig b/src/stack/tcp.zig
              const up = &c.up;
              if (up.dial.busy() or up.dial.completionActive() or up.rx_c.isActive() or up.tx_c.isActive()) return;
 +            if (up.native_token != 0) {
-+                streamOps(w).?.close.?(streamCtx(w), workerId(w), up.native_token);
++                if (streamOps(w)) |ops| ops.close.?(streamCtx(w), workerId(w), up.native_token);
 +                up.native_token = 0;
 +            }
              if (up.fd != sys.invalid_fd) {
