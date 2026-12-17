@@ -73,6 +73,20 @@ func (e *NativeEngine) WakeUDP(worker uint16) error {
     return nil
 }
 
+// WakeStream reports readiness of a logical proxy stream, including EOF
+// and asynchronous dial failure. No TCP socketpair is needed.
+func (e *NativeEngine) WakeStream(worker uint16) error {
+    e.mu.Lock()
+    defer e.mu.Unlock()
+    if e.tun == nil {
+        return errors.New("zeptun: native engine closed")
+    }
+    if rc := C.zeptun_native_stream_wake(e.tun, C.uint16_t(worker)); rc != C.ZEPTUN_OK {
+        return abiError("wake stream", rc)
+    }
+    return nil
+}
+
 // Close stops and destroys the engine, after which native callback context
 // can be released. Idempotent. Do not call from an engine callback.
 func (e *NativeEngine) Close() error {

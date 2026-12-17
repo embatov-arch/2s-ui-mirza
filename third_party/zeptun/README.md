@@ -11,3 +11,6 @@ Apply using `scripts/prepare-zeptun-native.sh /path/to/clean/zeptun`, then use Z
 ## TCP companion patch
 
 0002-native-tcp.patch adds one native TCP open callback per flow. It adopts a connected stream descriptor into the existing Zeptun worker, preserving original TCP state, FIN/RST and backpressure. No new TCP/IP stack. For transports with no connected descriptor (e.g. QUIC streams), a native stream adapter remains necessary. The local C smoke uses AF_UNIX socketpair solely to verify SYN-ACK and descriptor close; it is not a proposed production relay. No router or native QUIC binding is provided yet. The patches must be applied in order and compiled/tested with Zig 0.16.0 before enabling.
+## Native logical stream API
+
+0003-native-stream.patch adds nonblocking stream open/read/writev/shutdown/close/poll callbacks in the existing TCP state machine. It uses Zeptun's own buffers, window and FIN handling instead of a descriptor or socketpair. The Go engine now requires logical stream + UDP callback tables. The stream smoke exercises SYN-ACK and data delivery without a relay fd. Still experimental: native Router provider, actual ngtcp2 binding, DNS and end-to-end testing are not complete. The original TCP descriptor API remains for transport providers with real fds.
