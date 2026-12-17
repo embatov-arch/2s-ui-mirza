@@ -2,6 +2,7 @@
 #define MQ_ENGINE_H
 #include <stdint.h>
 #include <stddef.h>
+#include "hy2wire.h"
 typedef struct mq_engine mq_engine;
 mq_engine *mq_new(int fd, const char *ca, const char *host, const char *alpn, int cc);
 void mq_free(mq_engine *p);
@@ -16,6 +17,8 @@ int mq_write(mq_engine *p, int64_t id, const uint8_t *data, size_t len, int fin)
 int mq_read(mq_engine *p, int64_t id, uint8_t *data, size_t cap);
 int mq_release(mq_engine *p, int64_t id);
 int mq_send_datagram(mq_engine *p, const uint8_t *data, size_t len);
+int mq_hy2_send(mq_engine *p,uint32_t sid,uint16_t seq,const char *addr,const uint8_t *data,size_t len);
+int mq_hy2_response(mq_engine *p,int64_t id,struct hy2_tcp_response_stream *state,struct hy2_tcp_resp *out);
 int mq_recv_datagram_out(mq_engine *p, uint8_t *data, size_t cap);
 uint64_t mq_max_pending(mq_engine *p);
 uint64_t mq_ack_bytes(mq_engine *p);

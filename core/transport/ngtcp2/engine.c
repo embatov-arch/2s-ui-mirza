@@ -15,6 +15,7 @@
 #endif
 #include "engine.h"
 #include <nghttp3/nghttp3.h>
+#include "hy2wire.h"
 #include <dirent.h>
 #include <sys/stat.h>
 #include <limits.h>
@@ -333,7 +334,7 @@ int mq_read(mq_engine *p,int64_t id,uint8_t *data,size_t cap) {
     if(len>cap)len=cap;if(len>2147483647U)len=2147483647U;
     size_t copied=0;
     while(copied<len){mq_chunk *b=s->rx_head;size_t n=b->len-b->pos;if(n>len-copied)n=len-copied;
-        memcpy(data+copied,b->data+b->pos,n);b->pos+=n;copied+=n;
+        if(data)memcpy(data+copied,b->data+b->pos,n);b->pos+=n;copied+=n;
         if(b->pos==b->len){
             if(!b->next && !s->read_fin && !s->closed){b->pos=0;b->len=0;}
             else{s->rx_head=b->next;if(s->rx_tail==b)s->rx_tail=NULL;chunk_free(b,&p->rx_mem);}
@@ -342,6 +343,23 @@ int mq_read(mq_engine *p,int64_t id,uint8_t *data,size_t cap) {
     if(len && !s->closed && ngtcp2_conn_extend_max_stream_offset(p->conn,id,len)!=0)return -1;
     if(len)ngtcp2_conn_extend_max_offset(p->conn,len);
     return (int)len;
+}
+/* Parse from existing native receive chunks. Only consume the response
+ * header, not any coalesced application bytes following it. */
+int mq_hy2_response(mq_engine *p,int64_t id,struct hy2_tcp_response_stream *state,struct hy2_tcp_resp *out) {
+    mq_stream *s=find_stream(p,id);
+    if(!s || !state || !out || s->uni || s->discard_read)return -1;
+    while(s->rx_len) {
+        mq_chunk *b=s->rx_head;
+        if(!b || b->len<=b->pos)return -1;
+        size_t used=0;
+        int rc=hy2_tcp_response_feed(state,b->data+b->pos,b->len-b->pos,&used,out);
+        if(used && mq_read(p,id,NULL,used)!=(int)used)return -1;
+        if(rc<0)return -1;
+        if(rc>0)return out->ok?1:-2;
+        if(!used)return -1;
+    }
+    return (s->read_fin || s->closed || s->failed)?-1:0;
 }
 static void stream_free(mq_engine *p,mq_stream *s){
     chunk_clear(s->tx_head,&p->tx_mem);chunk_clear(s->rx_head,&p->rx_mem);
@@ -367,6 +385,38 @@ int mq_send_datagram(mq_engine *p,const uint8_t *data,size_t len){
     if(!len||len>mq_max_datagram(p))return -1;
     mq_datagram *d=dgram_new(p);if(!d)return 0;
     memcpy(d->data,data,len);d->len=len;dgram_push(&p->tx_dhead,&p->tx_dtail,d);return 1;
+}
+/* Construct the protocol header directly in the existing native slab.
+ * Admission is atomic for all fragments of an original datagram. On
+ * resource pressure roll back and let the existing EventConn wait.
+ * No Go wire buffer, per-fragment cgo call or duplicate send queue. */
+int mq_hy2_send(mq_engine *p,uint32_t sid,uint16_t seq,const char *addr,const uint8_t *data,size_t len) {
+    if(!p||!addr||!*addr||strlen(addr)>=sizeof(((struct hy2_udp_msg*)0)->addr)||len>65535||(!data&&len))return -1;
+    uint8_t header[300];
+    size_t h=hy2_udp_header(header,sizeof(header),sid,seq,0,1,addr);
+    size_t max=mq_max_datagram(p);
+    if(!h||max<=h||max>MQ_PACKET)return -1;
+    size_t chunk=max-h;
+    size_t count=len?(len+chunk-1)/chunk:1;
+    if(count>255)return -1;
+    mq_datagram *head=NULL,*tail=NULL;
+    size_t off=0;
+    for(size_t i=0;i<count;i++) {
+        mq_datagram *d=dgram_new(p);
+        if(!d) {
+            while((d=dgram_pop(&head,&tail)))dgram_recycle(p,d);
+            return 0;
+        }
+        size_t n=len-off;if(n>chunk)n=chunk;
+        memcpy(d->data,header,h);
+        d->data[6]=(uint8_t)i;d->data[7]=(uint8_t)count;
+        if(n)memcpy(d->data+h,data+off,n);
+        d->len=h+n;off+=n;
+        dgram_push(&head,&tail,d);
+    }
+    if(p->tx_dtail)p->tx_dtail->next=head;else p->tx_dhead=head;
+    p->tx_dtail=tail;
+    return 1;
 }
 int mq_recv_datagram_out(mq_engine *p,uint8_t *data,size_t cap){
     mq_datagram *d=p->rx_dhead;if(!d)return 0;if(cap<d->len)return -1;

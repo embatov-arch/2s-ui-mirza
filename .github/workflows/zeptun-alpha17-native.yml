@@ -79,6 +79,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      - name: Steer C wire vectors
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Icore/transport/ngtcp2 core/transport/ngtcp2/hy2wire.c tests/native-steer-wire.c -o "$RUNNER_TEMP/steer-wire"
+          "$RUNNER_TEMP/steer-wire"
       - name: Build pinned ngtcp2, nghttp3 and BoringSSL
         run: bash scripts/build-native-ngtcp2.sh "$RUNNER_TEMP/native-quic"
       - name: Verify native TUIC and Hysteria2 transport and codecs

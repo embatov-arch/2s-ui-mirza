@@ -11,7 +11,6 @@ import (
 	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
-	mq "github.com/shenaba/2s-ui/core/transport/ngtcp2"
 )
 
 // Explicit net.Conn deadlines, not transport polling. Each direction has
@@ -117,8 +116,7 @@ func (c *mirzaClient) DialConn(ctx context.Context, dst M.Socksaddr) (net.Conn, 
 		_ = s.conn.Abort(id,0);c.release(s);return nil,e
 	}
 	if c.hysteria2 {
-		reader:=mq.ContextStream{Conn:s.conn,ID:id,Context:ctx}
-		if e=readHY2TCPResponse(reader);e!=nil {
+		if e=s.conn.WaitHysteria2Response(ctx,id);e!=nil {
 			_ = s.conn.Abort(id,0);c.release(s);return nil,e
 		}
 	}
