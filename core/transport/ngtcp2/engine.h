@@ -6,6 +6,8 @@ typedef struct mq_engine mq_engine;
 mq_engine *mq_new(int fd, const char *ca, const char *host, const char *alpn, int cc);
 void mq_free(mq_engine *p);
 int mq_ready(mq_engine *p);
+int mq_h3_start(mq_engine *p,const char *password);
+int mq_h3_status(mq_engine *p,int *udp);
 int mq_step(mq_engine *p, int wait_ms);
 int mq_export(mq_engine *p, const uint8_t *label, size_t label_len,
     const uint8_t *context, size_t context_len, uint8_t *out, size_t out_len);

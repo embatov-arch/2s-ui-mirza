@@ -4,6 +4,7 @@ package transport
 
 /*
 #include <ngtcp2/ngtcp2.h>
+#include <stdlib.h>
 #include "engine.h"
 */
 import "C"
@@ -16,6 +17,8 @@ import (
 	"net"
 	"os"
 	"sync"
+	"strings"
+	"unsafe"
 )
 
 // EventConn serializes native operations and waits on socket, native expiry
@@ -367,4 +370,27 @@ func (c *EventConn) Finish(id int64) error {
 	c.signalLocked()
 	c.cond.Broadcast()
 	return nil
+}
+
+// AuthenticateHysteria2 creates HTTP/3 on the existing QUIC connection.
+// Only nghttp3 owns HTTP/QPACK state. It does not open a second UDP socket.
+func (c *EventConn) AuthenticateHysteria2(ctx context.Context,password string) (bool,error) {
+    if password=="" || strings.IndexByte(password,0)>=0 {return false,errors.New("invalid Hysteria2 password")}
+    c.mu.Lock()
+    defer c.mu.Unlock()
+    if err:=c.stateLocked(ctx);err!=nil{return false,err}
+    pass:=C.CString(password)
+    rc:=C.mq_h3_start(c.raw.engine,pass)
+    C.free(unsafe.Pointer(pass))
+    if rc!=0{return false,errors.New("native Hysteria2 HTTP/3 setup failed")}
+    c.signalLocked()
+    for {
+        if err:=c.stateLocked(ctx);err!=nil{return false,err}
+        var udp C.int
+        switch C.mq_h3_status(c.raw.engine,&udp) {
+        case 1:return udp==1,nil
+        case -1:return false,errors.New("Hysteria2 HTTP/3 authentication failed")
+        }
+        if err:=c.waitLocked(ctx);err!=nil{return false,err}
+    }
 }

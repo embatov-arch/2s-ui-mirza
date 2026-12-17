@@ -17,6 +17,7 @@ fetch_pin() {
 }
 fetch_pin https://github.com/google/boringssl.git ed9209cff8b5a2fbc6c10050f29b3355048bda85 "$W/src/boringssl"
 fetch_pin https://github.com/ngtcp2/ngtcp2.git 6a22a4d7a111f6b52391910e40ad3681a09cfb9c "$W/src/ngtcp2"
+fetch_pin https://github.com/ngtcp2/nghttp3.git dc83309ca5fd2beb91cc5c030a2d30525e9f2a00 "$W/src/nghttp3"
 common=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBUILD_TESTING=OFF)
 cmake -S "$W/src/boringssl" -B "$W/build/boringssl" -G Ninja "${common[@]}" -DBUILD_SHARED_LIBS=OFF
 cmake --build "$W/build/boringssl" --target ssl crypto --parallel "$(nproc)"
@@ -35,9 +36,16 @@ cmake --install "$W/build/ngtcp2"
 ng="$W/install/lib/libngtcp2.a"
 ngssl="$W/install/lib/libngtcp2_crypto_boringssl.a"
 test -f "$ng" && test -f "$ngssl"
-sha256sum "$ng" "$ngssl" "$ssl" "$crypto"
+cmake -S "$W/src/nghttp3" -B "$W/build/nghttp3" -G Ninja "${common[@]}" \
+ -DCMAKE_INSTALL_PREFIX="$W/install" -DCMAKE_INSTALL_LIBDIR=lib \
+ -DENABLE_LIB_ONLY=ON -DENABLE_SHARED_LIB=OFF -DENABLE_STATIC_LIB=ON
+cmake --build "$W/build/nghttp3" --parallel "$(nproc)"
+cmake --install "$W/build/nghttp3"
+h3="$W/install/lib/libnghttp3.a"
+test -f "$h3"
+sha256sum "$ng" "$ngssl" "$ssl" "$crypto" "$h3"
 {
  printf 'export CGO_ENABLED=1\n'
  printf 'export CGO_CFLAGS=%q\n' "-O3 -I$W/install/include -I$W/src/boringssl/include"
- printf 'export CGO_LDFLAGS=%q\n' "$ngssl $ng $ssl $crypto -lstdc++ -lpthread -ldl -lm"
+ printf 'export CGO_LDFLAGS=%q\n' "$h3 $ngssl $ng $ssl $crypto -lstdc++ -lpthread -ldl -lm"
 } > "$W/cgo.env"

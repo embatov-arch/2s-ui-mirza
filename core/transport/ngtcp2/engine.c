@@ -14,6 +14,7 @@
 #define UDP_GRO 104
 #endif
 #include "engine.h"
+#include <nghttp3/nghttp3.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <limits.h>
@@ -34,7 +35,7 @@ typedef struct mq_chunk {
 } mq_chunk;
 typedef struct mq_stream {
     struct mq_stream *next;
-    int closed,failed,read_fin,write_fin,want_fin,uni,abandoned,detached,discard_read;
+    int closed,failed,read_fin,write_fin,want_fin,uni,abandoned,detached,discard_read,h3;
     int64_t id;
     uint64_t tx_len,tx_sent,tx_acked,rx_offset;
     size_t rx_len;
@@ -53,6 +54,9 @@ struct mq_dslab {
 };
 struct mq_engine {
     ngtcp2_conn *conn;
+    nghttp3_conn *h3;
+    int64_t h3_auth_id;
+    int h3_status,h3_udp,h3_done;
     ngtcp2_crypto_conn_ref ref;
     SSL_CTX *ctx;
     SSL *ssl;
@@ -129,9 +133,23 @@ static void dgram_recycle(mq_engine *p,mq_datagram *d) {
         p->d_free=NULL;for(size_t i=0;i<keep->count;i++){keep->slots[i].next=p->d_free;p->d_free=&keep->slots[i];}
     }
 }
+/* HTTP/3 is limited to authentication and its control streams; proxy
+ * application streams continue through the existing ngtcp2 engine. */
+static int mq_h3_credit(mq_engine *p,int64_t id,size_t len) {
+    if (len && ngtcp2_conn_extend_max_stream_offset(p->conn,id,len)!=0) return -1;
+    if (len) ngtcp2_conn_extend_max_offset(p->conn,len);
+    return 0;
+}
+static int mq_h3_receive(mq_engine *p,int64_t id,const uint8_t *data,size_t len,int fin) {
+    nghttp3_ssize used=nghttp3_conn_read_stream2(p->h3,id,data,len,fin,mq_now());
+    if(used<0 || mq_h3_credit(p,id,(size_t)used)!=0) return NGTCP2_ERR_CALLBACK_FAILURE;
+    return 0;
+}
 static int mq_recv_stream(ngtcp2_conn *conn,uint32_t flags,int64_t id,
     uint64_t offset,const uint8_t *data,size_t len,void *user_data,void *stream_user_data) {
-    (void)conn;(void)id;mq_engine *p=user_data;mq_stream *s=stream_user_data;
+    (void)conn;mq_engine *p=user_data;mq_stream *s=stream_user_data;
+    if(p->h3 && (id==p->h3_auth_id || (id&3)==3))
+        return mq_h3_receive(p,id,data,len,!!(flags&NGTCP2_STREAM_DATA_FLAG_FIN));
     if(s && s->discard_read)return 0;
     if(!s || s->uni || offset!=s->rx_offset || len>SIZE_MAX-s->rx_len)
         return NGTCP2_ERR_CALLBACK_FAILURE;
@@ -164,6 +182,7 @@ static int mq_acked(ngtcp2_conn *conn,int64_t id,uint64_t offset,uint64_t len,
     if(offset!=s->tx_acked || offset>s->tx_sent || len>s->tx_sent-offset)
         return NGTCP2_ERR_CALLBACK_FAILURE;
     s->tx_acked=offset+len;p->ack_bytes+=len;
+    if(s->h3 && p->h3 && nghttp3_conn_add_ack_offset(p->h3,id,len)!=0) return NGTCP2_ERR_CALLBACK_FAILURE;
     while(s->tx_head && s->tx_head->offset+s->tx_head->len<=s->tx_acked){
         mq_chunk *b=s->tx_head;
         if(!b->next && !s->want_fin){
@@ -178,9 +197,16 @@ static int mq_acked(ngtcp2_conn *conn,int64_t id,uint64_t offset,uint64_t len,
 }
 static int mq_stream_closed(ngtcp2_conn *conn, uint32_t flags, int64_t id, uint64_t code,
     void *user_data, void *stream_user_data) {
-    (void)conn; (void)id; (void)code; (void)user_data;
+    (void)conn;
+    mq_engine *p=user_data;
     mq_stream *s=stream_user_data;
     if (s) { s->closed=1; s->failed=!!(flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET); }
+    if(p->h3 && (id==p->h3_auth_id || (id&3)==3 || (s && s->h3))) {
+        if(id==p->h3_auth_id && (!p->h3_done || (s && s->failed))) p->h3_done=-1;
+        int rv=nghttp3_conn_close_stream(p->h3,id,code);
+        if(rv!=0 && rv!=NGHTTP3_ERR_STREAM_NOT_FOUND) return NGTCP2_ERR_CALLBACK_FAILURE;
+        if(s) s->detached=1;
+    }
     return 0;
 }
 static int mq_recv_datagram(ngtcp2_conn *conn,uint32_t flags,const uint8_t *data,
@@ -471,6 +497,7 @@ static int build_packet(mq_engine *p) {
     p->pending_offset=0;p->segment=segment;
     return n>0;
 }
+#include "h3.inc"
 int mq_step(mq_engine *p,int wait_ms) {
     if(!p || p->failed)return -1;
     p->steps++;
@@ -506,6 +533,7 @@ int mq_step(mq_engine *p,int wait_ms) {
     uint64_t now=mq_now();
     if(ngtcp2_conn_get_expiry2(p->conn)<=now){rv=ngtcp2_conn_handle_expiry(p->conn,now);if(rv!=0)goto fail;}
     if(mq_ready(p)<0)goto fail;
+    if(p->h3){rv=mq_h3_pump(p);if(rv<0)goto fail;if(rv>0)progress=1;}
     for(unsigned i=0;i<64;i++) {
         if(!p->pending_packet){rv=build_packet(p);if(rv<0)goto fail;if(!rv)break;}
         rv=flush_packet(p);if(rv<0)goto fail;if(!rv)break;progress=1;
@@ -551,6 +579,7 @@ void mq_free(mq_engine *p) {
     fprintf(stderr,"PEAK_TX_ALLOC_BYTES=%zu\nPEAK_RX_ALLOC_BYTES=%zu\nPEAK_DATAGRAM_ALLOC_BYTES=%zu\nPEAK_STREAM_COUNT=%zu\n",p->max_tx_mem,p->max_rx_mem,p->max_d_mem,p->max_streams);
     while(p->streams){mq_stream *s=p->streams;p->streams=s->next;stream_free(p,s);}
     while(p->d_slabs){mq_dslab *slab=p->d_slabs;p->d_slabs=slab->next;free(slab);}
+    if(p->h3)nghttp3_conn_del(p->h3);
     if(p->ssl)SSL_free(p->ssl);if(p->ctx)SSL_CTX_free(p->ctx);free(p);
 }
 
