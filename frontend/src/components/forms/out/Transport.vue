@@ -28,7 +28,7 @@ import TransportHttpUpgrade from './transports/HttpUpgrade.vue'
 
 const props = defineProps<{ data: any }>()
 
-const trspTypes = TrspTypes
+const { QUIC: _removedQUIC, ...trspTypes } = TrspTypes
 
 const transport = computed((): Transport => props.data.transport)
 

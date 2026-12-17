@@ -69,7 +69,6 @@ watch(() => props.open, (v) => { if (v) init() })
 const types = computed((): { title: string; value: CertProviderType }[] => {
   const all: { title: string; value: CertProviderType }[] = [
     { title: 'ACME', value: 'acme' },
-    { title: 'Tailscale', value: 'tailscale' },
     { title: 'Cloudflare Origin CA', value: 'cloudflare-origin-ca' },
   ]
   if (Data().os === 'windows' && form.value.type !== 'acme') {

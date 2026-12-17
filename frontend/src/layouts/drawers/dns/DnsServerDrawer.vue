@@ -162,7 +162,7 @@ defineEmits<{ close: []; save: [data: any] }>()
 
 const isNew = computed(() => props.index === -1)
 
-const dnsTypes = Object.keys(DnsTypes).map((key, index) => ({ title: key, value: Object.values(DnsTypes)[index] }))
+const dnsTypes = Object.entries(DnsTypes).filter(([, value]) => !['tailscale', 'openconnect', 'openvpn'].includes(value)).map(([title, value]) => ({ title, value }))
 const HasServer: string[] = [DnsTypes.TCP, DnsTypes.UDP, DnsTypes.TLS, DnsTypes.QUIC, DnsTypes.HTTPS, DnsTypes.HTTP3]
 const HasHeaders: string[] = [DnsTypes.HTTPS, DnsTypes.HTTP3]
 const HasTls: string[] = [DnsTypes.TLS, DnsTypes.QUIC, DnsTypes.HTTPS, DnsTypes.HTTP3]

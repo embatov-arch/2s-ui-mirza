@@ -207,7 +207,6 @@ const proxyTypes = [
   InTypes.Shadowsocks,
   InTypes.ShadowTLS,
   InTypes.Hysteria2,
-  InTypes.Hysteria,
   InTypes.TUIC,
   InTypes.Naive,
   InTypes.AnyTls,
@@ -222,7 +221,6 @@ const localTypes = [
   InTypes.Tun,
   InTypes.Redirect,
   InTypes.TProxy,
-  InTypes.Cloudflared,
 ]
 
 const HasInData = [

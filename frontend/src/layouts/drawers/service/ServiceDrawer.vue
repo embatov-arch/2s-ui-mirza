@@ -24,7 +24,7 @@
 
     <!-- oom-killer watches the process rather than listening on a socket. -->
     <Listen v-if="!NoListen.includes(srv.type)" :data="srv" :inTags="inTags" />
-    <Derp v-if="srv.type == srvTypes.DERP" :data="srv" :tsTags="tsTags" :inTags="inTags" />
+    <Derp v-if="srv.type == SrvTypes.DERP" :data="srv" :tsTags="tsTags" :inTags="inTags" />
     <SSMapi v-if="srv.type == srvTypes.SSMAPI" :data="srv" :ssTags="ssTags" />
     <Ocm v-if="srv.type == srvTypes.OCM" :data="srv" />
     <Ccm v-if="srv.type == srvTypes.CCM" :data="srv" />
@@ -66,11 +66,11 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ close: [] }>()
 
-const srvTypes = SrvTypes
+const { DERP: _removedDERP, ...srvTypes } = SrvTypes
 const HasTls = [SrvTypes.DERP, SrvTypes.SSMAPI, SrvTypes.OCM, SrvTypes.CCM, SrvTypes.API, SrvTypes.HysteriaRealm]
 const NoListen = [SrvTypes.OOMKiller]
 
-const srv = ref<Srv>(createSrv('derp', { tag: '' }))
+const srv = ref<Srv>(createSrv('api', { tag: '' }))
 const loading = ref(false)
 
 const isNew = computed(() => props.id === 0)
@@ -81,8 +81,8 @@ const updateData = (id: number) => {
     srv.value = createSrv(newData.type, newData)
   } else {
     const port = RandomUtil.randomIntRange(10000, 60000)
-    srv.value = createSrv('derp', {
-      tag: 'derp-' + RandomUtil.randomSeq(3),
+    srv.value = createSrv('api', {
+      tag: 'api-' + RandomUtil.randomSeq(3),
       listen: '::',
       listen_port: port,
     })

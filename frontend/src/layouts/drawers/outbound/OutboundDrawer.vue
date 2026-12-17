@@ -43,7 +43,7 @@
       <Bridge v-if="outbound.type == outTypes.Bridge" direction="out" :data="outbound" />
       <Vmess v-if="outbound.type == outTypes.VMess" :data="outbound" />
       <Trojan v-if="outbound.type == outTypes.Trojan" :data="outbound" />
-      <Hysteria v-if="outbound.type == outTypes.Hysteria" :data="outbound" />
+      <Hysteria v-if="outbound.type == OutTypes.Hysteria" :data="outbound" />
       <Naive v-if="outbound.type == outTypes.Naive" :data="outbound" />
       <ShadowTls v-if="outbound.type == outTypes.ShadowTLS" :data="outbound" />
       <Vless v-if="outbound.type == outTypes.VLESS" :data="outbound" />
@@ -122,7 +122,7 @@ const emit = defineEmits<{ close: [] }>()
 
 const { t } = useI18n({ useScope: 'global' })
 
-const outTypes = OutTypes
+const { Hysteria: _removedHysteria, ...outTypes } = OutTypes
 const NoDial = [OutTypes.Selector, OutTypes.URLTest]
 const NoServer = [OutTypes.Direct, OutTypes.Selector, OutTypes.URLTest, OutTypes.Tor, OutTypes.Bridge]
 

@@ -83,7 +83,7 @@ const loading = ref(false)
 
 const isNew = computed(() => props.id === 0)
 const typeOptions = computed((): [string | number, string][] =>
-  Object.entries(EpTypes).map(([key, value]): [string | number, string] => [value, key]))
+  Object.entries(EpTypes).filter(([, value]) => value === EpTypes.Wireguard || value === EpTypes.Warp).map(([key, value]): [string | number, string] => [value, key]))
 
 const updateData = async (id: number) => {
   if (id > 0) {

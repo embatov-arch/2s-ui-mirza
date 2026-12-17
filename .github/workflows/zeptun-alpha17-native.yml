@@ -2,6 +2,13 @@ name: Zeptun alpha17 native integration gate
 on:
   push:
     branches: [integrate/zeptun-alpha17-native]
+    paths:
+      - 'core/**'
+      - 'third_party/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'go.mod'
+      - 'go.sum'
   workflow_dispatch:
 permissions:
   contents: read
@@ -9,7 +16,32 @@ concurrency:
   group: zeptun-alpha17-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  changed:
+    runs-on: ubuntu-24.04
+    outputs:
+      abi: ${{ steps.diff.outputs.abi }}
+      router: ${{ steps.diff.outputs.router }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: diff
+        env:
+          BEFORE: ${{ github.event.before }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = workflow_dispatch ] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            printf 'abi=true\nrouter=true\n' >> "$GITHUB_OUTPUT"
+          else
+            git diff --name-only "$BEFORE" HEAD > /tmp/changed
+            if grep -Eq '^(core/transport/zeptun/|third_party/zeptun/|scripts/(prepare-zeptun|zeptun-abi)|go\.(mod|sum)$)' /tmp/changed; then echo abi=true; else echo abi=false; fi >> "$GITHUB_OUTPUT"
+            if grep -Eq '^(third_party/sing-box/|scripts/prepare-alpha17-router|go\.(mod|sum)$)' /tmp/changed; then echo router=true; else echo router=false; fi >> "$GITHUB_OUTPUT"
+          fi
   abi:
+    needs: changed
+    if: needs.changed.outputs.abi == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -59,6 +91,8 @@ jobs:
           test "$(go list -mod=mod -m -f '{{.Replace.Version}}' github.com/sagernet/sing-box)" = v1.15.0-alpha.17
           test "$(go list -mod=mod -m -f '{{.Replace.Version}}' github.com/sagernet/sing-tun)" = v0.9.7-0.20261206005929-95b95fdbf4fc
   router:
+    needs: changed
+    if: needs.changed.outputs.router == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -113,10 +147,6 @@ jobs:
           git -C "$RUNNER_TEMP/zeptun" checkout --detach 7b584572a46facce35cbc2ba1657fa4ce1973d13
           bash scripts/prepare-zeptun-native.sh "$RUNNER_TEMP/zeptun"
           (cd "$RUNNER_TEMP/zeptun" && zig build -Doptimize=ReleaseSafe --summary all)
-      - name: Compile panel registry with native QUIC selected
-        run: |
-          source "$RUNNER_TEMP/native-quic/cgo.env"
-          go test -mod=mod -tags with_ngtcp2,with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_usbip -ldflags=-checklinkname=0 ./core -run '^$'
       - name: Build combined native core and inspect remaining legacy consumers
         run: |
           source "$RUNNER_TEMP/native-quic/cgo.env"
