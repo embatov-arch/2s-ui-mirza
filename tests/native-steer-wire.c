@@ -20,5 +20,12 @@ int main(void) {
     struct hy2_udp_msg m;
     assert(hy2_udp_parse(b,n+3,&m)==0&&m.sid==123&&m.pkt==42&&m.n==3&&!memcmp(m.data,"abc",3));
     b[7]=0;assert(hy2_udp_parse(b,n+3,&m)<0);
+    struct hy2_salamander sm={0};
+    hy2_salamander_init(&sm,"secret");
+    const uint8_t salt[8]={'1','2','3','4','5','6','7','8'};
+    const uint8_t expected[]={0x31,0x32,0x33,0x34,0x35,0x36,0x37,0x38,0x8e,0x31,0xb3,0x8d,0x68};
+    assert(hy2_salamander_tx_salt(&sm,salt,b,(const uint8_t*)"hello",5)==13);
+    assert(memcmp(b,expected,13)==0);
+    assert(hy2_salamander_rx(&sm,b,b,13)==5&&memcmp(b,"hello",5)==0);
     return 0;
 }

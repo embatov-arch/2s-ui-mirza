@@ -16,6 +16,7 @@
 #include "engine.h"
 #include <nghttp3/nghttp3.h>
 #include "hy2wire.h"
+#include <openssl/crypto.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <limits.h>
@@ -77,6 +78,8 @@ struct mq_engine {
     uint8_t packet[MQ_AGG_CAP];
     size_t pending_packet,pending_offset,segment;
     int aggregate,gso,gro;
+    int salamander;
+    struct hy2_salamander sm;
     uint64_t tx_calls,tx_packets,gso_calls,gso_packets;
     uint64_t split_calls,gso_fallbacks,rx_calls,rx_packets;
     uint64_t gro_batches,gro_packets,poll_calls,steps;
@@ -242,12 +245,16 @@ static int mq_load_trust(SSL_CTX *ctx, const char *path) {
     return loaded;
 }
 
-mq_engine *mq_new(int fd, const char *ca_file, const char *hostname, const char *alpn, int cc) {
+mq_engine *mq_new_with_salamander(int fd, const char *ca_file, const char *hostname, const char *alpn, int cc,const char *password) {
     mq_engine *p=calloc(1,sizeof(*p));
     if (!p) return NULL;
     SSL_CTX *ctx=NULL; SSL *ssl=NULL;
     int rv=0; const char *stage="socket";
     p->fd=fd;
+    if(password && *password) {
+        if(strlen(password)>HY2_OBFS_PASS_MAX)goto done;
+        hy2_salamander_init(&p->sm,password);p->salamander=1;
+    }
     /* Shared resource budget, not allocated in advance or a rate limiter. */
     size_t budget=384U*1024U*1024U;
     const char *mem=getenv("MQ_MEMORY_BUDGET_MIB");
@@ -284,6 +291,9 @@ done:
     ERR_print_errors_fp(stderr);
     p->ctx=ctx; p->ssl=ssl; p->failed=1;
     mq_free(p); return NULL;
+}
+mq_engine *mq_new(int fd,const char *ca_file,const char *hostname,const char *alpn,int cc) {
+    return mq_new_with_salamander(fd,ca_file,hostname,alpn,cc,NULL);
 }
 int mq_ready(mq_engine *p) {
     if (!p || p->failed) return -1;
@@ -523,6 +533,27 @@ static ngtcp2_ssize write_one(ngtcp2_conn *conn,ngtcp2_path *path,
     }
     return ngtcp2_conn_write_pkt(conn,path,pi,dest,cap,now);
 }
+/* Transform each original QUIC packet independently, before the GSO
+ * send. Backward in-place expansion preserves unsent input and avoids
+ * a second packet buffer. One RNG call supplies distinct salts for
+ * this group. A retry sends the existing encoded bytes unchanged. */
+static int mq_salamander_group(mq_engine *p,size_t *total,size_t *seg) {
+    if(!p->salamander||!*total)return 0;
+    if(!*seg)return -1;
+    size_t count=(*total+*seg-1)/ *seg;
+    if(count>MQ_BATCH||*total>sizeof(p->packet)-count*HY2_SALT)return -1;
+    uint8_t salts[MQ_BATCH*HY2_SALT];
+    if(RAND_bytes(salts,count*HY2_SALT)!=1)return -1;
+    for(size_t i=count;i>0;i--) {
+        size_t k=i-1,off=k* *seg;
+        size_t n=*total-off;if(n> *seg)n= *seg;
+        if(hy2_salamander_tx_salt(&p->sm,salts+k*HY2_SALT,
+             p->packet+off+k*HY2_SALT,p->packet+off,n)!=n+HY2_SALT)return -1;
+    }
+    *total+=count*HY2_SALT;
+    *seg+=HY2_SALT;
+    return 0;
+}
 static int build_packet(mq_engine *p) {
     uint64_t now=mq_now();
     ngtcp2_pkt_info pi={0};
@@ -533,7 +564,8 @@ static int build_packet(mq_engine *p) {
     if(p->aggregate) {
         size_t cap=ngtcp2_conn_get_send_quantum2(p->conn);
         if(cap<MQ_PACKET)cap=MQ_PACKET;
-        if(cap>sizeof(p->packet))cap=sizeof(p->packet);
+        size_t bound=p->salamander?65535-MQ_BATCH*HY2_SALT:sizeof(p->packet);
+        if(cap>bound)cap=bound;
         n=ngtcp2_conn_write_aggregate_pkt2(p->conn,&ps.path,&pi,
             p->packet,cap,&segment,write_one,MQ_BATCH,now);
     } else {
@@ -543,7 +575,9 @@ static int build_packet(mq_engine *p) {
     if(n<0)return (int)n;
     if(n>0 && (!segment || segment>MQ_PACKET || (size_t)n>sizeof(p->packet)))
         return NGTCP2_ERR_CALLBACK_FAILURE;
-    p->pending_packet=(size_t)n;
+    size_t total=(size_t)n;
+    if(mq_salamander_group(p,&total,&segment)!=0)return NGTCP2_ERR_CALLBACK_FAILURE;
+    p->pending_packet=total;
     p->pending_offset=0;p->segment=segment;
     return n>0;
 }
@@ -575,6 +609,7 @@ int mq_step(mq_engine *p,int wait_ms) {
         for(size_t off=0;off<(size_t)n;off+=seg) {
             size_t len=(size_t)n-off;if(len>seg)len=seg;
             ngtcp2_pkt_info pi={0};
+            if(p->salamander){len=hy2_salamander_rx(&p->sm,p->input+off,p->input+off,len);if(!len)continue;}
             rv=ngtcp2_conn_read_pkt(p->conn,&p->path,&pi,p->input+off,len,mq_now());
             if(rv!=0)goto fail;
             p->rx_packets++;progress=1;
@@ -623,14 +658,15 @@ void mq_free(mq_engine *p) {
     if(p->conn){
         if(!p->failed){ngtcp2_ccerr e;ngtcp2_ccerr_default(&e);
             ngtcp2_ssize n=ngtcp2_conn_write_connection_close(p->conn,NULL,NULL,p->packet,MQ_PACKET,&e,mq_now());
-            if(n>0)send(p->fd,p->packet,n,MSG_DONTWAIT);}
+            if(n>0){size_t total=(size_t)n,seg=total;if(mq_salamander_group(p,&total,&seg)==0)send(p->fd,p->packet,total,MSG_DONTWAIT);}}
         ngtcp2_conn_del(p->conn);
     }
     fprintf(stderr,"PEAK_TX_ALLOC_BYTES=%zu\nPEAK_RX_ALLOC_BYTES=%zu\nPEAK_DATAGRAM_ALLOC_BYTES=%zu\nPEAK_STREAM_COUNT=%zu\n",p->max_tx_mem,p->max_rx_mem,p->max_d_mem,p->max_streams);
     while(p->streams){mq_stream *s=p->streams;p->streams=s->next;stream_free(p,s);}
     while(p->d_slabs){mq_dslab *slab=p->d_slabs;p->d_slabs=slab->next;free(slab);}
     if(p->h3)nghttp3_conn_del(p->h3);
-    if(p->ssl)SSL_free(p->ssl);if(p->ctx)SSL_CTX_free(p->ctx);free(p);
+    if(p->ssl)SSL_free(p->ssl);if(p->ctx)SSL_CTX_free(p->ctx);
+    OPENSSL_cleanse(&p->sm,sizeof(p->sm));free(p);
 }
 
 /* Called under the Go connection mutex. No allocation or pacing duplication. */

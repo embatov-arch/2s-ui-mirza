@@ -55,4 +55,24 @@ size_t hy2_udp_header(uint8_t *out, size_t cap, uint32_t sid, uint16_t pkt, uint
                       uint8_t nfrag, const char *addr);
 
 int hy2_udp_parse(const uint8_t *d,size_t n,struct hy2_udp_msg *m);
+/* ---- Salamander (extras/obfs эталона) ---- */
+#define HY2_SALT 8
+/* BLAKE2b с 32-байтным выходом (RFC 7693, без ключа): единственное место, где он нужен. */
+void hy2_blake2b256(uint8_t out[32], const uint8_t *in, size_t n);
+struct hy2_salamander {
+    uint8_t key[128];           /* пароль длиннее обрезается: узел с таким паролем отвергает разбор */
+    size_t  keylen;
+};
+#define HY2_OBFS_PASS_MAX 128
+void hy2_salamander_init(struct hy2_salamander *s, const char *password);
+/* Датаграмма → в сеть: соль(8) + исходные байты, смешанные с BLAKE2b-256(ключ || соль). dst вмещает
+ * n + 8; соль случайная. Возвращает n + 8. */
+size_t hy2_salamander_tx(void *user, uint8_t *dst, const uint8_t *src, size_t n);
+/* Из сети → датаграмма. dst может совпадать с src. Возвращает n - 8 или 0 (короче соли). */
+size_t hy2_salamander_rx(void *user, uint8_t *dst, const uint8_t *src, size_t n);
+/* То же с заданной солью — для стенда на векторах. */
+size_t hy2_salamander_tx_salt(const struct hy2_salamander *s, const uint8_t salt[HY2_SALT],
+                              uint8_t *dst, const uint8_t *src, size_t n);
+
+
 #endif

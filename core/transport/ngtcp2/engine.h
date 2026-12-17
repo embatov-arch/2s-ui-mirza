@@ -5,6 +5,7 @@
 #include "hy2wire.h"
 typedef struct mq_engine mq_engine;
 mq_engine *mq_new(int fd, const char *ca, const char *host, const char *alpn, int cc);
+mq_engine *mq_new_with_salamander(int fd,const char *ca,const char *host,const char *alpn,int cc,const char *password);
 void mq_free(mq_engine *p);
 int mq_ready(mq_engine *p);
 int mq_h3_start(mq_engine *p,const char *password);

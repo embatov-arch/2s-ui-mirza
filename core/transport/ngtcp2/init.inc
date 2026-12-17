@@ -91,7 +91,7 @@
     if (getenv("MQ_DEBUG"))
         settings.log_printf = mq_debug_log;
     settings.cc_algo = cc == 0 ? NGTCP2_CC_ALGO_RENO : cc == 1 ? NGTCP2_CC_ALGO_CUBIC : NGTCP2_CC_ALGO_BBR;
-    settings.max_tx_udp_payload_size = 1452;
+    settings.max_tx_udp_payload_size = 1452 - (p->salamander ? HY2_SALT : 0);
     settings.max_window = p->rx_credit;
     settings.max_stream_window = p->rx_credit;
 

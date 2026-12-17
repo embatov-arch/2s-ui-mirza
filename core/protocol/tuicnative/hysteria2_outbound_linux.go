@@ -24,15 +24,21 @@ func RegisterHysteria2Outbound(registry *outbound.Registry) {
     outbound.Register[option.Hysteria2OutboundOptions](registry,C.TypeHysteria2,NewHysteria2Outbound)
 }
 
-// First native profile: verified TLS, no obfuscation/realm/hopping,
+// First native profile: verified TLS, optional Salamander, no Realm/hopping,
 // BBR auto bandwidth. Unsupported options fail closed. No quic-go fallback.
 func NewHysteria2Outbound(ctx context.Context,router adapter.Router,logger log.ContextLogger,tag string,options option.Hysteria2OutboundOptions)(adapter.Outbound,error){
     t:=options.TLS
     if t==nil||!t.Enabled{return nil,C.ErrTLSRequired}
     if err:=validateNativeOptions(t,options.QUICOptions);err!=nil{return nil,err}
     if options.Password==""||strings.IndexByte(options.Password,0)>=0{return nil,errors.New("invalid Hysteria2 password")}
-    if options.Obfs!=nil||options.Realm!=nil||len(options.ServerPorts)>0||options.HopInterval!=0||options.HopIntervalMax!=0 {
-        return nil,errors.New("native Hysteria2: obfuscation, Realm and port hopping are not implemented")
+    if options.Realm!=nil||len(options.ServerPorts)>0||options.HopInterval!=0||options.HopIntervalMax!=0 {
+        return nil,errors.New("native Hysteria2: Realm and port hopping are not implemented")
+    }
+    salamander:=""
+    if options.Obfs!=nil {
+        if options.Obfs.Type!="salamander" {return nil,errors.New("native Hysteria2: only Salamander is currently implemented")}
+        salamander=options.Obfs.Password
+        if salamander==""||len(salamander)>128||strings.IndexByte(salamander,0)>=0{return nil,errors.New("invalid Salamander password")}
     }
     if options.UpMbps!=0||options.DownMbps!=0||options.BrutalDebug||(options.BBRProfile!=""&&options.BBRProfile!="standard"){
         return nil,errors.New("native Hysteria2: BBR auto bandwidth only")
@@ -50,6 +56,7 @@ func NewHysteria2Outbound(ctx context.Context,router adapter.Router,logger log.C
     network:=options.Network.Build()
     client:=newMirzaClient(ctx,d,options.ServerOptions.Build(),ca,host,"h3",mq.BBR,[16]byte{},options.Password,0)
     client.hysteria2=true
+    client.salamander=salamander
     client.udpDisabled=!slices.Contains(network,N.NetworkUDP)
     logger.Info("mirzaquic native Hysteria2 outbound enabled (ngtcp2 + nghttp3)")
     return &Outbound{Adapter:outbound.NewAdapterWithDialerOptions(C.TypeHysteria2,tag,network,options.DialerOptions),logger:logger,client:client},nil

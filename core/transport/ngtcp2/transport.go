@@ -15,6 +15,7 @@ import (
 	"net"
 	"os"
 	"unsafe"
+	"strings"
 )
 
 type CongestionControl int
@@ -42,11 +43,19 @@ func New(socket *net.UDPConn, ca, host, alpn string, cc CongestionControl) (*Con
 
 // NewFile takes ownership of an already duplicated connected UDP socket.
 func NewFile(file *os.File, ca, host, alpn string, cc CongestionControl) (*Conn, error) {
+    return NewFileWithSalamander(file,ca,host,alpn,cc,"")
+}
+
+// NewFileWithSalamander takes ownership of the same connected UDP socket.
+func NewFileWithSalamander(file *os.File,ca,host,alpn string,cc CongestionControl,password string)(*Conn,error){
 	a, h, l := C.CString(ca), C.CString(host), C.CString(alpn)
 	defer C.free(unsafe.Pointer(a))
 	defer C.free(unsafe.Pointer(h))
 	defer C.free(unsafe.Pointer(l))
-	engine := C.mq_new(C.int(file.Fd()), a, h, l, C.int(cc))
+    if len(password)>128 || strings.IndexByte(password,0)>=0 {file.Close();return nil,errors.New("invalid Salamander password")}
+    p:=C.CString(password)
+    defer C.free(unsafe.Pointer(p))
+	engine := C.mq_new_with_salamander(C.int(file.Fd()), a, h, l, C.int(cc),p)
 	if engine == nil {
 		file.Close()
 		return nil, errors.New("native QUIC init failed")

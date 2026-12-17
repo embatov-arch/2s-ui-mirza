@@ -49,6 +49,11 @@ func DialEventFile(ctx context.Context, file *os.File, ca, host, alpn string, cc
 	}
 	return dialEventRaw(ctx, raw)
 }
+func DialEventFileWithSalamander(ctx context.Context,file *os.File,ca,host,alpn string,cc CongestionControl,password string)(*EventConn,error){
+    raw,e:=NewFileWithSalamander(file,ca,host,alpn,cc,password)
+    if e!=nil{return nil,e}
+    return dialEventRaw(ctx,raw)
+}
 func dialEventRaw(ctx context.Context, raw *Conn) (*EventConn, error) {
 	var e error
 	w := C.mq_wake_new()
