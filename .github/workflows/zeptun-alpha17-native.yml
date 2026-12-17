@@ -44,6 +44,69 @@ jobs:
           export CGO_LDFLAGS="-L$RUNNER_TEMP/zeptun/zig-out/lib -Wl,-rpath,$RUNNER_TEMP/zeptun/zig-out/lib -lzeptun -lpthread -ldl -lm"
           export LD_LIBRARY_PATH="$RUNNER_TEMP/zeptun/zig-out/lib:${LD_LIBRARY_PATH:-}"
           go test -mod=mod -count=1 -tags with_zeptun,with_zeptun_native ./core/transport/zeptun
+      - name: Compile Zeptun registry (no upstream TUN registration)
+        run: |
+          export CGO_ENABLED=1
+          export CGO_CFLAGS="-I$RUNNER_TEMP/zeptun/include"
+          export CGO_LDFLAGS="-L$RUNNER_TEMP/zeptun/zig-out/lib -Wl,-rpath,$RUNNER_TEMP/zeptun/zig-out/lib -lzeptun -lpthread -ldl -lm"
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/zeptun/zig-out/lib:${LD_LIBRARY_PATH:-}"
+          go test -mod=mod -tags with_zeptun,with_zeptun_native,with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip -ldflags=-checklinkname=0 ./core -run '^
+        run: |
+          go list -mod=mod -m -json github.com/sagernet/sing-box github.com/sagernet/sing-tun
+          test "$(go list -mod=mod -m -f '{{.Replace.Version}}' github.com/sagernet/sing-box)" = v1.15.0-alpha.17
+          test "$(go list -mod=mod -m -f '{{.Replace.Version}}' github.com/sagernet/sing-tun)" = v0.9.7-0.20261206005929-95b95fdbf4fc
+  router:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Fetch and patch exact alpha.17
+        run: |
+          git clone --no-checkout https://github.com/SagerNet/sing-box.git "$RUNNER_TEMP/sing-box"
+          git -C "$RUNNER_TEMP/sing-box" checkout --detach fcb5e9cd7eff1c0db45843c2e446783df2f7683e
+          bash scripts/prepare-alpha17-router.sh "$RUNNER_TEMP/sing-box"
+      - name: Native handoff unit tests
+        working-directory: ${{ runner.temp }}/sing-box
+        run: go test -mod=mod -ldflags=-checklinkname=0 ./route -run '^TestNativeHandoff' -count=1
+  native-quic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Steer C wire vectors
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Icore/transport/ngtcp2 core/transport/ngtcp2/hy2wire.c tests/native-steer-wire.c -o "$RUNNER_TEMP/steer-wire"
+          "$RUNNER_TEMP/steer-wire"
+      - name: Build pinned ngtcp2, nghttp3 and BoringSSL
+        run: bash scripts/build-native-ngtcp2.sh "$RUNNER_TEMP/native-quic"
+      - name: Verify native TUIC and Hysteria2 transport and codecs
+        run: |
+          source "$RUNNER_TEMP/native-quic/cgo.env"
+          go test -mod=mod -tags with_ngtcp2,with_quic,tfogo_checklinkname0 -ldflags=-checklinkname=0 ./core/protocol/tuicnative ./core/transport/ngtcp2
+          go list -mod=mod -tags with_ngtcp2 -deps ./core/protocol/tuicnative > "$RUNNER_TEMP/native-deps"
+          if grep -E '^github.com/(sagernet/sing-quic|sagernet/quic-go|quic-go/quic-go)(/|$)' "$RUNNER_TEMP/native-deps"; then
+            echo "Legacy QUIC still reachable from native TUIC package" >&2
+            exit 1
+          fi
+      - name: Compile panel registry with native QUIC selected
+        run: |
+          source "$RUNNER_TEMP/native-quic/cgo.env"
+          go test -mod=mod -tags with_ngtcp2,with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,with_usbip -ldflags=-checklinkname=0 ./core -run '^$'
+
+          go list -mod=mod -tags with_zeptun,with_zeptun_native,with_quic -f '{{join .Imports "\n"}}' ./core > "$RUNNER_TEMP/core-imports"
+          if grep -Fx github.com/sagernet/sing-box/protocol/tun "$RUNNER_TEMP/core-imports"; then exit 1; fi
       - name: Verify exact sing-box and sing-tun version
         run: |
           go list -mod=mod -m -json github.com/sagernet/sing-box github.com/sagernet/sing-tun
