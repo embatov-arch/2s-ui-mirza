@@ -54,5 +54,16 @@ func TestRouterProviderTCPUDP(t *testing.T){
  p.CloseUDP(token)
 }
 func TestNativeTunRejectsUnsupportedRoute(t *testing.T){
- if _,_,err:=nativeTunConfig(option.TunInboundOptions{AutoRoute:true});err==nil{t.Fatal("auto route must not be silently ignored")}
+ if _,_,err:=nativeTunConfig(option.TunInboundOptions{AutoRedirect:true});err==nil{t.Fatal("auto redirect must not be silently ignored")}
+}
+
+func TestNativeRouteMapping(t *testing.T){
+ r,err:=nativeRouteConfig(option.TunInboundOptions{AutoRoute:true,StrictRoute:true,IPRoute2TableIndex:2023,IPRoute2RuleIndex:9010,
+  IncludeUID:[]uint32{1000},ExcludeUIDRange:[]string{"2000:2999"},IncludeInterface:[]string{"eth0"}})
+ if err!=nil{t.Fatal(err)}
+ if r["auto_route"]!=true||r["auto_redirect"]!=false||r["table"]!=2023||r["rule_priority"]!=9010||r["fwmark"]!=zeptunRouteMark||r["strict"]!=true{t.Fatalf("bad route mapping: %v",r)}
+ if got:=r["exclude_uid"].([]string);len(got)!=1||got[0]!="2000-2999"{t.Fatalf("bad UID mapping: %v",got)}
+ if _,err:=nativeRouteConfig(option.TunInboundOptions{AutoRoute:true,IPRoute2TableIndex:254});err==nil{t.Fatal("reserved table accepted")}
+ if _,err:=nativeRouteConfig(option.TunInboundOptions{AutoRoute:true,ExcludeUIDRange:[]string{"3:1"}});err==nil{t.Fatal("invalid UID range accepted")}
+ if _,err:=nativeRouteConfig(option.TunInboundOptions{StrictRoute:true});err==nil{t.Fatal("route filters ignored")}
 }
