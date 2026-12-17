@@ -139,7 +139,7 @@ func DNSTransportRegistry() *dns.TransportRegistry {
 	fakeip.RegisterTransport(registry)
 	resolved.RegisterTransport(registry)
 
-	quic.RegisterTransport(registry)
+	registerDoQ(registry)
 	quic.RegisterHTTP3Transport(registry)
 	dhcp.RegisterTransport(registry)
 	registerTailscaleTransport(registry)

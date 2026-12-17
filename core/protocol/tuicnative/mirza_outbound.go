@@ -4,9 +4,7 @@ package tuicnative
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
 	"os"
 	"time"
@@ -92,64 +90,4 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	return &Outbound{Adapter: outbound.NewAdapterWithDialerOptions(C.TypeTUIC, tag, options.Network.Build(), options.DialerOptions), logger: logger, client: client, udpStream: options.UDPOverStream}, nil
 }
 
-func validateNativeOptions(t *option.OutboundTLSOptions,q option.QUICOptions) error {
-	raw, e := json.Marshal(t)
-	if e != nil {
-		return e
-	}
-	var fields map[string]json.RawMessage
-	if e = json.Unmarshal(raw, &fields); e != nil {
-		return e
-	}
-	var defaultTLS map[string]json.RawMessage
-	defaultRaw, e := json.Marshal(option.OutboundTLSOptions{})
-	if e != nil {
-		return e
-	}
-	if e = json.Unmarshal(defaultRaw, &defaultTLS); e != nil {
-		return e
-	}
-	for key, v := range fields {
-		switch key {
-		case "enabled", "server_name", "certificate_path", "alpn":
-			continue
-		}
-		if string(v) == string(defaultTLS[key]) {
-			continue
-		}
-		switch string(v) {
-		case "false", "null", "\"\"", "0", "[]", "{}":
-			continue
-		}
-		return fmt.Errorf("mirzaquic: TLS option %s not yet supported in this integration build", key)
-	}
-	// Do not silently discard configured QUIC overrides. Defaults use the
-	// validated adaptive engine, not a second set of wrapper windows.
-	raw, e = json.Marshal(q)
-	if e != nil {
-		return e
-	}
-	fields = map[string]json.RawMessage{}
-	if e = json.Unmarshal(raw, &fields); e != nil {
-		return e
-	}
-	var defaultQUIC map[string]json.RawMessage
-	defaultRaw, e = json.Marshal(option.QUICOptions{})
-	if e != nil {
-		return e
-	}
-	if e = json.Unmarshal(defaultRaw, &defaultQUIC); e != nil {
-		return e
-	}
-	for k, v := range fields {
-		if string(v) == string(defaultQUIC[k]) {
-			continue
-		}
-		switch string(v) {
-		case "false", "null", "\"\"", "0", "[]", "{}":
-			continue
-		}
-		return fmt.Errorf("mirzaquic: QUIC override %s not wired in this integration build", k)
-	}
-	return nil
-}
+func validateNativeOptions(t *option.OutboundTLSOptions,q option.QUICOptions) error {return mq.ValidateOptions(t,q)}

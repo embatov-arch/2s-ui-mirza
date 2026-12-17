@@ -98,7 +98,8 @@ jobs:
         run: |
           source "$RUNNER_TEMP/native-quic/cgo.env"
           go test -mod=mod -tags with_ngtcp2,with_quic,tfogo_checklinkname0 -ldflags=-checklinkname=0 ./core/protocol/tuicnative ./core/transport/ngtcp2
-          go list -mod=mod -tags with_ngtcp2 -deps ./core/protocol/tuicnative > "$RUNNER_TEMP/native-deps"
+          go test -mod=mod -tags with_ngtcp2,with_quic,tfogo_checklinkname0 -ldflags=-checklinkname=0 ./core/transport/doqnative
+          go list -mod=mod -tags with_ngtcp2 -deps ./core/protocol/tuicnative ./core/transport/doqnative > "$RUNNER_TEMP/native-deps"
           if grep -E '^github.com/(sagernet/sing-quic|sagernet/quic-go|quic-go/quic-go)(/|$)' "$RUNNER_TEMP/native-deps"; then
             echo "Legacy QUIC still reachable from native TUIC package" >&2
             exit 1

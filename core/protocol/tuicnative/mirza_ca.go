@@ -2,22 +2,6 @@
 
 package tuicnative
 
-import (
-	"os"
-	"runtime"
-)
+import mq "github.com/shenaba/2s-ui/core/transport/ngtcp2"
 
-func mirzaDefaultCA() string {
-	if runtime.GOOS == "android" {
-		for _, dir := range []string{
-			"/apex/com.android.conscrypt/cacerts",
-			"/system/etc/security/cacerts",
-		} {
-			if entries, err := os.ReadDir(dir); err == nil && len(entries) > 0 {
-				return dir
-			}
-		}
-		return "/system/etc/security/cacerts"
-	}
-	return "/etc/ssl/certs/ca-certificates.crt"
-}
+func mirzaDefaultCA() string {return mq.DefaultCA()}

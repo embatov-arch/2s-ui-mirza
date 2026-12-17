@@ -7,18 +7,15 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-	"golang.org/x/sys/unix"
 	mq "github.com/shenaba/2s-ui/core/transport/ngtcp2"
 )
 
@@ -81,51 +78,7 @@ func newMirzaClient(ctx context.Context, d N.Dialer, server M.Socksaddr, ca, hos
 
 // Preserve sing-box socket creation (protect/bind/mark/DNS). Duplicate only
 // its FD; no second network socket and no copy of packet payload here.
-func mirzaSocketFile(raw net.Conn) (*os.File, error) {
-	var v any = raw
-	for v != nil {
-		if sc, ok := v.(syscall.Conn); ok {
-			r, e := sc.SyscallConn()
-			if e != nil {
-				return nil, e
-			}
-			var fd int = -1
-			var dupErr error
-			e = r.Control(func(n uintptr) { fd, dupErr = unix.FcntlInt(n, unix.F_DUPFD_CLOEXEC, 0) })
-			if e != nil {
-				if fd >= 0 {
-					_ = unix.Close(fd)
-				}
-				return nil, e
-			}
-			if dupErr != nil {
-				return nil, dupErr
-			}
-			if fd < 0 {
-				return nil, errors.New("mirzaquic: no socket descriptor")
-			}
-			typ, e := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_TYPE)
-			if e != nil || typ != unix.SOCK_DGRAM {
-				_ = unix.Close(fd)
-				return nil, errors.New("mirzaquic: dialer did not provide a datagram socket")
-			}
-			if _, e = unix.Getpeername(fd); e != nil {
-				_ = unix.Close(fd)
-				return nil, fmt.Errorf("mirzaquic: connected UDP socket required: %w", e)
-			}
-			return os.NewFile(uintptr(fd), "mirzaquic-udp"), nil
-		}
-		switch x := v.(type) {
-		case interface{ Upstream() any }:
-			v = x.Upstream()
-		case interface{ UpstreamReader() io.Reader }:
-			v = x.UpstreamReader()
-		default:
-			return nil, fmt.Errorf("mirzaquic: cannot extract UDP socket from %T", v)
-		}
-	}
-	return nil, errors.New("mirzaquic: nil socket")
-}
+func mirzaSocketFile(raw net.Conn) (*os.File,error) { return mq.ConnectedUDPFile(raw) }
 func (c *mirzaClient) openSession(ctx context.Context) (*mirzaSession, error) {
 	destination:=c.server
 	if len(c.hopPorts)>0 {destination.Port=pickHopPort(c.hopPorts)}
