@@ -297,6 +297,10 @@ mq_engine *mq_new_with_mode(int fd, const char *ca_file, const char *hostname, c
     p->ctx=ctx; p->ssl=ssl;
     /* Install the parser before receiving the peer's first 1-RTT packet.
      * TUIC may use ALPN h3 as well; the protocol, not ALPN, selects this. */
+    /* 1: Hysteria2 raw QUIC DATAGRAM; 2: MASQUE HTTP Datagram.
+     * Choose before nghttp3 constructs SETTINGS, not after handshake. */
+    if(http3<0||http3>2)goto done;
+    p->h3_mode=http3;
     if(http3){stage="HTTP/3 init";if(mq_h3_prepare(p)!=0)goto done;}
     const char *mode=getenv("MQ_IO");
     if(!mode || strcmp(mode,"scalar")!=0) {

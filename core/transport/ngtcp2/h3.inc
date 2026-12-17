@@ -87,7 +87,10 @@ static int mq_h3_prepare(mq_engine *p) {
     nghttp3_settings_default(&settings);
     settings.qpack_max_dtable_capacity=0;
     settings.qpack_blocked_streams=0;
-    settings.h3_datagram=1;
+    /* Steer deliberately omits H3_DATAGRAM for Hysteria2. Otherwise
+     * quic-go HTTP/3 and Hysteria2 compete for raw QUIC datagrams.
+     * MASQUE, in contrast, requires HTTP Datagram negotiation. */
+    settings.h3_datagram=(p->h3_mode==2);
     settings.max_field_section_size=65536;
     p->h3_auth_id=-1;p->h3_udp=-1;
     return nghttp3_conn_client_new(&p->h3,&cb,&settings,NULL,p);
@@ -102,9 +105,8 @@ static int mq_h3_bind(mq_engine *p){
     p->h3_bound=1;return 0;
 }
 int mq_h3_start(mq_engine *p,const char *password,uint64_t tx_bps,uint64_t rx_bps,int debug) {
-    if(!p||!p->h3||p->h3_auth_id!=-1||mq_ready(p)!=1||!password||!*password) return -1;
+    if(!p||!p->h3||p->h3_mode!=1||p->h3_auth_id!=-1||mq_ready(p)!=1||!password||!*password) return -1;
     p->h3_client_tx=tx_bps;p->h3_brutal_debug=debug;
-    p->h3_mode=1;
     if(mq_h3_bind(p)!=0)goto fail;
     int64_t auth=mq_open(p,0);
     if(auth<0)goto fail;
@@ -179,8 +181,7 @@ static nghttp3_ssize masque_body(nghttp3_conn *c,int64_t id,nghttp3_vec *vec,siz
 }
 int64_t mq_masque_start(mq_engine *p,const char *authority,const char *path,const char *authorization){
     if(!p||!p->h3||p->h3_auth_id!=-1||mq_ready(p)!=1||!authority||!*authority||!path||path[0]!='/')return -1;
-    if(p->h3_mode!=0&&p->h3_mode!=2)return -1;
-    p->h3_mode=2;
+    if(p->h3_mode!=2)return -1;
     if(mq_h3_bind(p)!=0)goto fail;
     if(!p->h3_settings_seen)return -2;
     if(!p->h3_peer_connect||!p->h3_peer_datagram||!mq_max_datagram(p))goto fail;

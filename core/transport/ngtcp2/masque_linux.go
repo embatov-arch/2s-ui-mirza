@@ -31,7 +31,9 @@ func DialMASQUE(ctx context.Context,file *os.File,ca,host,authority,path,user,pa
     if strings.Contains(user,":"){file.Close();return nil,errors.New("invalid MASQUE username")}
     authorization:=""
     if user!=""||password!=""{authorization="Basic "+base64.StdEncoding.EncodeToString([]byte(user+":"+password))}
-    c,err:=DialEventFileWithMode(ctx,file,ca,host,"h3",BBR,"",false,0,0,true)
+    raw,err:=newFileWithH3Mode(file,ca,host,"h3",BBR,"",false,0,0,2)
+    if err!=nil{return nil,err}
+    c,err:=dialEventRaw(ctx,raw)
     if err!=nil{return nil,err}
     id,err:=c.startMASQUE(ctx,authority,path,authorization)
     if err!=nil{c.Close();return nil,err}
