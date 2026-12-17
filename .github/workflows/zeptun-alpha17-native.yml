@@ -1,0 +1,50 @@
+name: Zeptun alpha17 native integration gate
+on:
+  push:
+    branches: [integrate/zeptun-alpha17-native]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: zeptun-alpha17-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  abi:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.16.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Fetch exact source and apply native TCP and UDP patches
+        run: |
+          git clone --no-checkout https://github.com/Noisemux/zeptun.git "$RUNNER_TEMP/zeptun"
+          git -C "$RUNNER_TEMP/zeptun" checkout --detach 7b584572a46facce35cbc2ba1657fa4ce1973d13
+          bash scripts/prepare-zeptun-native.sh "$RUNNER_TEMP/zeptun"
+      - name: Upstream engine and TCP simulation tests
+        working-directory: ${{ runner.temp }}/zeptun
+        run: zig build test --summary all
+      - name: Native stream and UDP C ABI smoke tests
+        working-directory: ${{ runner.temp }}/zeptun
+        run: zig build test-ffi --summary all
+      - name: Build native Zeptun library
+        working-directory: ${{ runner.temp }}/zeptun
+        run: zig build -Doptimize=ReleaseSafe --summary all
+      - name: Go native API tests
+        run: |
+          export CGO_ENABLED=1
+          export CGO_CFLAGS="-I$RUNNER_TEMP/zeptun/include"
+          export CGO_LDFLAGS="$RUNNER_TEMP/zeptun/zig-out/lib/libzeptun.a -lpthread -ldl -lm"
+          go test -mod=mod -count=1 -tags with_zeptun,with_zeptun_native ./core/transport/zeptun
+      - name: Verify exact sing-box and sing-tun version
+        run: |
+          go list -mod=mod -m -json github.com/sagernet/sing-box github.com/sagernet/sing-tun
+          test "$(go list -mod=mod -m -f '{{.Replace.Version}}' github.com/sagernet/sing-box)" = v1.15.0-alpha.17
+          test "$(go list -mod=mod -m -f '{{.Replace.Version}}' github.com/sagernet/sing-tun)" = v0.9.7-0.20261206005929-95b95fdbf4fc
