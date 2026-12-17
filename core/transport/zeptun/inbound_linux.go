@@ -8,8 +8,10 @@ import (
  "errors"
  "fmt"
  "net/netip"
+ "runtime"
  "strconv"
  "strings"
+ "syscall"
  "time"
 
  "github.com/sagernet/sing-box/adapter"
@@ -27,9 +29,19 @@ type Inbound struct{
  logger log.ContextLogger
  config []byte
  workers int
+ platform nativeTunPlatform
+ platformOptions option.TunInboundOptions
 }
 func NewInbound(ctx context.Context,r adapter.Router,logger log.ContextLogger,tag string,o option.TunInboundOptions)(adapter.Inbound,error){
- if platform:=service.FromContext[adapter.PlatformInterface](ctx);platform!=nil&&platform.UsePlatformInterface(){return nil,errors.New("Zeptun platform FD adapter not implemented")}
+ if platform:=service.FromContext[adapter.PlatformInterface](ctx);platform!=nil&&platform.UsePlatformInterface(){
+  if runtime.GOOS!="android"{return nil,errors.New("Zeptun native platform FD currently supports Android only")}
+  native,ok:=platform.(nativeTunPlatform)
+  if !ok||!platform.UsePlatformAutoDetectInterfaceControl(){return nil,errors.New("Zeptun requires native platform FD and protect interface")}
+  config,err:=nativePlatformConfig(o)
+  if err!=nil{return nil,err}
+  if o.MTU==0{o.MTU=9000}
+  return &Inbound{Adapter:inbound.NewAdapter(C.TypeTun,tag),router:r,logger:logger,config:config,workers:1,platform:native,platformOptions:o},nil
+ }
  config,workers,err:=nativeTunConfig(o)
  if err!=nil{return nil,err}
  if o.AutoRoute {
@@ -42,6 +54,40 @@ func NewInbound(ctx context.Context,r adapter.Router,logger log.ContextLogger,ta
  }
  return &Inbound{Adapter:inbound.NewAdapter(C.TypeTun,tag),router:r,logger:logger,config:config,workers:workers},nil
 }
+// The Android platform owns VPN policy and opens a duplicate of its FD.
+// No sing-tun device object or second TCP/IP stack is created.
+type nativeTunPlatform interface {
+ OpenNativeTunFD(option.TunInboundOptions)(int,error)
+ AutoDetectInterfaceControl(int)error
+}
+type protectedRouterProvider struct{
+ *RouterProvider
+ platform nativeTunPlatform
+}
+func(p *protectedRouterProvider) ProtectSocket(fd int)bool{return p.platform.AutoDetectInterfaceControl(fd)==nil}
+
+func nativePlatformConfig(o option.TunInboundOptions)([]byte,error){
+ if o.AutoRedirect||o.NetNs!=""||o.IPRoute2TableIndex!=0||o.IPRoute2RuleIndex!=0||len(o.IncludeUID)+len(o.ExcludeUID)+len(o.IncludeUIDRange)+len(o.ExcludeUIDRange)+len(o.IncludeAndroidUser)+len(o.IncludeInterface)+len(o.ExcludeInterface)>0{
+  return nil,errors.New("Zeptun Android: unsupported Linux routing options")
+ }
+ // Route and app exclusions, DNS and HTTP proxy options are passed to
+ // VpnService.Builder by the platform adapter, not installed again in Zeptun.
+ local:=o
+ local.AutoRoute=false;local.StrictRoute=false
+ local.RouteAddress=nil;local.RouteExcludeAddress=nil
+ local.IncludePackage=nil;local.ExcludePackage=nil
+ local.DNSMode="disabled";local.DNSAddress=nil;local.Platform=nil
+ local.MultiQueue=false
+ config,_,err:=nativeTunConfig(local)
+ if err!=nil{return nil,err}
+ var doc map[string]any
+ if err=json.Unmarshal(config,&doc);err!=nil{return nil,err}
+ doc["preset"]="mobile"
+ tun:=doc["tun"].(map[string]any)
+ tun["configure"]=false;tun["offload"]=false
+ return json.Marshal(doc)
+}
+
 func nativeTunConfig(o option.TunInboundOptions)([]byte,int,error){
  // Map the supported route options to Zeptun's own Linux netlink engine.
  // Unsupported legacy semantics must still fail closed.
@@ -120,10 +166,31 @@ func nativeRouteConfig(o option.TunInboundOptions)(map[string]any,error){
 func(t *Inbound) Start(stage adapter.StartStage,scope *adapter.Scope)error{
  if stage!=adapter.StartStatePostStart{return nil}
  p:=NewRouterProvider(scope.Context(),t.router,t.Tag(),t.workers)
- engine,err:=StartProvider(t.config,p)
- if err!=nil{p.Stop();return err}
+ var provider TransportProvider=p
+ config:=t.config
+ fd:=-1
+ if t.platform!=nil{
+  var err error
+  fd,err=t.platform.OpenNativeTunFD(t.platformOptions)
+  if err!=nil{p.Stop();return err}
+  if fd<0{p.Stop();return errors.New("Zeptun: invalid VPN descriptor")}
+  var doc map[string]any
+  if err=json.Unmarshal(config,&doc);err!=nil{_ = syscall.Close(fd);p.Stop();return err}
+  doc["tun"].(map[string]any)["fd"]=fd
+  config,err=json.Marshal(doc)
+  if err!=nil{_ = syscall.Close(fd);p.Stop();return err}
+  provider=&protectedRouterProvider{RouterProvider:p,platform:t.platform}
+ }
+ engine,err:=StartProvider(config,provider)
+ if err!=nil{if fd>=0{_ = syscall.Close(fd)};p.Stop();return err}
  p.RunWake(engine)
- scope.Add(func()error{p.Stop();p.JoinWake();return engine.Close()})
+ scope.Add(func()error{
+  p.Stop();p.JoinWake()
+  err:=engine.Close()
+  // Zeptun's external FD queue does not own the platform duplicate.
+  if fd>=0{err=errors.Join(err,syscall.Close(fd))}
+  return err
+ })
  t.logger.Info("native Zeptun TUN started (Router compatibility bridge)")
  return nil
 }
