@@ -7,4 +7,7 @@ test -z "$(git -C "$src" status --porcelain)" || { echo "Zeptun checkout must be
 patch="$repo/third_party/zeptun/0001-native-udp.patch"
 git -C "$src" apply --check "$patch"
 git -C "$src" apply "$patch"
-echo "Applied native UDP API. Validate in the Zeptun checkout: zig build test-ffi"
+patch="$repo/third_party/zeptun/0002-native-tcp.patch"
+git -C "$src" apply --check "$patch"
+git -C "$src" apply "$patch"
+echo "Applied TCP and UDP transport APIs. Validate in the Zeptun checkout: zig build test-ffi"

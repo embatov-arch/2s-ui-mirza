@@ -7,3 +7,7 @@ The source patch adds native UDP open/send/receive/close callbacks with original
 This is opt-in and not registered in production. Requires userspace stack, direct handler, Zeptun DNS and auto_redirect disabled. Registration selects full-tuple NAT, disables elastic migration and uses local ICMP. TCP without explicit Direct verdict is rejected in this mode. Full TCP adapter, alpha.17 Router/DNS/FakeIP integration, native ngtcp2 binding, traffic accounting and Android tests are still required. Do not remove the old registration before the replacement is verified. The Go module pins are changed but dependency sums and compilation have not been verified. No live server changes.
 
 Apply using `scripts/prepare-zeptun-native.sh /path/to/clean/zeptun`, then use Zig 0.16.0 and `zig build test-ffi`. The smoke test is a plain UDP echo, not a GSO or QUIC benchmark.
+
+## TCP companion patch
+
+0002-native-tcp.patch adds one native TCP open callback per flow. It adopts a connected stream descriptor into the existing Zeptun worker, preserving original TCP state, FIN/RST and backpressure. No new TCP/IP stack. For transports with no connected descriptor (e.g. QUIC streams), a native stream adapter remains necessary. The local C smoke uses AF_UNIX socketpair solely to verify SYN-ACK and descriptor close; it is not a proposed production relay. No router or native QUIC binding is provided yet. The patches must be applied in order and compiled/tested with Zig 0.16.0 before enabling.
