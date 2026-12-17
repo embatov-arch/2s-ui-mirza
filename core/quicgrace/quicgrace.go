@@ -41,9 +41,8 @@ import (
 	aTLS "github.com/sagernet/sing/common/tls"
 )
 
-// Options mirror the sing-quic ListenOptions the service would have passed
-// itself. The ServerConfig hook does not carry them, so the inbound states
-// them here; getting them wrong changes what the listener sends unprompted.
+// Options is retained for existing panel callers. Alpha.17 supplies the
+// actual listener options in its ServerConfig hook; those are authoritative.
 //
 // Obfuscation is not among them: the services put it on the PacketConn before
 // they listen (hysteria's xplus, hysteria2's salamander and gecko), so the
@@ -85,58 +84,64 @@ func (c *serverConfig) ConfigureHTTP3() {
 	}
 }
 
-func (c *serverConfig) Listen(conn net.PacketConn, config *quic.Config) (qtls.Listener, error) {
+func (c *serverConfig) Listen(conn net.PacketConn, config *quic.Config, options qtls.ListenOptions) (qtls.Listener, error) {
 	if inner, ok := c.ServerConfig.(qtls.ServerConfig); ok {
-		listener, err := inner.Listen(conn, config)
+		listener, err := inner.Listen(conn, config, options)
 		if err != nil {
 			return nil, err
 		}
 		return track(listener), nil
 	}
-	transport, std, err := c.transport(conn)
+	transport, std, err := c.transport(conn, options)
 	if err != nil {
 		return nil, err
 	}
 	listener, err := transport.Listen(std, config)
 	if err != nil {
+		_ = transport.Close()
 		return nil, qtls.WrapError(err)
 	}
+	if options.Transport != nil { *options.Transport = transport }
 	return track(listener), nil
 }
 
-func (c *serverConfig) ListenEarly(conn net.PacketConn, config *quic.Config) (qtls.EarlyListener, error) {
+func (c *serverConfig) ListenEarly(conn net.PacketConn, config *quic.Config, options qtls.ListenOptions) (qtls.EarlyListener, error) {
 	if inner, ok := c.ServerConfig.(qtls.ServerConfig); ok {
-		listener, err := inner.ListenEarly(conn, config)
+		listener, err := inner.ListenEarly(conn, config, options)
 		if err != nil {
 			return nil, err
 		}
 		return track(listener), nil
 	}
-	transport, std, err := c.transport(conn)
+	transport, std, err := c.transport(conn, options)
 	if err != nil {
 		return nil, err
 	}
 	listener, err := transport.ListenEarly(std, config)
 	if err != nil {
+		_ = transport.Close()
 		return nil, qtls.WrapError(err)
 	}
+	if options.Transport != nil { *options.Transport = transport }
 	return track(listener), nil
 }
 
 // transport is the one qtls.ListenWithOptions builds. The handshake timeout
 // it applies first has already been applied to config by the time the hook is
 // called.
-func (c *serverConfig) transport(conn net.PacketConn) (*quic.Transport, *tls.Config, error) {
+func (c *serverConfig) transport(conn net.PacketConn, options qtls.ListenOptions) (*quic.Transport, *tls.Config, error) {
 	std, err := c.STDConfig()
 	if err != nil {
 		return nil, nil, err
 	}
 	transport := &quic.Transport{
 		Conn:                             conn,
-		DisableVersionNegotiationPackets: c.options.DisableVersionNegotiationPackets,
+		DisableVersionNegotiationPackets: options.DisableVersionNegotiationPackets,
+		PacketCodec: options.PacketCodec,
+		PacketInterceptor: options.PacketInterceptor,
 	}
 	transport.SetSingleUse(true)
-	if c.options.StatelessReset {
+	if options.StatelessReset {
 		var key quic.StatelessResetKey
 		if _, err := rand.Read(key[:]); err != nil {
 			return nil, nil, err

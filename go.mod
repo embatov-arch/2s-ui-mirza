@@ -176,7 +176,7 @@ require (
 	github.com/sagernet/nftables v0.3.0-mod.4.0.20261114074246-0b310c3e010b // indirect
 	github.com/sagernet/sing-cloudflared v0.1.4-0.20261130041832-2a193a6e353e // indirect
 	github.com/sagernet/sing-openconnect v0.1.1-0.20261203142749-a72ef1dd4ddf // indirect
-	github.com/sagernet/sing-openvpn v0.1.1-0.20261125120933-494cce526aab // indirect
+	github.com/sagernet/sing-openvpn v0.1.1-0.20261125120933-28a40b4ceb1f // indirect
 	github.com/sagernet/sing-shadowsocks v0.2.9-0.20260929204512-65740e0f0e3e // indirect
 	github.com/sagernet/sing-shadowsocks2 v0.2.2-0.20261130040933-46f0d2cda3d6 // indirect
 	github.com/sagernet/sing-shadowtls v0.2.2-0.20261130041900-48a23e99c5db // indirect
@@ -236,3 +236,4 @@ replace github.com/sagernet/sing-tun => github.com/sagernet/sing-tun v0.9.7-0.20
 // Temporary exact alpha.17 pins for remaining legacy consumers only.
 replace github.com/sagernet/sing-quic => github.com/sagernet/sing-quic v0.7.2-0.20261203141856-2c66a5f5ee95
 replace github.com/sagernet/quic-go => github.com/sagernet/quic-go v0.66.0-sing-box-mod.1.0.20261130042949-65dfae751cb1
+replace github.com/sagernet/sing-openvpn => github.com/sagernet/sing-openvpn v0.1.1-0.20261125120933-28a40b4ceb1f
