@@ -46,6 +46,8 @@ type RouterProvider struct {
  pendingWake []bool
  wakeDone chan struct{}
  queuedBytes int
+ blockedInput map[*streamEndpoint]struct{}
+ blockedOutput map[*streamEndpoint]struct{}
 }
 
 func NewRouterProvider(ctx context.Context,router adapter.Router,tag string,workers int)*RouterProvider{
@@ -54,6 +56,7 @@ func NewRouterProvider(ctx context.Context,router adapter.Router,tag string,work
  return &RouterProvider{ctx:ctx,cancel:cancel,router:router,tag:tag,
  streams:make(map[Token]*streamEndpoint),packets:make(map[Token]*packetEndpoint),
  readyStream:make([][]Token,workers),readyUDP:make([][]Token,workers),
+ blockedInput:make(map[*streamEndpoint]struct{}),blockedOutput:make(map[*streamEndpoint]struct{}),
  wake:make(chan uint16,workers),pendingWake:make([]bool,workers),wakeDone:make(chan struct{})}
 }
 func(p *RouterProvider) valid(t Token)bool{return t.ID!=0&&int(t.Worker)<len(p.pendingWake)}
@@ -122,6 +125,14 @@ func(e *endpoint) wait(read bool)error{
  if timer!=nil{timer.Stop()}
  return nil
 }
+// Called under p.mu. Global memory released by one flow must also wake
+// streams blocked by the shared budget, not just its own writers.
+func(p *RouterProvider) freed(n int){
+ if n<=0{return}
+ p.queuedBytes-=n
+ for s:=range p.blockedInput{delete(p.blockedInput,s);s.ready(StreamWritable)}
+ for s:=range p.blockedOutput{delete(p.blockedOutput,s);s.cond.Broadcast()}
+}
 type bytesQueue struct{chunks [][]byte;size int}
 func(q *bytesQueue) put(p *RouterProvider,b []byte)int{
  n:=min(len(b),flowQueueBytes-q.size,providerQueueBytes-p.queuedBytes)
@@ -134,11 +145,11 @@ func(q *bytesQueue) read(p *RouterProvider,b []byte)int{
   k:=copy(b[n:],q.chunks[0]);n+=k;q.chunks[0]=q.chunks[0][k:]
   if len(q.chunks[0])==0{q.chunks[0]=nil;q.chunks=q.chunks[1:]}
  }
- q.size-=n;p.queuedBytes-=n
+ q.size-=n;p.freed(n)
  if q.size==0{q.chunks=nil}
  return n
 }
-func(q *bytesQueue) clear(p *RouterProvider){p.queuedBytes-=q.size;*q=bytesQueue{}}
+func(q *bytesQueue) clear(p *RouterProvider){p.freed(q.size);*q=bytesQueue{}}
 type streamEndpoint struct{
  *endpoint
  input,output bytesQueue
@@ -162,6 +173,7 @@ func(p *RouterProvider) WriteStream(t Token,parts [][]byte)int{
  p.mu.Lock();defer p.mu.Unlock()
  s:=p.streams[t];if s==nil||s.nativeClosed||s.failed||s.routerClosed||s.inputFIN{return StreamError}
  n:=0;for _,b:=range parts{k:=s.input.put(p,b);n+=k;if k<len(b){break}}
+ if p.queuedBytes>=providerQueueBytes&&s.input.size<flowQueueBytes{p.blockedInput[s]=struct{}{}}
  if n==0{return StreamWouldBlock};s.cond.Broadcast();return n
 }
 func(p *RouterProvider) ReadStream(t Token,b []byte)int{
@@ -179,7 +191,7 @@ func(p *RouterProvider) ShutdownStream(t Token)int{
 func(p *RouterProvider) CloseStream(t Token){
  p.mu.Lock();defer p.mu.Unlock()
  if s:=p.streams[t];s!=nil{
-  delete(p.streams,t);s.nativeClosed=true;s.input.clear(p);s.output.clear(p);s.cancel();s.cond.Broadcast()
+  delete(p.streams,t);delete(p.blockedInput,s);delete(p.blockedOutput,s);s.nativeClosed=true;s.input.clear(p);s.output.clear(p);s.cancel();s.cond.Broadcast()
  }
 }
 func(p *RouterProvider) PollStream(w uint16)(StreamEvent,bool){
@@ -208,7 +220,8 @@ func(s *streamEndpoint) Write(b []byte)(int,error){
   if s.nativeClosed||s.failed||s.routerClosed||s.outputFIN||p.stopped{return n,net.ErrClosed}
   k:=s.output.put(p,b[n:]);n+=k
   if k>0{s.ready(StreamReadable);continue}
-  if err:=s.wait(false);err!=nil{return n,err}
+  if p.queuedBytes>=providerQueueBytes{p.blockedOutput[s]=struct{}{}}
+  err:=s.wait(false);delete(p.blockedOutput,s);if err!=nil{return n,err}
  }
  return n,nil
 }
@@ -216,7 +229,7 @@ func(s *streamEndpoint) CloseWrite()error{s.p.mu.Lock();defer s.p.mu.Unlock();s.
 func(s *streamEndpoint) Close()error{s.finish(nil);return nil}
 func(s *streamEndpoint) finish(err error){
  p:=s.p;p.mu.Lock();defer p.mu.Unlock()
- s.routerClosed=true;s.outputFIN=true;s.input.clear(p)
+ s.routerClosed=true;s.outputFIN=true;delete(p.blockedInput,s);delete(p.blockedOutput,s);s.input.clear(p)
  if err!=nil{s.failed=true;s.output.clear(p);s.ready(StreamFailed)}else{s.ready(StreamReadable)}
  s.cond.Broadcast()
 }
@@ -231,11 +244,11 @@ func(q *packetQueue) take(p *RouterProvider)([]byte,bool){
  if len(q.groups)==0{return nil,false}
  g:=&q.groups[0];n:=len(g.data)
  if g.segment>0&&g.segment<n{n=g.segment}
- b:=g.data[:n];g.data=g.data[n:];q.size-=n;p.queuedBytes-=n
+ b:=g.data[:n];g.data=g.data[n:];q.size-=n;p.freed(n)
  if len(g.data)==0{q.groups[0]=packetGroup{};q.groups=q.groups[1:];if len(q.groups)==0{q.groups=nil}}
  return b,true
 }
-func(q *packetQueue) clear(p *RouterProvider){p.queuedBytes-=q.size;*q=packetQueue{}}
+func(q *packetQueue) clear(p *RouterProvider){p.freed(q.size);*q=packetQueue{}}
 type packetEndpoint struct{*endpoint;input,output packetQueue;ready bool;readOptions N.ReadWaitOptions}
 func(p *RouterProvider) OpenUDP(t Token,f Flow,_ []byte,_ uint16)Verdict{
  p.mu.Lock()
