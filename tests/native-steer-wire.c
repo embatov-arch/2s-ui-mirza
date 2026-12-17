@@ -1,6 +1,7 @@
 #include "hy2wire.h"
 #include <assert.h>
 #include <string.h>
+#include <stdlib.h>
 struct capture {uint8_t data[8][2700];size_t len[8];unsigned count;};
 static void capture_packet(void *ctx,const uint8_t *data,size_t n){
     struct capture *c=ctx;
@@ -53,5 +54,24 @@ int main(void) {
     assert(hy2_gecko_rx(&rx,decoded,frames.data[0],frames.len[0])==sizeof(longpkt));
     assert(memcmp(decoded,longpkt,sizeof(longpkt))==0);
     hy2_gecko_free(&tx);hy2_gecko_free(&rx);
+    // Native Steer reassembly: reordered jumbo fragments and duplicates.
+    struct hy2_rasm *ras=NULL;
+    uint8_t jumbo[8500];for(size_t i=0;i<sizeof jumbo;i++)jumbo[i]=(uint8_t)i;
+    struct hy2_udp_msg frag={.sid=123,.pkt=7,.nfrag=9};
+    strcpy(frag.addr,"192.0.2.1:443");
+    uint8_t *joined=NULL;size_t total=0;
+    for(int i=8;i>=0;i--){
+        frag.frag=(uint8_t)i;frag.data=jumbo+i*1000;frag.n=i==8?500:1000;
+        assert(hy2_rasm_required(ras,&frag)!=SIZE_MAX);
+        joined=hy2_rasm_feed(&ras,&frag,100,0,&total);
+        if(i){assert(!joined);assert(hy2_rasm_required(ras,&frag)==0);assert(!hy2_rasm_feed(&ras,&frag,100,0,&total));}
+    }
+    assert(joined&&total==sizeof jumbo&&!memcmp(joined,jumbo,total));free(joined);
+    assert(hy2_rasm_local_bytes(ras)==0);
+    frag.frag=0;frag.n=1000;frag.data=jumbo;
+    assert(!hy2_rasm_feed(&ras,&frag,100,0,&total));assert(hy2_rasm_local_bytes(ras)>0);
+    hy2_rasm_expire(&ras,100+HY2_RASM_TTL_MS);assert(!ras);
+    hy2_rasm_free(&ras);
+    unsigned entries,used_bytes;hy2_rasm_usage(&entries,&used_bytes);assert(!entries&&!used_bytes);
     return 0;
 }

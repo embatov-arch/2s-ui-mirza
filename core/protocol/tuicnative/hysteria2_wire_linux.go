@@ -40,6 +40,7 @@ func parseHY2Packet(b []byte)(hy2Packet,error){
 }
 func (p *mirzaPacketConn) writeHY2(ctx context.Context,data []byte,dst M.Socksaddr)(int,error){
     p.seq++
+    if p.seq==0 {p.seq=1}
     if e:=p.s.conn.SendHysteria2Datagram(ctx,p.id,p.seq,dst.String(),data);e!=nil{return 0,mirzaOperationError(ctx,e)}
     return len(data),nil
 }

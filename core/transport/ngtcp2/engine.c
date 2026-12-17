@@ -470,7 +470,9 @@ int mq_hy2_send(mq_engine *p,uint32_t sid,uint16_t seq,const char *addr,const ui
     if(!h||max<=h||max>MQ_PACKET)return -1;
     size_t chunk=max-h;
     size_t count=len?(len+chunk-1)/chunk:1;
-    if(count>255)return -1;
+    if(count>255 || (count>1 && !seq))return -1;
+    // Steer: unfragmented datagrams have ID zero; fragmented IDs are nonzero.
+    if(count==1)header[4]=header[5]=0;
     mq_datagram *head=NULL,*tail=NULL;
     size_t off=0;
     for(size_t i=0;i<count;i++) {
@@ -612,7 +614,12 @@ static int flush_packet(mq_engine *p) {
 }
 static ngtcp2_ssize write_dgram(mq_engine *p,ngtcp2_conn *conn,ngtcp2_path *path,
     ngtcp2_pkt_info *pi,uint8_t *dest,size_t cap,ngtcp2_tstamp now){
-    mq_datagram *d=p->tx_dhead;if(!d)return 0;int accepted=0;
+    mq_datagram *d=p->tx_dhead;
+    // After a PMTU reduction, a stale oversized frame cannot be sent.
+    // Drop it rather than wedging every later datagram behind it.
+    size_t max=mq_max_datagram(p);
+    while(d&&d->len>max){d=dgram_pop(&p->tx_dhead,&p->tx_dtail);dgram_recycle(p,d);d=p->tx_dhead;}
+    if(!d)return 0;int accepted=0;
     ngtcp2_ssize n=ngtcp2_conn_write_datagram(conn,path,pi,dest,cap,&accepted,
         NGTCP2_WRITE_DATAGRAM_FLAG_NONE,p->dgram_id,d->data,d->len,now);
     if(accepted){d=dgram_pop(&p->tx_dhead,&p->tx_dtail);dgram_recycle(p,d);p->dgram_id++;}

@@ -49,7 +49,8 @@ func (c *mirzaClient) ListenPacket(ctx context.Context) (net.PacketConn, error) 
 	}
 	if !s.udpOK {c.release(s);return nil,errors.New("native QUIC peer does not permit UDP")}
 	pctx, cancel := context.WithCancel(s.ctx)
-	p := &mirzaPacketConn{s: s, ctx: pctx, cancel: cancel, ready: make(chan struct{}, 1), fragments: make(map[uint16]*mirzaPacket)}
+	p := &mirzaPacketConn{s: s, ctx: pctx, cancel: cancel, ready: make(chan struct{}, 1)}
+	if !c.hysteria2 {p.fragments=make(map[uint16]*mirzaPacket)}
 	s.mu.Lock()
 	if s.packets == nil {
 		s.mu.Unlock()
