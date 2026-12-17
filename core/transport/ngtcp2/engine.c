@@ -61,6 +61,8 @@ struct mq_engine {
     nghttp3_conn *h3;
     int64_t h3_auth_id;
     int h3_status,h3_udp,h3_done;
+    int h3_cc_seen,h3_cc_auto,h3_cc_applied,h3_brutal_debug;
+    uint64_t h3_server_rx,h3_client_tx;
     ngtcp2_crypto_conn_ref ref;
     SSL_CTX *ctx;
     SSL *ssl;

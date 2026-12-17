@@ -26,7 +26,7 @@ func RegisterHysteria2Outbound(registry *outbound.Registry) {
 }
 
 // First native profile: verified TLS, optional Salamander/Gecko and port hopping, no Realm,
-// BBR auto bandwidth. Unsupported options fail closed. No quic-go fallback.
+// BBR or negotiated Brutal. Unsupported options fail closed. No quic-go fallback.
 func NewHysteria2Outbound(ctx context.Context,router adapter.Router,logger log.ContextLogger,tag string,options option.Hysteria2OutboundOptions)(adapter.Outbound,error){
     t:=options.TLS
     if t==nil||!t.Enabled{return nil,C.ErrTLSRequired}
@@ -51,8 +51,11 @@ func NewHysteria2Outbound(ctx context.Context,router adapter.Router,logger log.C
         salamander=options.Obfs.Password
         if salamander==""||len(salamander)>128||strings.IndexByte(salamander,0)>=0{return nil,errors.New("invalid Salamander password")}
     }
-    if options.UpMbps!=0||options.DownMbps!=0||options.BrutalDebug||(options.BBRProfile!=""&&options.BBRProfile!="standard"){
-        return nil,errors.New("native Hysteria2: BBR auto bandwidth only")
+    if options.UpMbps<0||options.DownMbps<0||uint64(options.UpMbps)>^uint64(0)/125000||uint64(options.DownMbps)>^uint64(0)/125000 {
+        return nil,errors.New("invalid Hysteria2 bandwidth")
+    }
+    if options.BBRProfile!=""&&options.BBRProfile!="standard"{
+        return nil,errors.New("native Hysteria2: BBR profile not implemented")
     }
     if !options.DisableChromeParrot{return nil,errors.New("native Hysteria2: set disable_chrome_parrot=true; native TLS does not implement Chrome imitation")}
     if len(t.ALPN)>0&&(len(t.ALPN)!=1||t.ALPN[0]!="h3"){return nil,errors.New("native Hysteria2 requires h3 ALPN")}
@@ -67,6 +70,8 @@ func NewHysteria2Outbound(ctx context.Context,router adapter.Router,logger log.C
     network:=options.Network.Build()
     client:=newMirzaClient(ctx,d,options.ServerOptions.Build(),ca,host,"h3",mq.BBR,[16]byte{},options.Password,0)
     client.hysteria2=true
+    client.upBPS,client.downBPS=uint64(options.UpMbps)*125000,uint64(options.DownMbps)*125000
+    client.brutalDebug=options.BrutalDebug
     client.salamander=salamander
     client.gecko,client.geckoMin,client.geckoMax=gecko,minp,maxp
     client.hopPorts,client.hopMin,client.hopMax=hops,hopMin,hopMax

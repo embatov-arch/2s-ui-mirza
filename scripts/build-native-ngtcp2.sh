@@ -17,6 +17,8 @@ fetch_pin() {
 }
 fetch_pin https://github.com/google/boringssl.git ed9209cff8b5a2fbc6c10050f29b3355048bda85 "$W/src/boringssl"
 fetch_pin https://github.com/ngtcp2/ngtcp2.git 6a22a4d7a111f6b52391910e40ad3681a09cfb9c "$W/src/ngtcp2"
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+python3 "$repo/scripts/prepare-ngtcp2-brutal.py" "$W/src/ngtcp2"
 fetch_pin https://github.com/ngtcp2/nghttp3.git dc83309ca5fd2beb91cc5c030a2d30525e9f2a00 "$W/src/nghttp3"
 # Fetch the exact structured-field parser gitlink recorded in nghttp3.
 git -C "$W/src/nghttp3" submodule update --init --depth 1 lib/sfparse

@@ -416,13 +416,15 @@ func (c *EventConn) Finish(id int64) error {
 
 // AuthenticateHysteria2 creates HTTP/3 on the existing QUIC connection.
 // Only nghttp3 owns HTTP/QPACK state. It does not open a second UDP socket.
-func (c *EventConn) AuthenticateHysteria2(ctx context.Context,password string) (bool,error) {
+func (c *EventConn) AuthenticateHysteria2(ctx context.Context,password string,txBPS,rxBPS uint64,debug bool) (bool,error) {
     if password=="" || strings.IndexByte(password,0)>=0 {return false,errors.New("invalid Hysteria2 password")}
     c.mu.Lock()
     defer c.mu.Unlock()
     if err:=c.stateLocked(ctx);err!=nil{return false,err}
     pass:=C.CString(password)
-    rc:=C.mq_h3_start(c.raw.engine,pass)
+    var d C.int
+    if debug {d=1}
+    rc:=C.mq_h3_start(c.raw.engine,pass,C.uint64_t(txBPS),C.uint64_t(rxBPS),d)
     C.free(unsafe.Pointer(pass))
     if rc!=0{return false,errors.New("native Hysteria2 HTTP/3 setup failed")}
     c.signalLocked()

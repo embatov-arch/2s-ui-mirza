@@ -21,9 +21,19 @@ static int h3_header(nghttp3_conn *c,int64_t id,int32_t token,
         if(p->h3_udp!=-1 || (!h3_equal(v,"true")&&!h3_equal(v,"false"))) return NGHTTP3_ERR_CALLBACK_FAILURE;
         p->h3_udp=h3_equal(v,"true");
     } else if(h3_equal(n,"hysteria-cc-rx")) {
-        /* Only auto/0 mode is implemented. Do not ignore a server's explicit
-         * nonzero bandwidth contract or install a second CC. */
-        if(!h3_equal(v,"auto")&&!h3_equal(v,"0")) p->h3_done=-1;
+        if(p->h3_cc_seen)return NGHTTP3_ERR_CALLBACK_FAILURE;
+        p->h3_cc_seen=1;
+        if(h3_equal(v,"auto"))p->h3_cc_auto=1;
+        else {
+            if(!v.len||v.len>20)return NGHTTP3_ERR_CALLBACK_FAILURE;
+            uint64_t n=0;
+            for(size_t i=0;i<v.len;i++){
+                unsigned digit=(unsigned)(v.base[i]-'0');
+                if(digit>9||n>(UINT64_MAX-digit)/10)return NGHTTP3_ERR_CALLBACK_FAILURE;
+                n=n*10+digit;
+            }
+            p->h3_server_rx=n;
+        }
     }
     return 0;
 }
@@ -31,7 +41,7 @@ static int h3_headers_end(nghttp3_conn *c,int64_t id,int fin,void *user,void *st
     (void)c;(void)fin;(void)stream;
     mq_engine *p=user;
     if(id!=p->h3_auth_id) return NGHTTP3_ERR_CALLBACK_FAILURE;
-    if(p->h3_status<200){p->h3_status=0;p->h3_udp=-1;return 0;}
+    if(p->h3_status<200){p->h3_status=0;p->h3_udp=-1;p->h3_cc_seen=p->h3_cc_auto=0;p->h3_server_rx=0;return 0;}
     p->h3_done=(p->h3_status==233 && p->h3_done>=0)?1:-1;
     return 0;
 }
@@ -47,7 +57,7 @@ static nghttp3_nv h3_nv(const char *n,const char *v,uint8_t flags) {
     nghttp3_nv nv={.name=(uint8_t*)n,.value=(uint8_t*)v,.namelen=strlen(n),.valuelen=strlen(v),.flags=flags};
     return nv;
 }
-int mq_h3_start(mq_engine *p,const char *password) {
+int mq_h3_start(mq_engine *p,const char *password,uint64_t tx_bps,uint64_t rx_bps,int debug) {
     if(!p||p->h3||mq_ready(p)!=1||!password||!*password) return -1;
     nghttp3_callbacks cb={0};
     cb.recv_header=h3_header;cb.end_headers=h3_headers_end;
@@ -58,6 +68,7 @@ int mq_h3_start(mq_engine *p,const char *password) {
     settings.qpack_blocked_streams=0;
     settings.max_field_section_size=65536;
     p->h3_auth_id=-1;p->h3_udp=-1;
+    p->h3_client_tx=tx_bps;p->h3_brutal_debug=debug;
     if(nghttp3_conn_client_new(&p->h3,&cb,&settings,NULL,p)!=0) goto fail;
     int64_t ctrl=mq_open(p,1),enc=mq_open(p,1),dec=mq_open(p,1);
     if(ctrl<0||enc<0||dec<0)goto fail;
@@ -70,11 +81,12 @@ int mq_h3_start(mq_engine *p,const char *password) {
     int64_t auth=mq_open(p,0);
     if(auth<0)goto fail;
     p->h3_auth_id=auth;find_stream(p,auth)->h3=1;
+    char rx[32];snprintf(rx,sizeof(rx),"%llu",(unsigned long long)rx_bps);
     nghttp3_nv fields[]={
         h3_nv(":method","POST",0),h3_nv(":scheme","https",0),
         h3_nv(":authority","hysteria",0),h3_nv(":path","/auth",0),
         h3_nv("hysteria-auth",password,NGHTTP3_NV_FLAG_NEVER_INDEX),
-        h3_nv("hysteria-cc-rx","0",0),h3_nv("content-length","0",0)
+        h3_nv("hysteria-cc-rx",rx,0),h3_nv("content-length","0",0)
     };
     if(nghttp3_conn_submit_request(p->h3,auth,fields,sizeof(fields)/sizeof(fields[0]),NULL,NULL)!=0)goto fail;
     return 0;
@@ -83,6 +95,15 @@ fail:
 }
 int mq_h3_status(mq_engine *p,int *udp) {
     if(!p||p->failed||!p->h3)return -1;
+    if(p->h3_done==1&&!p->h3_cc_applied){
+        /* Same negotiation as Steer. No configured upload rate or a
+         * server's auto response means BBR, not an arbitrary limit. */
+        uint64_t rate=p->h3_cc_auto?0:p->h3_client_tx;
+        if(rate&&p->h3_server_rx&&p->h3_server_rx<rate)rate=p->h3_server_rx;
+        if(ngtcp2_conn_set_cc_brutal(p->conn,rate,mq_now())!=0)return -1;
+        p->h3_cc_applied=1;
+        if(p->h3_brutal_debug)fprintf(stderr,"HYSTERIA2_CC=%s TX_BYTES_PER_SEC=%llu\n",rate?"brutal":"bbr",(unsigned long long)rate);
+    }
     if(udp)*udp=p->h3_udp==1;
     return p->h3_done;
 }

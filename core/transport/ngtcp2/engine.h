@@ -10,7 +10,7 @@ mq_engine *mq_new_with_obfs(int fd,const char *ca,const char *host,const char *a
 void mq_free(mq_engine *p);
 int mq_ready(mq_engine *p);
 int mq_rotate_socket(mq_engine *p,int fd);
-int mq_h3_start(mq_engine *p,const char *password);
+int mq_h3_start(mq_engine *p,const char *password,uint64_t tx_bps,uint64_t rx_bps,int debug);
 int mq_h3_status(mq_engine *p,int *udp);
 int mq_step(mq_engine *p, int wait_ms);
 int mq_export(mq_engine *p, const uint8_t *label, size_t label_len,

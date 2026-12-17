@@ -34,6 +34,8 @@ type mirzaClient struct {
 	salamander string
 	gecko bool
 	geckoMin,geckoMax int
+	upBPS,downBPS uint64
+	brutalDebug bool
 	hopPorts []hopRange
 	hopMin,hopMax time.Duration
 	mu                       sync.Mutex
@@ -157,7 +159,7 @@ func (c *mirzaClient) openSession(ctx context.Context) (*mirzaSession, error) {
 	}()
 	udpOK := !c.udpDisabled
 	if c.hysteria2 {
-		allowed, err := conn.AuthenticateHysteria2(ctx,c.password)
+		allowed, err := conn.AuthenticateHysteria2(ctx,c.password,c.upBPS,c.downBPS,c.brutalDebug)
 		if err != nil {return nil,err}
 		udpOK = udpOK && allowed
 	} else {
