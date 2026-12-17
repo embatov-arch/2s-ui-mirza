@@ -18,11 +18,11 @@ require (
 	github.com/refraction-networking/utls v1.8.2
 	github.com/robfig/cron/v3 v3.0.1
 	github.com/sagernet/quic-go v0.66.0-sing-box-mod.1
-	github.com/sagernet/sing v0.9.7-0.20261206004712-46da6330808e
-	github.com/sagernet/sing-box v1.14.9
+	github.com/sagernet/sing v0.9.7-0.20261206004715-de294b3b5cc2
+	github.com/sagernet/sing-box v1.15.0-alpha.17
 	github.com/sagernet/sing-mux v0.3.10-0.20261130041420-bc4e03cf6f04
 	github.com/sagernet/sing-quic v0.7.2-0.20261207120018-a512d1004402
-	github.com/sagernet/sing-tun v0.9.7-0.20261210153310-9920e8469dfc
+	github.com/sagernet/sing-tun v0.9.7-0.20261206005929-95b95fdbf4fc
 	github.com/sagernet/sing-vmess v0.2.9-0.20261130040717-f97239c0f17e
 	github.com/shirou/gopsutil/v4 v4.26.11
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
@@ -227,3 +227,8 @@ require (
 	lukechampine.com/blake3 v1.3.0 // indirect
 	zombiezen.com/go/capnproto2 v2.18.2+incompatible // indirect
 )
+
+// Audited alpha.17 core and exact upstream sing/sing-tun revisions.
+replace github.com/sagernet/sing-box => github.com/sagernet/sing-box v1.15.0-alpha.17
+replace github.com/sagernet/sing => github.com/sagernet/sing v0.9.7-0.20261206004715-de294b3b5cc2
+replace github.com/sagernet/sing-tun => github.com/sagernet/sing-tun v0.9.7-0.20261206005929-95b95fdbf4fc
