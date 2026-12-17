@@ -12,6 +12,7 @@ import (
 	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
+	mq "github.com/shenaba/2s-ui/core/transport/ngtcp2"
 )
 
 // A protocol-required association queue, allocated on demand. No fixed 64
@@ -32,7 +33,8 @@ type mirzaPacketConn struct {
 	mu          sync.Mutex
 	closed      bool
 	first, last *mirzaPacket
-	fragments   map[uint16]*mirzaPacket
+	fragments   map[uint16]*mirzaPacket // TUIC only
+	hy2Rasm     mq.Hysteria2Reassembly
 	ready       chan struct{}
 	rd, wd      mirzaDeadline
 	wmu         sync.Mutex
@@ -109,6 +111,7 @@ func (p *mirzaPacketConn) input(b []byte) {
 	if p.s.owner.hysteria2 {
 		f,err:=parseHY2Packet(b)
 		if err!=nil || f.id!=p.id{return}
+		if f.total>1 {p.inputHY2Fragments(b,f.addr);return}
 		seq,total,index,addr,data=f.seq,f.total,f.index,f.addr,f.data
 	} else {
 		if len(b)<10{return}
@@ -161,12 +164,6 @@ func (p *mirzaPacketConn) input(b []byte) {
 		m = &mirzaPacket{parts: make([][]byte, total), total: total, charge: charge, expires: now.Add(10 * time.Second)}
 		p.fragments[seq] = m
 	}
-	if p.s.owner.hysteria2 {
-		if m.addr.IsValid() && m.addr!=addr {
-			delete(p.fragments,seq);p.s.freeUDP(m.charge);p.drop();return
-		}
-		m.addr=addr
-	}
 	if m.parts[index] != nil {
 		return
 	}
@@ -203,6 +200,35 @@ func (p *mirzaPacketConn) input(b []byte) {
 		p.enqueue(m)
 	}
 }
+var hy2ReassemblyEpoch = time.Now()
+
+// Fragment retention and assembly use the original Steer C implementation.
+// Reserve both the native completion and the brief Go compatibility copy
+// against the existing per-session budget before calling C.
+func (p *mirzaPacketConn) inputHY2Fragments(wire []byte,addr M.Socksaddr) {
+    p.mu.Lock()
+    defer p.mu.Unlock()
+    if p.closed{return}
+    now:=uint64(time.Since(hy2ReassemblyEpoch)/time.Millisecond)
+    old:=p.hy2Rasm.Bytes()
+    p.hy2Rasm.Expire(now)
+    before:=p.hy2Rasm.Bytes()
+    p.s.freeUDP(old-before)
+    need:=p.hy2Rasm.Required(wire)
+    if need<0{p.drop();return}
+    if need==0{return}
+    reserved:=2*need+256+int64(len(addr.Fqdn))
+    if !p.s.reserveUDP(reserved){p.drop();return}
+    data,ok:=p.hy2Rasm.Feed(wire,now)
+    after:=p.hy2Rasm.Bytes()
+    var charge int64
+    if ok{
+        charge=int64(256+len(data)+len(addr.Fqdn))
+        p.enqueue(&mirzaPacket{parts:[][]byte{data},total:1,size:len(data),seen:1,addr:addr,charge:charge})
+    }
+    p.s.freeUDP(reserved+before-after-charge)
+}
+
 func (p *mirzaPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	ctx, done := p.rd.begin(p.ctx)
 	defer done()
@@ -332,6 +358,8 @@ func (p *mirzaPacketConn) closeLocal() {
 		p.s.freeUDP(m.charge)
 	}
 	p.fragments = nil
+	p.s.freeUDP(p.hy2Rasm.Bytes())
+	p.hy2Rasm.Close()
 }
 func (p *mirzaPacketConn) Close() error {
 	p.once.Do(func() {

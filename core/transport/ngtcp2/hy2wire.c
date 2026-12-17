@@ -4,8 +4,8 @@
  * commit 0418206867c5306d9f06cac9c0081d73abc834f2.
  * SPDX-License-Identifier: GPL-3.0-only
  * Original upstream comments retained in the selected sections.
- * Mirza adaptation: only QUIC varints and TCP/UDP wire framing;
- * HTTP/3/QPACK are owned by nghttp3, reassembly by the shared session.
+ * Mirza adaptation: QUIC varints, TCP/UDP framing and native UDP reassembly;
+ * HTTP/3/QPACK are owned by nghttp3.
  * See LICENSE.steer. */
 /* Провод hysteria2 — см. hy2wire.h. */
 #define _GNU_SOURCE
@@ -404,3 +404,143 @@ size_t hy2_gecko_rx(void *user, uint8_t *dst, const uint8_t *src, size_t n) {
     return tot;
 }
 
+
+/* ---- сборка фрагментов ---- */
+
+struct hy2_rasm {
+    struct hy2_rasm *next;
+    uint64_t t;                 /* когда пришёл первый фрагмент */
+    uint32_t total;             /* сумма длин пришедших */
+    unsigned charge;            /* allocated metadata and fragment bytes */
+    uint16_t pkt;
+    char address[264]; /* bind fragmented bytes to one original destination */
+    uint8_t n, got;
+    struct { uint8_t *p; uint16_t len; } fr[];
+};
+size_t hy2_rasm_local_bytes(const struct hy2_rasm *head){
+    size_t total=0;for(;head;head=head->next)total+=head->charge;return total;
+}
+size_t hy2_rasm_required(const struct hy2_rasm *head,const struct hy2_udp_msg *m){
+    if(!m||!m->nfrag||m->frag>=m->nfrag||m->n>65507||!memchr(m->addr,0,sizeof m->addr))return SIZE_MAX;
+    size_t metadata=sizeof(struct hy2_rasm)+(size_t)m->nfrag*sizeof head->fr[0];
+    size_t fragment=m->n?m->n:1;
+    for(;head;head=head->next)if(head->pkt==m->pkt&&head->n==m->nfrag&&!strcmp(head->address,m->addr)){
+        if(head->fr[m->frag].p)return 0;
+        size_t complete=head->got+1==head->n?(size_t)head->total+m->n:0;
+        if(head->got+1==head->n&&!complete)complete=1;
+        return fragment+complete;
+    }
+    return metadata+fragment+(m->nfrag==1?fragment:0);
+}
+static unsigned rasm_entries,rasm_bytes;
+static int rasm_reserve(unsigned *counter,unsigned amount,unsigned limit) {
+    unsigned old=__atomic_load_n(counter,__ATOMIC_RELAXED);
+    do { if(old>limit||amount>limit-old) return 0; }
+    while(!__atomic_compare_exchange_n(counter,&old,old+amount,0,__ATOMIC_RELAXED,__ATOMIC_RELAXED));
+    return 1;
+}
+void hy2_rasm_usage(unsigned *entries,unsigned *bytes) {
+    if(entries) *entries=__atomic_load_n(&rasm_entries,__ATOMIC_RELAXED);
+    if(bytes) *bytes=__atomic_load_n(&rasm_bytes,__ATOMIC_RELAXED);
+}
+static void rasm_free_one(struct hy2_rasm *r) {
+    for (unsigned i = 0; i < r->n; i++) free(r->fr[i].p);
+    __atomic_sub_fetch(&rasm_bytes,r->charge,__ATOMIC_RELAXED);
+    __atomic_sub_fetch(&rasm_entries,1,__ATOMIC_RELAXED);
+    free(r);
+}
+void hy2_rasm_expire(struct hy2_rasm **head,uint64_t now_ms) {
+    if(!head) return;
+    for(struct hy2_rasm **p=head;*p;) {
+        struct hy2_rasm *r=*p;
+        if(now_ms<r->t||now_ms-r->t>=HY2_RASM_TTL_MS) { *p=r->next;rasm_free_one(r); }
+        else p=&r->next;
+    }
+}
+
+void hy2_rasm_free(struct hy2_rasm **head) {
+    while (*head) {
+        struct hy2_rasm *r = *head;
+        *head = r->next;
+        rasm_free_one(r);
+    }
+}
+
+uint8_t *hy2_rasm_feed(struct hy2_rasm **head, const struct hy2_udp_msg *m, uint64_t now_ms, size_t pre,
+                       size_t *total) {
+    if (!head || !m || !total) return NULL;
+    *total = 0;
+    if (!m->nfrag || m->frag >= m->nfrag || m->n > 65507 || (!m->data && m->n)) return NULL;
+    if(!memchr(m->addr,0,sizeof m->addr))return NULL;
+    struct hy2_rasm *r = NULL, **pp = head, **oldest = head;
+    unsigned count = 0;
+    while (*pp) {
+        struct hy2_rasm *c = *pp;
+        /* Expiry precedes identity matching: a wrapped/reused packet ID must
+         * never resurrect an old partial packet. Inconsistent fragment counts
+         * for one ID replace the old assembly rather than multiplying it. */
+        if (now_ms < c->t || now_ms - c->t >= HY2_RASM_TTL_MS ||
+            (c->pkt == m->pkt && (c->n != m->nfrag || strcmp(c->address,m->addr)))) {
+            *pp = c->next; rasm_free_one(c); continue;
+        }
+        if (c->pkt == m->pkt) r = c;
+        oldest = pp;  /* новые сборки идут в голову, в том числе в одну миллисекунду */
+        count++;
+        pp = &c->next;
+    }
+    if (!r) {
+        if (count >= HY2_RASM_MAX) {
+            struct hy2_rasm *old = *oldest;
+            *oldest = old->next; rasm_free_one(old);
+        }
+        unsigned metadata=(unsigned)(sizeof *r+(size_t)m->nfrag*sizeof r->fr[0]);
+        if(!rasm_reserve(&rasm_entries,1,HY2_RASM_TOTAL_ENTRIES)) return NULL;
+        if(!rasm_reserve(&rasm_bytes,metadata,HY2_RASM_TOTAL_BYTES)) {
+            __atomic_sub_fetch(&rasm_entries,1,__ATOMIC_RELAXED);return NULL;
+        }
+        r=calloc(1,metadata);
+        if(!r) {
+            __atomic_sub_fetch(&rasm_bytes,metadata,__ATOMIC_RELAXED);
+            __atomic_sub_fetch(&rasm_entries,1,__ATOMIC_RELAXED);return NULL;
+        }
+        r->charge=metadata;
+        r->t = now_ms;
+        r->pkt = m->pkt;
+        memcpy(r->address,m->addr,strlen(m->addr)+1);
+        r->n = m->nfrag;
+        r->next = *head;
+        *head = r;
+    }
+    if (r->fr[m->frag].p) return NULL;                  /* повтор фрагмента */
+    if (m->n > 65507u - r->total) {
+        for (pp = head; *pp != r; pp = &(*pp)->next) {}
+        *pp = r->next; rasm_free_one(r); return NULL;
+    }
+    unsigned charge=m->n?(unsigned)m->n:1;
+    if(!rasm_reserve(&rasm_bytes,charge,HY2_RASM_TOTAL_BYTES)) {
+        if(!r->got) { for(pp=head;*pp!=r;pp=&(*pp)->next) {} *pp=r->next;rasm_free_one(r); }
+        return NULL;
+    }
+    r->fr[m->frag].p=malloc(charge);
+    if(!r->fr[m->frag].p) {
+        __atomic_sub_fetch(&rasm_bytes,charge,__ATOMIC_RELAXED);
+        if(!r->got) { for(pp=head;*pp!=r;pp=&(*pp)->next) {} *pp=r->next;rasm_free_one(r); }
+        return NULL;
+    }
+    r->charge+=charge;
+    if (m->n) memcpy(r->fr[m->frag].p, m->data, m->n);
+    r->fr[m->frag].len = (uint16_t)m->n;
+    r->total += (uint32_t)m->n;
+    if (++r->got < r->n) return NULL;
+    for (pp = head; *pp != r; pp = &(*pp)->next) {}
+    *pp = r->next;
+    size_t allocation = pre <= SIZE_MAX - r->total ? pre + r->total : 0;
+    uint8_t *blk = allocation || (!pre && !r->total) ? malloc(allocation ? allocation : 1) : NULL;
+    if (blk) {
+        size_t t = pre;
+        for (unsigned i = 0; i < r->n; i++) { memcpy(blk + t, r->fr[i].p, r->fr[i].len); t += r->fr[i].len; }
+        *total = r->total;
+    }
+    rasm_free_one(r);
+    return blk;
+}

@@ -25,6 +25,17 @@ static inline int mirza_hy2_parse(const uint8_t *data,size_t n,mirza_hy2_view *o
     out->addr[i]=0;out->offset=(size_t)(m.data-data);out->len=m.n;
     return 0;
 }
+
+static inline size_t mirza_hy2_required(struct hy2_rasm *head,const uint8_t *data,size_t len) {
+    struct hy2_udp_msg m;
+    if(hy2_udp_parse(data,len,&m)||m.nfrag<2)return SIZE_MAX;
+    return hy2_rasm_required(head,&m);
+}
+static inline uint8_t *mirza_hy2_feed(struct hy2_rasm **head,const uint8_t *data,size_t len,uint64_t now,size_t *total) {
+    struct hy2_udp_msg m;
+    if(hy2_udp_parse(data,len,&m)||m.nfrag<2)return NULL;
+    return hy2_rasm_feed(head,&m,now,0,total);
+}
 */
 import "C"
 
@@ -99,3 +110,22 @@ func (c *EventConn) SendHysteria2Datagram(ctx context.Context,sid uint32,seq uin
         if e:=c.waitLocked(ctx);e!=nil{return e}
     }
 }
+
+// Hysteria2Reassembly is owned by one association under its existing mutex.
+// The upstream Steer implementation retains only C allocations.
+type Hysteria2Reassembly struct { head *C.struct_hy2_rasm }
+func (r *Hysteria2Reassembly) Bytes() int64 { return int64(C.hy2_rasm_local_bytes(r.head)) }
+func (r *Hysteria2Reassembly) Expire(now uint64) { C.hy2_rasm_expire(&r.head,C.uint64_t(now)) }
+func (r *Hysteria2Reassembly) Required(b []byte) int64 {
+    n:=C.mirza_hy2_required(r.head,ptr(b),C.size_t(len(b)))
+    if n==^C.size_t(0){return -1}
+    return int64(n)
+}
+func (r *Hysteria2Reassembly) Feed(b []byte,now uint64)([]byte,bool) {
+    var n C.size_t
+    out:=C.mirza_hy2_feed(&r.head,ptr(b),C.size_t(len(b)),C.uint64_t(now),&n)
+    if out==nil{return nil,false}
+    defer C.free(unsafe.Pointer(out))
+    return C.GoBytes(unsafe.Pointer(out),C.int(n)),true
+}
+func (r *Hysteria2Reassembly) Close(){C.hy2_rasm_free(&r.head)}

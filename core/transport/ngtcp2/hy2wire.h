@@ -2,8 +2,8 @@
  * commit 0418206867c5306d9f06cac9c0081d73abc834f2.
  * SPDX-License-Identifier: GPL-3.0-only
  * Original upstream comments retained in the selected sections.
- * Mirza adaptation: only QUIC varints and TCP/UDP wire framing;
- * HTTP/3/QPACK are owned by nghttp3, reassembly by the shared session.
+ * Mirza adaptation: QUIC varints, TCP/UDP framing and native UDP reassembly;
+ * HTTP/3/QPACK are owned by nghttp3.
  * See LICENSE.steer. */
 #ifndef MIRZA_STEER_HY2WIRE_H
 #define MIRZA_STEER_HY2WIRE_H
@@ -54,6 +54,33 @@ struct hy2_udp_msg {
 size_t hy2_udp_header(uint8_t *out, size_t cap, uint32_t sid, uint16_t pkt, uint8_t frag,
                       uint8_t nfrag, const char *addr);
 
+/* Сборка фрагментированных датаграмм UDP от сервера, по одной на packet id.
+ *
+ * Фрагменты хранятся каждый своим куском по реальной длине (сервер режет по своему MTU), слотов —
+ * заявленное nfrag (u8, протокол сам ограничивает его 255). На UDP-поток не более HY2_RASM_MAX
+ * незавершённых пакетов; самая старая сборка вытесняется. Срок HY2_RASM_TTL_MS проверяется
+ * перед поиском packet id и периодическим hy2_rasm_expire рабочего. *head — список потока.
+ * TOTAL_* — module-wide safety ceilings for metadata and retained fragment allocations,
+ * not a configured per-runtime/RSS budget. Completed caller-owned packets are excluded. */
+#define HY2_RASM_TTL_MS 5000
+#define HY2_RASM_MAX 16 /* per UDP flow: incomplete packets; oldest is evicted */
+#define HY2_RASM_TOTAL_BYTES (16u*1024u*1024u)
+#define HY2_RASM_TOTAL_ENTRIES 1024u
+struct hy2_rasm;
+/* Принять фрагмент (m уже разобран hy2_udp_parse, nfrag > 1). Собралась — вернуть блок malloc: pre байт
+ * места под заголовок вызывающего, затем *total байт датаграммы; не собралась или брак (число
+ * фрагментов, превышение 65507 байт) — NULL. now_ms — монотонные часы для срока. */
+uint8_t *hy2_rasm_feed(struct hy2_rasm **head, const struct hy2_udp_msg *m, uint64_t now_ms, size_t pre,
+                       size_t *total);
+void hy2_rasm_free(struct hy2_rasm **head);
+/* Owner-only accounting: local retained allocation bytes, and conservative
+ * maximum extra allocations for next feed(pre=0), including completed output
+ * overlap. Caller reserves required bytes BEFORE feed, then reconciles local
+ * usage and caller-owned output (at least one byte for an empty packet). */
+size_t hy2_rasm_local_bytes(const struct hy2_rasm *);
+size_t hy2_rasm_required(const struct hy2_rasm *,const struct hy2_udp_msg *);
+void hy2_rasm_usage(unsigned *entries,unsigned *bytes); /* atomic diagnostic snapshot */
+void hy2_rasm_expire(struct hy2_rasm **head,uint64_t now_ms);
 int hy2_udp_parse(const uint8_t *d,size_t n,struct hy2_udp_msg *m);
 /* ---- Salamander (extras/obfs эталона) ---- */
 #define HY2_SALT 8
