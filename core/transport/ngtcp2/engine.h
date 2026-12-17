@@ -7,6 +7,7 @@ typedef struct mq_engine mq_engine;
 mq_engine *mq_new(int fd, const char *ca, const char *host, const char *alpn, int cc);
 mq_engine *mq_new_with_salamander(int fd,const char *ca,const char *host,const char *alpn,int cc,const char *password);
 mq_engine *mq_new_with_obfs(int fd,const char *ca,const char *host,const char *alpn,int cc,const char *password,int gecko,unsigned minp,unsigned maxp);
+mq_engine *mq_new_with_mode(int fd,const char *ca,const char *host,const char *alpn,int cc,const char *password,int gecko,unsigned minp,unsigned maxp,int http3);
 void mq_free(mq_engine *p);
 int mq_ready(mq_engine *p);
 int mq_rotate_socket(mq_engine *p,int fd);

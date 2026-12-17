@@ -101,7 +101,7 @@ func (c *mirzaClient) openSession(ctx context.Context) (*mirzaSession, error) {
 	if e != nil {
 		return nil, e
 	}
-	conn, e := mq.DialEventFileWithObfs(ctx, file, c.ca, c.host, c.alpn, c.cc,c.salamander,c.gecko,c.geckoMin,c.geckoMax)
+	conn, e := mq.DialEventFileWithMode(ctx, file, c.ca, c.host, c.alpn, c.cc,c.salamander,c.gecko,c.geckoMin,c.geckoMax,c.hysteria2)
 	if e != nil {
 		return nil, e
 	}

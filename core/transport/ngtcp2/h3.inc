@@ -57,8 +57,7 @@ static nghttp3_nv h3_nv(const char *n,const char *v,uint8_t flags) {
     nghttp3_nv nv={.name=(uint8_t*)n,.value=(uint8_t*)v,.namelen=strlen(n),.valuelen=strlen(v),.flags=flags};
     return nv;
 }
-int mq_h3_start(mq_engine *p,const char *password,uint64_t tx_bps,uint64_t rx_bps,int debug) {
-    if(!p||p->h3||mq_ready(p)!=1||!password||!*password) return -1;
+static int mq_h3_prepare(mq_engine *p) {
     nghttp3_callbacks cb={0};
     cb.recv_header=h3_header;cb.end_headers=h3_headers_end;
     cb.recv_data=h3_recv_body;cb.deferred_consume=h3_deferred;
@@ -69,16 +68,16 @@ int mq_h3_start(mq_engine *p,const char *password,uint64_t tx_bps,uint64_t rx_bp
     settings.h3_datagram=1;
     settings.max_field_section_size=65536;
     p->h3_auth_id=-1;p->h3_udp=-1;
+    return nghttp3_conn_client_new(&p->h3,&cb,&settings,NULL,p);
+}
+int mq_h3_start(mq_engine *p,const char *password,uint64_t tx_bps,uint64_t rx_bps,int debug) {
+    if(!p||!p->h3||p->h3_auth_id!=-1||mq_ready(p)!=1||!password||!*password) return -1;
     p->h3_client_tx=tx_bps;p->h3_brutal_debug=debug;
-    if(nghttp3_conn_client_new(&p->h3,&cb,&settings,NULL,p)!=0) goto fail;
     int64_t ctrl=mq_open(p,1),enc=mq_open(p,1),dec=mq_open(p,1);
     if(ctrl<0||enc<0||dec<0)goto fail;
     find_stream(p,ctrl)->h3=1;find_stream(p,enc)->h3=1;find_stream(p,dec)->h3=1;
     if(nghttp3_conn_bind_control_stream(p->h3,ctrl)!=0 ||
        nghttp3_conn_bind_qpack_streams(p->h3,enc,dec)!=0)goto fail;
-    /* A TUIC session grants no remote uni streams. HTTP/3 needs three.
-     * Grant them only after the HTTP/3 parser and local streams exist. */
-    ngtcp2_conn_extend_max_streams_uni(p->conn,3);
     int64_t auth=mq_open(p,0);
     if(auth<0)goto fail;
     p->h3_auth_id=auth;find_stream(p,auth)->h3=1;
@@ -109,6 +108,7 @@ int mq_h3_status(mq_engine *p,int *udp) {
     return p->h3_done;
 }
 static int mq_h3_pump(mq_engine *p) {
+    if(p->h3_auth_id<0)return 0;
     int progress=0;
     /* Work budget per loop iteration, not a transfer speed limit. */
     for(unsigned i=0;i<64;i++) {

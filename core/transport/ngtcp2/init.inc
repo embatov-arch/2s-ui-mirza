@@ -99,7 +99,7 @@
     ngtcp2_transport_params_default(&params);
 
     params.initial_max_streams_bidi = 0;
-    params.initial_max_streams_uni = 0;
+    params.initial_max_streams_uni = http3 ? 3 : 0;
     params.initial_max_stream_data_bidi_local = 65536;
     params.initial_max_stream_data_bidi_remote = 65536;
     params.initial_max_stream_data_uni = 65536;

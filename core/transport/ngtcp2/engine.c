@@ -148,6 +148,7 @@ static void dgram_recycle(mq_engine *p,mq_datagram *d) {
 }
 /* HTTP/3 is limited to authentication and its control streams; proxy
  * application streams continue through the existing ngtcp2 engine. */
+static int mq_h3_prepare(mq_engine *p);
 static int mq_h3_credit(mq_engine *p,int64_t id,size_t len) {
     if (len && ngtcp2_conn_extend_max_stream_offset(p->conn,id,len)!=0) return -1;
     if (len) ngtcp2_conn_extend_max_offset(p->conn,len);
@@ -155,7 +156,8 @@ static int mq_h3_credit(mq_engine *p,int64_t id,size_t len) {
 }
 static int mq_h3_receive(mq_engine *p,int64_t id,const uint8_t *data,size_t len,int fin) {
     nghttp3_ssize used=nghttp3_conn_read_stream2(p->h3,id,data,len,fin,mq_now());
-    if(used<0 || mq_h3_credit(p,id,(size_t)used)!=0) return NGTCP2_ERR_CALLBACK_FAILURE;
+    if(used<0){fprintf(stderr,"H3_READ_FAILED id=%lld code=%lld %s\n",(long long)id,(long long)used,nghttp3_strerror((int)used));return NGTCP2_ERR_CALLBACK_FAILURE;}
+    if(mq_h3_credit(p,id,(size_t)used)!=0)return NGTCP2_ERR_CALLBACK_FAILURE;
     return 0;
 }
 static int mq_recv_stream(ngtcp2_conn *conn,uint32_t flags,int64_t id,
@@ -254,7 +256,7 @@ static int mq_load_trust(SSL_CTX *ctx, const char *path) {
     return loaded;
 }
 
-mq_engine *mq_new_with_obfs(int fd, const char *ca_file, const char *hostname, const char *alpn, int cc,const char *password,int gecko,unsigned minp,unsigned maxp) {
+mq_engine *mq_new_with_mode(int fd, const char *ca_file, const char *hostname, const char *alpn, int cc,const char *password,int gecko,unsigned minp,unsigned maxp,int http3) {
     mq_engine *p=calloc(1,sizeof(*p));
     if (!p) return NULL;
     SSL_CTX *ctx=NULL; SSL *ssl=NULL;
@@ -286,6 +288,9 @@ mq_engine *mq_new_with_obfs(int fd, const char *ca_file, const char *hostname, c
     p->path=path;
 #include "init.inc"
     p->ctx=ctx; p->ssl=ssl;
+    /* Install the parser before receiving the peer's first 1-RTT packet.
+     * TUIC may use ALPN h3 as well; the protocol, not ALPN, selects this. */
+    if(http3){stage="HTTP/3 init";if(mq_h3_prepare(p)!=0)goto done;}
     const char *mode=getenv("MQ_IO");
     if(!mode || strcmp(mode,"scalar")!=0) {
         p->aggregate=1;
@@ -301,6 +306,9 @@ done:
     ERR_print_errors_fp(stderr);
     p->ctx=ctx; p->ssl=ssl; p->failed=1;
     mq_free(p); return NULL;
+}
+mq_engine *mq_new_with_obfs(int fd,const char *ca_file,const char *hostname,const char *alpn,int cc,const char *password,int gecko,unsigned minp,unsigned maxp) {
+    return mq_new_with_mode(fd,ca_file,hostname,alpn,cc,password,gecko,minp,maxp,0);
 }
 mq_engine *mq_new_with_salamander(int fd,const char *ca_file,const char *hostname,const char *alpn,int cc,const char *password) {
     return mq_new_with_obfs(fd,ca_file,hostname,alpn,cc,password,0,0,0);
