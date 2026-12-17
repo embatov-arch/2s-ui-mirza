@@ -16,6 +16,7 @@
 #include "engine.h"
 #include <nghttp3/nghttp3.h>
 #include "hy2wire.h"
+#include "masque_wire.h"
 #include <openssl/crypto.h>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -61,6 +62,8 @@ struct mq_engine {
     nghttp3_conn *h3;
     int64_t h3_auth_id;
     int h3_status,h3_udp,h3_done;
+    int h3_bound,h3_mode,h3_settings_seen,h3_peer_connect,h3_peer_datagram,h3_capsule;
+    uint8_t masque_request[64];size_t masque_request_len;int masque_request_read;
     int h3_cc_seen,h3_cc_auto,h3_cc_applied,h3_brutal_debug;
     uint64_t h3_server_rx,h3_client_tx;
     ngtcp2_crypto_conn_ref ref;
@@ -160,12 +163,16 @@ static int mq_h3_receive(mq_engine *p,int64_t id,const uint8_t *data,size_t len,
     if(mq_h3_credit(p,id,(size_t)used)!=0)return NGTCP2_ERR_CALLBACK_FAILURE;
     return 0;
 }
+static int mq_store_rx(mq_engine *p,mq_stream *s,uint64_t offset,const uint8_t *data,size_t len,int fin);
 static int mq_recv_stream(ngtcp2_conn *conn,uint32_t flags,int64_t id,
     uint64_t offset,const uint8_t *data,size_t len,void *user_data,void *stream_user_data) {
     (void)conn;mq_engine *p=user_data;mq_stream *s=stream_user_data;
     if(p->h3 && (id==p->h3_auth_id || (id&3)==3))
         return mq_h3_receive(p,id,data,len,!!(flags&NGTCP2_STREAM_DATA_FLAG_FIN));
     if(s && s->discard_read)return 0;
+    return mq_store_rx(p,s,offset,data,len,!!(flags&NGTCP2_STREAM_DATA_FLAG_FIN));
+}
+static int mq_store_rx(mq_engine *p,mq_stream *s,uint64_t offset,const uint8_t *data,size_t len,int fin) {
     if(!s || s->uni || offset!=s->rx_offset || len>SIZE_MAX-s->rx_len)
         return NGTCP2_ERR_CALLBACK_FAILURE;
     size_t room=s->rx_tail?s->rx_tail->cap-s->rx_tail->len:0;
@@ -186,7 +193,7 @@ static int mq_recv_stream(ngtcp2_conn *conn,uint32_t flags,int64_t id,
         if(s->rx_tail)s->rx_tail->next=b;else s->rx_head=b;s->rx_tail=b;}
     s->rx_len+=len;s->rx_offset+=len;
     if(p->rx_mem>p->max_rx_mem)p->max_rx_mem=p->rx_mem;
-    if(flags&NGTCP2_STREAM_DATA_FLAG_FIN)s->read_fin=1;
+    if(fin)s->read_fin=1;
     return 0;
 }
 static int mq_acked(ngtcp2_conn *conn,int64_t id,uint64_t offset,uint64_t len,
@@ -220,7 +227,7 @@ static int mq_stream_closed(ngtcp2_conn *conn, uint32_t flags, int64_t id, uint6
         if(id==p->h3_auth_id && (!p->h3_done || (s && s->failed))) p->h3_done=-1;
         int rv=nghttp3_conn_close_stream(p->h3,id,code);
         if(rv!=0 && rv!=NGHTTP3_ERR_STREAM_NOT_FOUND) return NGTCP2_ERR_CALLBACK_FAILURE;
-        if(s) s->detached=1;
+        if(s && !(p->h3_mode==2 && id==p->h3_auth_id)) s->detached=1;
     }
     return 0;
 }
@@ -478,6 +485,33 @@ int mq_hy2_send(mq_engine *p,uint32_t sid,uint16_t seq,const char *addr,const ui
     if(p->tx_dtail)p->tx_dtail->next=head;else p->tx_dhead=head;
     p->tx_dtail=tail;
     return 1;
+}
+/* HTTP Datagram header and IP payload share the same QUIC slab.
+ * No intermediate Go packet allocation and no XQUIC transport dependency. */
+int mq_masque_send(mq_engine *p,const uint8_t *ip,size_t len){
+    if(!p||p->h3_mode!=2||p->h3_done!=1||xqc_h3_ext_masque_validate_ip_packet(ip,len)!=XQC_OK)return -1;
+    size_t max=mq_max_datagram(p);
+    if(len>xqc_h3_ext_masque_udp_mss(max,(uint64_t)p->h3_auth_id,0))return -1;
+    mq_datagram *d=dgram_new(p);if(!d)return 0;
+    if(xqc_h3_ext_masque_frame_udp(d->data,sizeof(d->data),&d->len,(uint64_t)p->h3_auth_id,0,ip,len)!=XQC_OK){
+        dgram_recycle(p,d);return -1;
+    }
+    dgram_push(&p->tx_dhead,&p->tx_dtail,d);return 1;
+}
+int mq_masque_receive(mq_engine *p,uint8_t *ip,size_t cap){
+    if(!p||p->h3_mode!=2)return -1;
+    while(p->rx_dhead){
+        mq_datagram *d=dgram_pop(&p->rx_dhead,&p->rx_dtail);
+        uint64_t sid,ctx;const uint8_t *data;size_t len;
+        if(xqc_h3_ext_masque_unframe_udp(d->data,d->len,&sid,&ctx,&data,&len)==XQC_OK &&
+           sid==(uint64_t)p->h3_auth_id/4 && ctx==0 &&
+           xqc_h3_ext_masque_validate_ip_packet(data,len)==XQC_OK){
+            if(cap<len){dgram_recycle(p,d);return -1;}
+            memcpy(ip,data,len);dgram_recycle(p,d);return (int)len;
+        }
+        dgram_recycle(p,d);
+    }
+    return p->h3_done==1?0:-1;
 }
 int mq_recv_datagram_out(mq_engine *p,uint8_t *data,size_t cap){
     mq_datagram *d=p->rx_dhead;if(!d)return 0;if(cap<d->len)return -1;

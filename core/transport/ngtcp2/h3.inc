@@ -17,6 +17,8 @@ static int h3_header(nghttp3_conn *c,int64_t id,int32_t token,
            v.base[1]<'0' || v.base[1]>'9' || v.base[2]<'0' || v.base[2]>'9')
             return NGHTTP3_ERR_CALLBACK_FAILURE;
         p->h3_status=(v.base[0]-'0')*100+(v.base[1]-'0')*10+v.base[2]-'0';
+    } else if(p->h3_mode==2) {
+        if(h3_equal(n,"capsule-protocol"))p->h3_capsule=h3_equal(v,"?1");
     } else if(h3_equal(n,"hysteria-udp")) {
         if(p->h3_udp!=-1 || (!h3_equal(v,"true")&&!h3_equal(v,"false"))) return NGHTTP3_ERR_CALLBACK_FAILURE;
         p->h3_udp=h3_equal(v,"true");
@@ -42,11 +44,19 @@ static int h3_headers_end(nghttp3_conn *c,int64_t id,int fin,void *user,void *st
     mq_engine *p=user;
     if(id!=p->h3_auth_id) return NGHTTP3_ERR_CALLBACK_FAILURE;
     if(p->h3_status<200){p->h3_status=0;p->h3_udp=-1;p->h3_cc_seen=p->h3_cc_auto=0;p->h3_server_rx=0;return 0;}
+    if(p->h3_mode==2){p->h3_done=(p->h3_status>=200&&p->h3_status<300&&p->h3_capsule&&!fin)?1:-1;return 0;}
     p->h3_done=(p->h3_status==233 && p->h3_done>=0)?1:-1;
     return 0;
 }
 static int h3_recv_body(nghttp3_conn *c,int64_t id,const uint8_t *data,size_t len,void *user,void *stream) {
-    (void)c;(void)data;(void)stream;
+    (void)c;(void)stream;
+    mq_engine *p=user;
+    if(p->h3_mode==2&&id==p->h3_auth_id){
+        mq_stream *s=find_stream(p,id);
+        if(!s||mq_store_rx(p,s,s->rx_offset,data,len,0)!=0)return NGHTTP3_ERR_CALLBACK_FAILURE;
+        /* credit capsule body only when the owner consumes it via mq_read */
+        return 0;
+    }
     return mq_h3_credit(user,id,len)?NGHTTP3_ERR_CALLBACK_FAILURE:0;
 }
 static int h3_deferred(nghttp3_conn *c,int64_t id,size_t len,void *user,void *stream) {
@@ -57,10 +67,22 @@ static nghttp3_nv h3_nv(const char *n,const char *v,uint8_t flags) {
     nghttp3_nv nv={.name=(uint8_t*)n,.value=(uint8_t*)v,.namelen=strlen(n),.valuelen=strlen(v),.flags=flags};
     return nv;
 }
+static int h3_settings(nghttp3_conn *c,const nghttp3_settings *settings,void *user){
+    (void)c;mq_engine *p=user;
+    p->h3_settings_seen=1;p->h3_peer_connect=settings->enable_connect_protocol;p->h3_peer_datagram=settings->h3_datagram;
+    return 0;
+}
+static int h3_end_stream(nghttp3_conn *c,int64_t id,void *user,void *stream){
+    (void)c;(void)stream;mq_engine *p=user;
+    if(p->h3_mode==2&&id==p->h3_auth_id){
+        mq_stream *s=find_stream(p,id);if(s)s->read_fin=1;p->h3_done=-1;
+    }
+    return 0;
+}
 static int mq_h3_prepare(mq_engine *p) {
     nghttp3_callbacks cb={0};
     cb.recv_header=h3_header;cb.end_headers=h3_headers_end;
-    cb.recv_data=h3_recv_body;cb.deferred_consume=h3_deferred;
+    cb.recv_data=h3_recv_body;cb.deferred_consume=h3_deferred;cb.recv_settings=h3_settings;cb.end_stream=h3_end_stream;
     nghttp3_settings settings;
     nghttp3_settings_default(&settings);
     settings.qpack_max_dtable_capacity=0;
@@ -70,14 +92,20 @@ static int mq_h3_prepare(mq_engine *p) {
     p->h3_auth_id=-1;p->h3_udp=-1;
     return nghttp3_conn_client_new(&p->h3,&cb,&settings,NULL,p);
 }
+static int mq_h3_bind(mq_engine *p){
+    if(p->h3_bound)return 0;
+    int64_t ctrl=mq_open(p,1),enc=mq_open(p,1),dec=mq_open(p,1);
+    if(ctrl<0||enc<0||dec<0)return -1;
+    find_stream(p,ctrl)->h3=1;find_stream(p,enc)->h3=1;find_stream(p,dec)->h3=1;
+    if(nghttp3_conn_bind_control_stream(p->h3,ctrl)!=0 ||
+       nghttp3_conn_bind_qpack_streams(p->h3,enc,dec)!=0)return -1;
+    p->h3_bound=1;return 0;
+}
 int mq_h3_start(mq_engine *p,const char *password,uint64_t tx_bps,uint64_t rx_bps,int debug) {
     if(!p||!p->h3||p->h3_auth_id!=-1||mq_ready(p)!=1||!password||!*password) return -1;
     p->h3_client_tx=tx_bps;p->h3_brutal_debug=debug;
-    int64_t ctrl=mq_open(p,1),enc=mq_open(p,1),dec=mq_open(p,1);
-    if(ctrl<0||enc<0||dec<0)goto fail;
-    find_stream(p,ctrl)->h3=1;find_stream(p,enc)->h3=1;find_stream(p,dec)->h3=1;
-    if(nghttp3_conn_bind_control_stream(p->h3,ctrl)!=0 ||
-       nghttp3_conn_bind_qpack_streams(p->h3,enc,dec)!=0)goto fail;
+    p->h3_mode=1;
+    if(mq_h3_bind(p)!=0)goto fail;
     int64_t auth=mq_open(p,0);
     if(auth<0)goto fail;
     p->h3_auth_id=auth;find_stream(p,auth)->h3=1;
@@ -108,7 +136,7 @@ int mq_h3_status(mq_engine *p,int *udp) {
     return p->h3_done;
 }
 static int mq_h3_pump(mq_engine *p) {
-    if(p->h3_auth_id<0)return 0;
+    if(!p->h3_bound)return 0;
     int progress=0;
     /* Work budget per loop iteration, not a transfer speed limit. */
     for(unsigned i=0;i<64;i++) {
@@ -136,4 +164,45 @@ static int mq_h3_pump(mq_engine *p) {
         progress=1;
     }
     return progress;
+}
+
+/* RFC 9484 CONNECT-IP client on the same HTTP/3 scheduler.
+ * The current transport profile uses one long-lived CONNECT stream, the
+ * standard Capsule-Protocol header, and native HTTP Datagrams (context 0).
+ * It requests IPv4 and IPv6 addresses. No IP device is opened here. */
+static nghttp3_ssize masque_body(nghttp3_conn *c,int64_t id,nghttp3_vec *vec,size_t count,uint32_t *flags,void *user,void *stream){
+    (void)c;(void)flags;(void)stream;mq_engine *p=user;
+    if(id!=p->h3_auth_id||!count)return NGHTTP3_ERR_CALLBACK_FAILURE;
+    if(p->masque_request_read)return NGHTTP3_ERR_WOULDBLOCK;
+    vec[0]=(nghttp3_vec){.base=p->masque_request,.len=p->masque_request_len};
+    p->masque_request_read=1;return 1;
+}
+int64_t mq_masque_start(mq_engine *p,const char *authority,const char *path,const char *authorization){
+    if(!p||!p->h3||p->h3_auth_id!=-1||mq_ready(p)!=1||!authority||!*authority||!path||path[0]!='/')return -1;
+    if(p->h3_mode!=0&&p->h3_mode!=2)return -1;
+    p->h3_mode=2;
+    if(mq_h3_bind(p)!=0)goto fail;
+    if(!p->h3_settings_seen)return -2;
+    if(!p->h3_peer_connect||!p->h3_peer_datagram||!mq_max_datagram(p))goto fail;
+    uint8_t zero[16]={0},request[48];size_t n4=0,n6=0;
+    if(xqc_h3_ext_connectip_build_address_request(request,sizeof(request),&n4,1,4,zero,32)!=XQC_OK ||
+       xqc_h3_ext_connectip_build_address_request(request+n4,sizeof(request)-n4,&n6,2,6,zero,128)!=XQC_OK ||
+       xqc_h3_ext_capsule_encode(p->masque_request,sizeof(p->masque_request),&p->masque_request_len,XQC_H3_CAPSULE_ADDRESS_REQUEST,request,n4+n6)!=XQC_OK)goto fail;
+    int64_t id=mq_open(p,0);if(id<0)goto fail;
+    p->h3_auth_id=id;find_stream(p,id)->h3=1;
+    nghttp3_nv fields[]={
+        h3_nv(":method","CONNECT",0),h3_nv(":scheme","https",0),
+        h3_nv(":authority",authority,0),h3_nv(":path",path,0),
+        h3_nv(":protocol","connect-ip",0),h3_nv("capsule-protocol","?1",0),
+        h3_nv("authorization",authorization?authorization:"",NGHTTP3_NV_FLAG_NEVER_INDEX)
+    };
+    size_t count=sizeof(fields)/sizeof(fields[0]);if(!authorization||!*authorization)count--;
+    nghttp3_data_reader dr={.read_data=masque_body};
+    if(nghttp3_conn_submit_request(p->h3,id,fields,count,&dr,NULL)!=0)goto fail;
+    return id;
+fail:
+    p->failed=1;return -1;
+}
+int mq_masque_status(mq_engine *p){
+    return !p||p->failed||p->h3_mode!=2?-1:p->h3_done;
 }

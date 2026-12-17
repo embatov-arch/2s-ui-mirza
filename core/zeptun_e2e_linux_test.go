@@ -69,7 +69,7 @@ func TestZeptunNetworkClient(t *testing.T){
   for _,n:=range []int{1200,8500}{
    payload:=bytes.Repeat([]byte{byte(n)},n)
    if _,e=udp.Write(payload);e!=nil{t.Fatal(e)}
-   dst:=make([]byte,65535);got,e:=udp.Read(dst);if e!=nil{t.Fatal(e)}
+   dst:=make([]byte,65535);got,e:=udp.Read(dst);if e!=nil{t.Fatalf("UDP %d bytes: %v",n,e)}
    if !bytes.Equal(payload,dst[:got]){t.Fatalf("UDP mismatch %d/%d",got,n)}
   }
  })}
