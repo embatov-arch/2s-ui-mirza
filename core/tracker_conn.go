@@ -3,9 +3,11 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -649,6 +651,8 @@ func (w *wrappedConn) Upstream() any {
 	return w.Conn
 }
 
+var traceUDPTracker=os.Getenv("MIRZA_UDP_TRACE")=="1"
+
 type wrappedPacketConn struct {
 	network.PacketConn
 	tracker     *ConnTracker
@@ -663,7 +667,9 @@ func (w *wrappedPacketConn) doUntrack() {
 }
 
 func (w *wrappedPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
+	capacity:=buffer.FreeLen()
 	dest, err := w.PacketConn.ReadPacket(buffer)
+	if traceUDPTracker {fmt.Fprintf(os.Stderr,"UDP_TRACE tracker.read role=%s upstream=%T len=%d cap=%d err=%v\n",os.Getenv("MIRZA_ZEPTUN_ROLE"),w.PacketConn,buffer.Len(),capacity,err)}
 	if err == nil {
 		w.info.up.Add(int64(buffer.Len()))
 		w.tracker.touch(w.info)
@@ -677,6 +683,7 @@ func (w *wrappedPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksa
 func (w *wrappedPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
 	// Measured before the write: a successful WritePacket releases the buffer.
 	n := buffer.Len()
+	if traceUDPTracker {fmt.Fprintf(os.Stderr,"UDP_TRACE tracker.write role=%s upstream=%T len=%d\n",os.Getenv("MIRZA_ZEPTUN_ROLE"),w.PacketConn,n)}
 	err := w.PacketConn.WritePacket(buffer, destination)
 	if err == nil {
 		w.info.down.Add(int64(n))

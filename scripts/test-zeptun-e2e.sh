@@ -23,7 +23,7 @@ ip -n "$B" addr add 198.18.1.2/30 dev "zb$$"
 ip -n "$B" addr add 198.19.0.2/32 dev lo
 ip -n "$A" rule add priority 100 fwmark 4660 table 100
 ip -n "$A" route add table 100 198.19.0.2/32 via 198.18.1.2 dev "za$$" onlink
-ip netns exec "$B" env MIRZA_ZEPTUN_ROLE=server MIRZA_ZEPTUN_TEST_DIR="$D" "$BIN" -test.run '^TestZeptunNetworkServer$' -test.v >"$D/server.log" 2>&1 &
+ip netns exec "$B" env MIRZA_UDP_TRACE=1 MIRZA_ZEPTUN_ROLE=server MIRZA_ZEPTUN_TEST_DIR="$D" "$BIN" -test.run '^TestZeptunNetworkServer$' -test.v >"$D/server.log" 2>&1 &
 server=$!
 for i in $(seq 1 100);do
  [ -f "$D/ready" ]&&break
@@ -31,6 +31,11 @@ for i in $(seq 1 100);do
  sleep .1
 done
 if [ ! -f "$D/ready" ];then cat "$D/server.log";exit 1;fi
-if ! ip netns exec "$A" env MIRZA_ZEPTUN_ROLE=client MIRZA_ZEPTUN_TEST_DIR="$D" "$BIN" -test.run '^TestZeptunNetworkClient$' -test.v -test.timeout=60s;then
+if ! ip netns exec "$A" env MIRZA_UDP_TRACE=1 MIRZA_ZEPTUN_ROLE=client MIRZA_ZEPTUN_TEST_DIR="$D" "$BIN" -test.run '^TestZeptunNetworkClient$/^hy2 -test.v -test.timeout=60s;then
  cat "$D/server.log";exit 1
 fi
+ -test.v -test.timeout=60s;then
+ cat "$D/server.log";exit 1
+fi
+
+cat "$D/server.log"

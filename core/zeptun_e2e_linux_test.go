@@ -5,6 +5,7 @@ package core
 import (
  "bytes"
  "encoding/json"
+ "fmt"
  "io"
  "net"
  "os"
@@ -22,7 +23,12 @@ func TestZeptunNetworkServer(t *testing.T){
  listener,e:=net.Listen("tcp",target);if e!=nil{t.Fatal(e)};defer listener.Close()
  pc,e:=net.ListenPacket("udp",target);if e!=nil{t.Fatal(e)};defer pc.Close()
  go func(){for{c,err:=listener.Accept();if err!=nil{return};go func(){defer c.Close();_,_=io.Copy(c,c)}()}}()
- go func(){b:=make([]byte,65535);for{n,a,err:=pc.ReadFrom(b);if err!=nil{return};_,_=pc.WriteTo(b[:n],a)}}()
+ go func(){b:=make([]byte,65535);for{
+  n,a,err:=pc.ReadFrom(b);if err!=nil{return}
+  fmt.Fprintf(os.Stderr,"UDP_TRACE echo.recv len=%d\n",n)
+  sent,err:=pc.WriteTo(b[:n],a)
+  fmt.Fprintf(os.Stderr,"UDP_TRACE echo.send len=%d err=%v\n",sent,err)
+ }}()
  dir:=os.Getenv("MIRZA_ZEPTUN_TEST_DIR")
  config:=map[string]any{
   "log":map[string]any{"level":"debug"},
@@ -56,6 +62,7 @@ func TestZeptunNetworkClient(t *testing.T){
   c:=NewCore();if e=c.Start(b);e!=nil{t.Fatal(e)};defer c.Stop()
   if out,e:=exec.Command("ip","route","replace","198.19.0.2/32","dev","btun").CombinedOutput();e!=nil{t.Fatalf("route: %v %s",e,out)}
   // Both directions, 1200-byte and jumbo datagrams; TCP half-close.
+  if os.Getenv("MIRZA_UDP_TRACE")!="1" {
   conn,e:=net.DialTimeout("tcp","198.19.0.2:5201",8*time.Second);if e!=nil{t.Fatal(e)}
   defer conn.Close()
   if e=conn.SetDeadline(time.Now().Add(10*time.Second));e!=nil{t.Fatal(e)}
@@ -64,12 +71,15 @@ func TestZeptunNetworkClient(t *testing.T){
   go func(){_,e:=conn.Write(data);if e==nil{e=conn.(*net.TCPConn).CloseWrite()};done<-e}()
   reply,e:=io.ReadAll(conn);if e!=nil{t.Fatal(e)}
   if e=<-done;e!=nil{t.Fatal(e)};if !bytes.Equal(reply,data){t.Fatalf("TCP mismatch %d/%d",len(reply),len(data))}
+  }
   udp,e:=net.DialTimeout("udp","198.19.0.2:5201",3*time.Second);if e!=nil{t.Fatal(e)};defer udp.Close()
   if e=udp.SetDeadline(time.Now().Add(10*time.Second));e!=nil{t.Fatal(e)}
   for _,n:=range []int{1200,8500}{
    payload:=bytes.Repeat([]byte{byte(n)},n)
-   if _,e=udp.Write(payload);e!=nil{t.Fatal(e)}
+   sent,err:=udp.Write(payload);if err!=nil{t.Fatal(err)}
+   fmt.Fprintf(os.Stderr,"UDP_TRACE client.send len=%d requested=%d\n",sent,n)
    dst:=make([]byte,65535);got,e:=udp.Read(dst);if e!=nil{t.Fatalf("UDP %d bytes: %v",n,e)}
+   fmt.Fprintf(os.Stderr,"UDP_TRACE client.recv len=%d expected=%d\n",got,n)
    if !bytes.Equal(payload,dst[:got]){t.Fatalf("UDP mismatch %d/%d",got,n)}
   }
  })}

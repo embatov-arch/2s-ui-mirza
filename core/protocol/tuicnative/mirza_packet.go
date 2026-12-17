@@ -7,7 +7,9 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -16,6 +18,8 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	mq "github.com/shenaba/2s-ui/core/transport/ngtcp2"
 )
+
+var traceUDPPacket=os.Getenv("MIRZA_UDP_TRACE")=="1"
 
 // A protocol-required association queue, allocated on demand. No fixed 64
 // packet channel. Native slab + demux share the existing datagram budget.
@@ -98,6 +102,7 @@ func (p *mirzaPacketConn) notify() {
 	}
 }
 func (p *mirzaPacketConn) enqueue(m *mirzaPacket) {
+	if traceUDPPacket {fmt.Fprintf(os.Stderr,"UDP_TRACE native.reassembled len=%d parts=%d\n",m.size,len(m.parts))}
 	if p.last != nil {
 		p.last.next = m
 	} else {
@@ -262,6 +267,7 @@ func (p *mirzaPacketConn) takePacket() (*mirzaPacket,error) {
 func (p *mirzaPacketConn) ReadFrom(b []byte) (int,net.Addr,error) {
 	m,e:=p.takePacket();if e!=nil{return 0,nil,e}
 	defer p.s.freeUDP(m.charge)
+	if traceUDPPacket {fmt.Fprintf(os.Stderr,"UDP_TRACE native.readfrom len=%d cap=%d\n",m.size,len(b))}
 	if len(b)<m.size{return 0,nil,N.ErrPacketTooBig}
 	n:=0;for _,part:=range m.parts{n+=copy(b[n:],part)}
 	if m.addr.IsDomain(){return n,m.addr,nil}
@@ -270,6 +276,7 @@ func (p *mirzaPacketConn) ReadFrom(b []byte) (int,net.Addr,error) {
 func (p *mirzaPacketConn) ReadPacket(b *buf.Buffer)(M.Socksaddr,error){
 	m,e:=p.takePacket();if e!=nil{return M.Socksaddr{},e}
 	defer p.s.freeUDP(m.charge)
+	if traceUDPPacket {fmt.Fprintf(os.Stderr,"UDP_TRACE native.readpacket len=%d cap=%d\n",m.size,b.FreeLen())}
 	if b.FreeLen()<m.size{return M.Socksaddr{},N.ErrPacketTooBig}
 	for _,part:=range m.parts{n,e:=b.Write(part);if e!=nil{return M.Socksaddr{},e};if n!=len(part){return M.Socksaddr{},N.ErrPacketTooBig}}
 	return m.addr,nil
@@ -279,6 +286,7 @@ func (p *mirzaPacketConn) WaitReadPacket()(*buf.Buffer,M.Socksaddr,error){
 	m,e:=p.takePacket();if e!=nil{return nil,M.Socksaddr{},e}
 	defer p.s.freeUDP(m.charge)
 	b:=p.readWaitOptions.NewBufferSize(m.size)
+	if traceUDPPacket {fmt.Fprintf(os.Stderr,"UDP_TRACE native.waitread len=%d cap=%d\n",m.size,b.FreeLen())}
 	if b.FreeLen()<m.size{b.Release();return nil,M.Socksaddr{},N.ErrPacketTooBig}
 	for _,part:=range m.parts{n,e:=b.Write(part);if e!=nil{b.Release();return nil,M.Socksaddr{},e};if n!=len(part){b.Release();return nil,M.Socksaddr{},N.ErrPacketTooBig}}
 	p.readWaitOptions.PostReturn(b)
@@ -294,6 +302,7 @@ var _ N.NetPacketConn=(*mirzaPacketConn)(nil)
 var _ N.PacketReadWaiter=(*mirzaPacketConn)(nil)
 
 func (p *mirzaPacketConn) WriteTo(data []byte, addr net.Addr) (int, error) {
+	if traceUDPPacket {fmt.Fprintf(os.Stderr,"UDP_TRACE native.send len=%d\n",len(data))}
 	p.wmu.Lock()
 	defer p.wmu.Unlock()
 	ctx, done := p.wd.begin(p.ctx)

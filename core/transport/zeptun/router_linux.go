@@ -4,6 +4,7 @@ package zeptun
 
 import (
  "context"
+ "fmt"
  "io"
  "net"
  "os"
@@ -234,6 +235,8 @@ func(s *streamEndpoint) finish(err error){
  s.cond.Broadcast()
 }
 
+var traceUDPBridge=os.Getenv("MIRZA_UDP_TRACE")=="1"
+
 type packetGroup struct{data []byte;segment int}
 type packetQueue struct{groups []packetGroup;size int}
 func(q *packetQueue) push(p *RouterProvider,data []byte,segment int)bool{
@@ -259,6 +262,7 @@ func(p *RouterProvider) OpenUDP(t Token,f Flow,_ []byte,_ uint16)Verdict{
  return Proxy
 }
 func(p *RouterProvider) SendUDP(t Token,b []byte,segment uint16)bool{
+ if traceUDPBridge {fmt.Fprintf(os.Stderr,"UDP_TRACE zeptun.send len=%d segment=%d\n",len(b),segment)}
  p.mu.Lock();defer p.mu.Unlock()
  s:=p.packets[t];if s==nil||s.nativeClosed||s.routerClosed||p.stopped{return false}
  if !s.input.push(p,b,int(segment)){return false}
@@ -280,6 +284,7 @@ func(p *RouterProvider) ReceiveUDP(w uint16,b []byte)(Datagram,bool){
   if len(s.output.groups)>0{s.ready=true;p.readyUDP[w]=append(p.readyUDP[w],t)}
   s.cond.Broadcast()
   if !ok||len(data)>len(b){continue}
+  if traceUDPBridge {fmt.Fprintf(os.Stderr,"UDP_TRACE zeptun.recv len=%d cap=%d\n",len(data),len(b))}
   copy(b,data);return Datagram{Flow:s.flow,Token:t,Size:len(data)},true
  }
  return Datagram{},false
@@ -300,10 +305,11 @@ func(s *packetEndpoint) ReadPacket(b *buf.Buffer)(M.Socksaddr,error){
 func(s *packetEndpoint) InitializeReadWaiter(o N.ReadWaitOptions)bool{s.readOptions=o;return false}
 func(s *packetEndpoint) WaitReadPacket()(*buf.Buffer,M.Socksaddr,error){
  data,e:=s.next();if e!=nil{return nil,M.Socksaddr{},e}
- b:=s.readOptions.NewBufferSize(len(data));_,e=b.Write(data);if e!=nil{b.Release();return nil,M.Socksaddr{},e}
+ b:=s.readOptions.NewBufferSize(len(data));if traceUDPBridge {fmt.Fprintf(os.Stderr,"UDP_TRACE zeptun.waitread len=%d cap=%d\n",len(data),b.FreeLen())};_,e=b.Write(data);if e!=nil{b.Release();return nil,M.Socksaddr{},e}
  s.readOptions.PostReturn(b);return b,M.SocksaddrFromNetIP(s.flow.Destination),nil
 }
 func(s *packetEndpoint) WritePacket(b *buf.Buffer,_ M.Socksaddr)error{
+ if traceUDPBridge {fmt.Fprintf(os.Stderr,"UDP_TRACE zeptun.write len=%d\n",b.Len())}
  defer b.Release()
  p:=s.p;p.mu.Lock();defer p.mu.Unlock()
  if s.nativeClosed||s.routerClosed||p.stopped{return net.ErrClosed}
