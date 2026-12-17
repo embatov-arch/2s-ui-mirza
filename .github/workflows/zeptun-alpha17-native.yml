@@ -48,3 +48,22 @@ jobs:
           go list -mod=mod -m -json github.com/sagernet/sing-box github.com/sagernet/sing-tun
           test "$(go list -mod=mod -m -f '{{.Replace.Version}}' github.com/sagernet/sing-box)" = v1.15.0-alpha.17
           test "$(go list -mod=mod -m -f '{{.Replace.Version}}' github.com/sagernet/sing-tun)" = v0.9.7-0.20261206005929-95b95fdbf4fc
+  router:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Fetch and patch exact alpha.17
+        run: |
+          git clone --no-checkout https://github.com/SagerNet/sing-box.git "$RUNNER_TEMP/sing-box"
+          git -C "$RUNNER_TEMP/sing-box" checkout --detach fcb5e9cd7eff1c0db45843c2e446783df2f7683e
+          bash scripts/prepare-alpha17-router.sh "$RUNNER_TEMP/sing-box"
+      - name: Native handoff unit tests
+        working-directory: ${{ runner.temp }}/sing-box
+        run: go test -mod=mod -ldflags=-checklinkname=0 ./route -run '^TestNativeHandoff' -count=1
