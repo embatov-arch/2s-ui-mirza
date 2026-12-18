@@ -71,7 +71,7 @@ struct mq_engine {
     int h3_status,h3_udp,h3_done;
     int server,server_auth_pending,server_method,server_path,server_authority,server_bad;
     int server_auth_seen,server_rx_seen;
-    uint64_t server_client_rx,server_max_streams;
+    uint64_t server_client_rx,server_max_streams,server_brutal_rate;
     char server_auth[1025];
     ngtcp2_cid server_initial_dcid;
     mq_server_slot *server_slot;
@@ -85,6 +85,8 @@ struct mq_engine {
     int fd,prev_fd,failed;
     uint8_t alpn[256];
     struct sockaddr_storage local,remote;
+    struct sockaddr_storage server_tx_peer;
+    socklen_t server_tx_peer_len;
     ngtcp2_path path;
     mq_stream *streams,*cursor;
     size_t stream_count;
@@ -767,6 +769,14 @@ static int build_packet(mq_engine *p) {
     if(n<0)return (int)n;
     if(n>0 && (!segment || segment>MQ_PACKET || (size_t)n>sizeof(p->packet)))
         return NGTCP2_ERR_CALLBACK_FAILURE;
+    if(n>0&&p->server){
+        /* Use the path selected by QUIC, including validation packets.
+         * Never route application traffic merely by the last received UDP source. */
+        if(!ps.path.remote.addr||!ps.path.remote.addrlen||ps.path.remote.addrlen>sizeof(p->server_tx_peer))return NGTCP2_ERR_CALLBACK_FAILURE;
+        memset(&p->server_tx_peer,0,sizeof(p->server_tx_peer));
+        memcpy(&p->server_tx_peer,ps.path.remote.addr,ps.path.remote.addrlen);
+        p->server_tx_peer_len=ps.path.remote.addrlen;
+    }
     size_t total=(size_t)n;
     if(mq_obfs_group(p,&total,&segment)!=0)return NGTCP2_ERR_CALLBACK_FAILURE;
     p->pending_packet=total;

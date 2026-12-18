@@ -1,6 +1,6 @@
 /* One native UDP listener for multiple QUIC sessions. CID dispatch is
  * hash-based, including CID rotation; no per-client socket or Go UDP relay.
- * Initially supports plain QUIC and fixed peer paths. */
+ * Handles native Salamander/Gecko before CID dispatch and validated rebinding. */
 typedef struct mq_cid_entry {
     struct mq_cid_entry *bucket_next,*slot_next;
     mq_server_slot *slot;
@@ -13,6 +13,16 @@ struct mq_server_slot {
     mq_cid_entry *cids;
     uint64_t id;
 };
+/* A short-lived, fixed-capacity pre-CID Gecko cache. Handshake fragment
+ * message IDs are only unique for a peer; never mix different peers.
+ * 256 entries * 4 * 12000 bytes is the worst-case retained payload memory. */
+#define MQ_GK_PEERS 256
+typedef struct mq_gk_peer {
+    struct mq_server_addr local,peer;
+    uint64_t touched;
+    int used;
+    struct hy2_gecko gecko;
+} mq_gk_peer;
 struct mq_server_listener {
     int fd,want_write,immediate;
     size_t max_sessions,count,budget,buckets;
@@ -21,6 +31,10 @@ struct mq_server_listener {
     mq_server_slot *first;
     mq_cid_entry **map;
     struct mq_server_addr local;
+    int obfs,gecko;
+    unsigned gecko_min,gecko_max;
+    struct hy2_salamander sm;
+    mq_gk_peer *gecko_peers;
 };
 static size_t mq_cid_hash(mq_server_listener *l,const uint8_t *data,size_t len){
     uint64_t h=UINT64_C(14695981039346656037);
@@ -86,10 +100,55 @@ mq_server_listener *mq_server_listener_new(int fd,const char *cert,const char *k
     return l;
 fail:mq_server_listener_free(l);return NULL;
 }
+int mq_server_listener_obfs(mq_server_listener *l,const char *password,int gecko,unsigned minp,unsigned maxp){
+    if(!l||l->count||l->next_id||l->obfs||!password||!*password||strlen(password)>HY2_OBFS_PASS_MAX)return -1;
+    if(gecko){
+        struct hy2_gecko cfg;
+        if(hy2_gecko_init(&cfg,password,minp,maxp)!=0)return -1;
+        l->gecko_peers=calloc(MQ_GK_PEERS,sizeof(*l->gecko_peers));
+        if(!l->gecko_peers){OPENSSL_cleanse(&cfg,sizeof(cfg));return -1;}
+        l->gecko_min=cfg.minp;l->gecko_max=cfg.maxp;
+        OPENSSL_cleanse(&cfg,sizeof(cfg));
+        l->gecko=1;
+    }
+    hy2_salamander_init(&l->sm,password);l->obfs=1;
+    return 0;
+}
+static int mq_same_addr(const struct mq_server_addr *a,const struct mq_server_addr *b){
+    return a->family==b->family&&a->port==b->port&&a->scope==b->scope&&!memcmp(a->ip,b->ip,a->family==4?4:16);
+}
+static size_t mq_listener_decode(mq_server_listener *l,const struct mq_server_addr *local,const struct mq_server_addr *peer,const uint8_t *wire,size_t len,uint8_t *out){
+    if(!l->obfs){return 0;}
+    /* The decoder writes at most 12000 bytes. Only long Gecko packets need
+     * pre-session state, so normal data bypasses the fragment cache. */
+    if(len>(l->gecko?2200+HY2_SALT:MQ_PACKET+HY2_SALT))return 0;
+    size_t n=hy2_salamander_rx(&l->sm,out,wire,len);
+    if(!n||!l->gecko||!(out[0]&0x80))return n;
+    uint64_t now=mq_now()/1000000;
+    size_t idx=0;uint64_t oldest=UINT64_MAX;
+    for(size_t i=0;i<MQ_GK_PEERS;i++){
+        mq_gk_peer *p=&l->gecko_peers[i];
+        if(p->used&&now-p->touched>5000){hy2_gecko_free(&p->gecko);p->used=0;}
+        if(p->used&&mq_same_addr(local,&p->local)&&mq_same_addr(peer,&p->peer)){
+            p->touched=now;return hy2_gecko_rx_decoded(&p->gecko,out,n);
+        }
+        uint64_t stamp=p->used?p->touched:0;
+        if(stamp<oldest){oldest=stamp;idx=i;}
+    }
+    mq_gk_peer *p=&l->gecko_peers[idx];
+    if(p->used)hy2_gecko_free(&p->gecko);
+    memset(p,0,sizeof(*p));p->local=*local;p->peer=*peer;p->used=1;p->touched=now;
+    p->gecko.sm=l->sm;p->gecko.minp=l->gecko_min;p->gecko.maxp=l->gecko_max;
+    return hy2_gecko_rx_decoded(&p->gecko,out,n);
+}
 void mq_server_listener_free(mq_server_listener *l){
     if(!l)return;
     while(l->first){mq_server_slot *s=l->first;l->first=s->next;mq_server_slot_free(s);}
-    mq_server_tls_free(l->tls);free(l->map);free(l);
+    if(l->gecko_peers){
+        for(size_t i=0;i<MQ_GK_PEERS;i++)hy2_gecko_free(&l->gecko_peers[i].gecko);
+        OPENSSL_cleanse(l->gecko_peers,MQ_GK_PEERS*sizeof(*l->gecko_peers));free(l->gecko_peers);
+    }
+    OPENSSL_cleanse(&l->sm,sizeof(l->sm));mq_server_tls_free(l->tls);free(l->map);free(l);
 }
 mq_server_slot *mq_server_listener_first(mq_server_listener *l){return l?l->first:NULL;}
 mq_server_slot *mq_server_listener_next(mq_server_slot *s){return s?s->next:NULL;}
@@ -109,6 +168,7 @@ static int mq_listener_ingest(mq_server_listener *l,const struct mq_server_addr 
     if(l->count>=l->max_sessions||l->next_id==UINT64_MAX)return 0;
     mq_engine *p=mq_server_accept(l->tls,local,peer,data,len,l->budget);
     if(!p)return 0;
+    if(l->obfs){p->salamander=1;p->sm=l->sm;if(l->gecko){p->gecko=1;p->gk.sm=l->sm;p->gk.minp=l->gecko_min;p->gk.maxp=l->gecko_max;}}
     mq_server_slot *s=calloc(1,sizeof(*s));if(!s){mq_free(p);return 0;}
     s->owner=l;s->engine=p;s->id=++l->next_id;p->server_slot=s;
     if(mq_server_cid_add(s,&p->server_initial_dcid)!=0)goto fail;
@@ -120,9 +180,14 @@ static int mq_listener_ingest(mq_server_listener *l,const struct mq_server_addr 
 fail:mq_server_slot_free(s);return 0;
 }
 static int mq_listener_send(mq_server_listener *l,mq_engine *p){
+    if(!p->server_tx_peer_len)return -1;
     struct iovec iov={.iov_base=p->packet,.iov_len=p->pending_packet};
+    if(p->gecko_count){
+        mq_gecko_frame *frame=&p->gecko_frames[p->gecko_sent];
+        iov.iov_base=frame->data;iov.iov_len=frame->len;
+    }
     union {struct cmsghdr align;unsigned char data[CMSG_SPACE(sizeof(struct in6_pktinfo))];} ctrl={0};
-    struct msghdr m={.msg_name=&p->remote,.msg_namelen=p->path.remote.addrlen,.msg_iov=&iov,.msg_iovlen=1};
+    struct msghdr m={.msg_name=&p->server_tx_peer,.msg_namelen=p->server_tx_peer_len,.msg_iov=&iov,.msg_iovlen=1};
     if(p->local.ss_family==AF_INET){
         m.msg_control=ctrl.data;m.msg_controllen=CMSG_SPACE(sizeof(struct in_pktinfo));
         struct cmsghdr *c=CMSG_FIRSTHDR(&m);c->cmsg_level=IPPROTO_IP;c->cmsg_type=IP_PKTINFO;c->cmsg_len=CMSG_LEN(sizeof(struct in_pktinfo));
@@ -142,8 +207,13 @@ static int mq_listener_send(mq_server_listener *l,mq_engine *p){
     }
     ssize_t n=sendmsg(l->fd,&m,MSG_DONTWAIT);
     if(n<0&&would_block()){l->want_write=1;return 0;}
-    if(n<0||(size_t)n!=p->pending_packet)return -1;
-    p->pending_packet=p->pending_offset=p->segment=0;p->tx_packets++;
+    if(n<0||(size_t)n!=iov.iov_len)return -1;
+    p->tx_packets++;
+    if(p->gecko_count){
+        if(++p->gecko_sent<p->gecko_count)return 1;
+        free(p->gecko_frames);p->gecko_frames=NULL;p->gecko_count=p->gecko_sent=p->gecko_cap=0;
+    }
+    p->pending_packet=p->pending_offset=p->segment=0;
     ngtcp2_conn_update_pkt_tx_time(p->conn,mq_now());return 1;
 }
 int mq_server_listener_step(mq_server_listener *l){
@@ -173,7 +243,12 @@ int mq_server_listener_step(mq_server_listener *l){
                 int v;memcpy(&v,CMSG_DATA(c),sizeof(v));if(v>0&&v<=n)seg=(size_t)v;
             }
         }
-        for(size_t off=0;off<(size_t)n;off+=seg){size_t len=(size_t)n-off;if(len>seg)len=seg;work+=mq_listener_ingest(l,&la,&pa,data+off,len);}
+        for(size_t off=0;off<(size_t)n;off+=seg){
+            size_t len=(size_t)n-off;if(len>seg)len=seg;
+            const uint8_t *packet=data+off;uint8_t decoded[12000];
+            if(l->obfs){len=mq_listener_decode(l,&la,&pa,packet,len,decoded);if(!len)continue;packet=decoded;}
+            work+=mq_listener_ingest(l,&la,&pa,packet,len);
+        }
         if(i==63)l->immediate=1;
     }
     mq_server_slot **link=&l->first;

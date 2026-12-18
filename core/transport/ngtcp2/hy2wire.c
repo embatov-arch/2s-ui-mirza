@@ -440,6 +440,10 @@ size_t hy2_gecko_rx(void *user, uint8_t *dst, const uint8_t *src, size_t n) {
     uint8_t *buf=dst;
     if (n > 2200 + HY2_SALT) return 0;
     size_t m = hy2_salamander_rx(&g->sm, buf, src, n);
+    return hy2_gecko_rx_decoded(g,dst,m);
+}
+size_t hy2_gecko_rx_decoded(struct hy2_gecko *g,uint8_t *dst,size_t m){
+    uint8_t *buf=dst;
     if (!m) return 0;
     if (!(buf[0] & 0x80)) { return m; }        /* обычный пакет */
     if (m < GK_HDR) return 0;

@@ -13,6 +13,7 @@ typedef struct mq_server_slot mq_server_slot;
 /* Borrow fd; caller owns its lifetime. Session pointers are valid only until
  * next Step, and all calls are serialized by the listener's owner. */
 mq_server_listener *mq_server_listener_new(int fd,const char *cert,const char *key,size_t max_sessions,size_t session_budget);
+int mq_server_listener_obfs(mq_server_listener *,const char *password,int gecko,unsigned minp,unsigned maxp);
 void mq_server_listener_free(mq_server_listener *);
 int mq_server_listener_step(mq_server_listener *);
 int mq_server_listener_wait(mq_server_listener *,int *want_write);
@@ -33,6 +34,7 @@ int mq_server_packet(mq_engine *,uint8_t *,size_t);
 /* Auth decision is supplied by the existing panel user registry; no default
  * credentials. Password is cleared when the owner sends its decision. */
 int mq_server_auth_request(mq_engine *,char *,size_t);
+uint64_t mq_server_brutal_rate(mq_engine *);
 int mq_server_auth_reply(mq_engine *,int allow,int udp,uint64_t tx_bps,uint64_t rx_bps,int ignore_client);
 int64_t mq_server_next_stream(mq_engine *);
 int mq_server_tcp_request(mq_engine *,int64_t,struct hy2_tcp_request_stream *,struct hy2_tcp_req *);

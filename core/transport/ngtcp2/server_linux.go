@@ -30,6 +30,14 @@ func NewServerListener(file *os.File,cert,key string,maxSessions,sessionBudget i
  if raw==nil{file.Close();return nil,errors.New("native QUIC listener initialization failed")}
  return &ServerListener{raw,file},nil
 }
+// ConfigureObfs must be called before the first Step. Both modes use the
+// existing native Steer codec, not a second socket or a Go packet wrapper.
+func(l *ServerListener) ConfigureObfs(password string,gecko bool,minp,maxp int)error{
+ if l.raw==nil||password==""||strings.IndexByte(password,0)>=0||minp<0||maxp<0||minp>2048||maxp>2048{return errors.New("invalid native server obfuscation")}
+ p:=C.CString(password);defer C.free(unsafe.Pointer(p));var mode C.int;if gecko{mode=1}
+ if C.mq_server_listener_obfs(l.raw,p,mode,C.uint(minp),C.uint(maxp))!=0{return errors.New("native server obfuscation initialization failed")}
+ return nil
+}
 func(l *ServerListener) Close(){
  if l.raw!=nil{C.mq_server_listener_free(l.raw);l.raw=nil;_ = l.file.Close()}
 }
@@ -52,6 +60,7 @@ func(l *ServerListener) Visit(fn func(ServerSession)error)error{
 type ServerSession struct{slot *C.mq_server_slot;raw *C.mq_engine}
 func(s ServerSession) ID()uint64{return uint64(C.mq_server_slot_id(s.slot))}
 func(s ServerSession) Drop(){C.mq_server_slot_drop(s.slot)}
+func(s ServerSession) BrutalRate()uint64{return uint64(C.mq_server_brutal_rate(s.raw))}
 func(s ServerSession) AuthRequest()(password string,pending bool,err error){
  var b [1025]C.char
  switch C.mq_server_auth_request(s.raw,&b[0],C.size_t(len(b))){

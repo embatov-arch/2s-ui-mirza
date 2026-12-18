@@ -1,9 +1,9 @@
 /* Native QUIC server session on the common engine.
  * UDP socket ownership and CID dispatch belong to one external listener.
  * No sing-quic, extra per-peer UDP socket, or alternative QUIC scheduler.
- * Initial profile: plain Hysteria2, static TLS files, fixed path.
- * Port migration, obfuscation, live certificate reload and panel routing
- * are separate listener/adapter responsibilities. */
+ * Listener supplies obfuscation and CID dispatch; ngtcp2 validates changed
+ * peer paths. Static TLS files; live certificate reload and panel routing
+ * remain adapter responsibilities. */
 #define MQ_SERVER_CID_LEN 12
 struct mq_server_tls {SSL_CTX *ctx;};
 
@@ -104,10 +104,13 @@ int mq_server_matches(mq_engine *p,const uint8_t *packet,size_t len){
 int mq_server_input(mq_engine *p,const struct mq_server_addr *peer,const uint8_t *packet,size_t len){
     if(!p||!p->server||p->failed||!packet||!len)return -1;
     struct sockaddr_storage remote;socklen_t rl=mq_server_sockaddr(&remote,peer);
-    /* Fixed-path profile: do not accidentally send to an unvalidated address. */
-    if(!rl||rl!=p->path.remote.addrlen||memcmp(&p->remote,&remote,rl))return 0;
+    if(!rl||remote.ss_family!=p->remote.ss_family)return 0;
+    /* A client can rebind its source port while hopping server ports.
+     * ngtcp2 authenticates the packet and validates the new path itself. */
+    ngtcp2_path path=p->path;
+    path.remote.addr=(struct sockaddr*)&remote;path.remote.addrlen=rl;
     ngtcp2_pkt_info pi={0};
-    int rv=ngtcp2_conn_read_pkt(p->conn,&p->path,&pi,packet,len,mq_now());
+    int rv=ngtcp2_conn_read_pkt(p->conn,&path,&pi,packet,len,mq_now());
     if(rv==NGTCP2_ERR_DISCARD_PKT)return 0;
     if(rv){p->failed=1;return -1;}
     p->rx_packets++;return 1;
@@ -144,18 +147,25 @@ int mq_server_auth_request(mq_engine *p,char *out,size_t cap){
 int mq_server_auth_reply(mq_engine *p,int allow,int udp,uint64_t tx,uint64_t rx,int ignore_client){
     if(!p||!p->server||p->failed||!p->server_auth_pending||p->h3_done||!p->h3_bound)return -1;
     if(p->server_bad||!p->server_method||!p->server_authority||!p->server_path||!p->server_auth_seen)allow=0;
-    char rate[32];if(ignore_client)strcpy(rate,"auto");else snprintf(rate,sizeof(rate),"%llu",(unsigned long long)rx);
+    /* Match upstream: ignore_client with no configured receive bandwidth
+     * is the auto/BBR mode. With configured RX, a client advertising zero
+     * cannot bypass the configured bandwidth policy. */
+    int auto_cc=ignore_client&&!rx;
+    if(ignore_client&&rx&&!p->server_client_rx)allow=0;
+    char rate[32];if(auto_cc)strcpy(rate,"auto");else snprintf(rate,sizeof(rate),"%llu",(unsigned long long)rx);
     nghttp3_nv fields[]={h3_nv(":status",allow?"233":"404",0),h3_nv("content-length","0",0),
         h3_nv("hysteria-udp",udp?"true":"false",0),h3_nv("hysteria-cc-rx",rate,0)};
     if(nghttp3_conn_submit_response(p->h3,p->h3_auth_id,fields,allow?4:2,NULL)!=0){p->failed=1;return -1;}
     if(allow){
-        uint64_t rate_tx=ignore_client?0:p->server_client_rx;
+        uint64_t rate_tx=auto_cc?0:p->server_client_rx;
         if(rate_tx&&tx&&tx<rate_tx)rate_tx=tx;
         if(ngtcp2_conn_set_cc_brutal(p->conn,rate_tx,mq_now())!=0){p->failed=1;return -1;}
+        p->server_brutal_rate=rate_tx;
     }
     p->h3_udp=allow&&udp;p->h3_done=allow?1:-1;p->server_auth_pending=0;
     OPENSSL_cleanse(p->server_auth,sizeof(p->server_auth));return 0;
 }
+uint64_t mq_server_brutal_rate(mq_engine *p){return p&&p->server?p->server_brutal_rate:0;}
 int64_t mq_server_next_stream(mq_engine *p){
     if(!p||!p->server||p->failed)return -1;
     if(p->h3_done!=1)return -2;

@@ -161,6 +161,8 @@ void hy2_gecko_free(struct hy2_gecko *g);
 int hy2_gecko_tx(void *user, const uint8_t *src, size_t n,
                  void (*out)(void *ctx, const uint8_t *d, size_t n), void *ctx);
 size_t hy2_gecko_rx(void *user, uint8_t *dst, const uint8_t *src, size_t n);
+/* Process already Salamander-decoded bytes in dst (capacity 12000). */
+size_t hy2_gecko_rx_decoded(struct hy2_gecko *g,uint8_t *dst,size_t m);
 
 
 #endif
