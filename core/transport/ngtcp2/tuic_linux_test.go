@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"github.com/shenaba/2s-ui/core/transport/internal/quictest"
 	"net"
 	"testing"
 	"time"
@@ -16,7 +17,7 @@ import (
 
 // Independently decode the TUIC wire format at the receiving QUIC endpoint.
 func TestTUICDatagramWire(t *testing.T) {
-	ca, cert := interopCertificate(t)
+	ca, cert := quictest.Certificate(t)
 	l, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{"h3"}}, &quic.Config{EnableDatagrams: true})
 	if err != nil {
 		t.Fatal(err)

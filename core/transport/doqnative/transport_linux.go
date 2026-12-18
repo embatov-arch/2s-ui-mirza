@@ -7,6 +7,7 @@ package doqnative
 
 import (
  "context"
+ "encoding/binary"
  "errors"
  "io"
  "net"
@@ -100,7 +101,18 @@ func exchange(ctx context.Context,c *mq.EventConn,msg *mDNS.Msg)(*mDNS.Msg,error
  stream:=mq.ContextStream{Conn:c,ID:id,Context:ctx}
  // RFC 9250: ID zero on wire, one length-prefixed message per direction,
  // FIN after the query and response. Restore the caller's ID afterward.
- if err=transport.WriteMessage(stream,0,msg);err!=nil{return nil,err}
+ // PackBuffer may allocate a separate slice when compression reduces Len.
+ // Frame the actual returned bytes, even for queries with repeated names.
+ query:=msg.Copy()
+ query.Id=0
+ query.Compress=true
+ wire,err:=query.Pack()
+ if err!=nil{return nil,err}
+ if len(wire)>65535{return nil,errors.New("DoQ message exceeds 16-bit length")}
+ frame:=make([]byte,2+len(wire))
+ binary.BigEndian.PutUint16(frame,uint16(len(wire)))
+ copy(frame[2:],wire)
+ if n,e:=stream.Write(frame);e!=nil{return nil,e}else if n!=len(frame){return nil,io.ErrShortWrite}
  if err=c.CloseWrite(ctx,id);err!=nil{return nil,err}
  reply,err:=transport.ReadMessage(stream);if err!=nil{return nil,err}
  if !reply.Response||reply.Id!=0{return nil,errors.New("invalid DoQ response")}

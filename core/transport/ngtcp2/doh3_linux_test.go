@@ -5,22 +5,15 @@ package transport
 // The Go HTTP/3 server is an independent interoperability fixture only.
 // Production native packages must not import either Go QUIC implementation.
 import (
+ "github.com/shenaba/2s-ui/core/transport/internal/quictest"
  "bytes"
  "context"
- "crypto/ecdsa"
- "crypto/elliptic"
- "crypto/rand"
  "crypto/tls"
- "crypto/x509"
  "encoding/base64"
- "encoding/pem"
  "fmt"
  "io"
- "math/big"
  "net"
  "net/http"
- "os"
- "path/filepath"
  "sync"
  "testing"
  "time"
@@ -28,18 +21,8 @@ import (
  "github.com/sagernet/quic-go/http3"
 )
 
-func interopCertificate(t *testing.T) (string, tls.Certificate) {
- t.Helper()
- key,err:=ecdsa.GenerateKey(elliptic.P256(),rand.Reader);if err!=nil{t.Fatal(err)}
- cert:=&x509.Certificate{SerialNumber:big.NewInt(1),DNSNames:[]string{"doh.test"},NotBefore:time.Now().Add(-time.Hour),NotAfter:time.Now().Add(time.Hour),KeyUsage:x509.KeyUsageDigitalSignature|x509.KeyUsageCertSign,ExtKeyUsage:[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},IsCA:true,BasicConstraintsValid:true}
- der,err:=x509.CreateCertificate(rand.Reader,cert,cert,&key.PublicKey,key);if err!=nil{t.Fatal(err)}
- ca:=filepath.Join(t.TempDir(),"ca.pem")
- if err=os.WriteFile(ca,pem.EncodeToMemory(&pem.Block{Type:"CERTIFICATE",Bytes:der}),0600);err!=nil{t.Fatal(err)}
- return ca,tls.Certificate{Certificate:[][]byte{der},PrivateKey:key}
-}
-
 func TestNativeDoH3Interop(t *testing.T){
- ca,cert:=interopCertificate(t)
+ ca,cert:=quictest.Certificate(t)
  sock,err:=net.ListenUDP("udp4",&net.UDPAddr{IP:net.IPv4(127,0,0,1)});if err!=nil{t.Fatal(err)}
  defer sock.Close()
  srv:=&http3.Server{TLSConfig:http3.ConfigureTLSConfig(&tls.Config{Certificates:[]tls.Certificate{cert}}),
