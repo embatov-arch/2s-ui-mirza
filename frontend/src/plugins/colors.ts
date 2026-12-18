@@ -8,7 +8,6 @@ export const protoColor = (t: string): string =>
     trojan: 'var(--emerald)',
     shadowsocks: 'var(--amber)',
     hysteria2: 'var(--cyan)',
-    hysteria: 'var(--cyan)',
     tuic: 'var(--pink)',
     naive: 'var(--sky)',
     shadowtls: 'var(--amber)',

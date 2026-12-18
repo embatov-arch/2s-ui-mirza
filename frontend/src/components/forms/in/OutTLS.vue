@@ -141,7 +141,7 @@ const insecure = computed({
 })
 
 const tlsOptional = computed((): boolean =>
-  !['hysteria', 'hysteria2', 'tuic', 'shadowtls', 'anytls', 'naive'].includes(props.outbound.type)
+  !['hysteria2', 'tuic', 'shadowtls', 'anytls', 'naive'].includes(props.outbound.type)
 )
 
 const echConfigText = computed({

@@ -143,7 +143,7 @@ const useEchPath = ref<string | number>(props.outbound?.tls?.ech?.config ? 1 : 0
 const tls = computed((): oTls => props.outbound.tls)
 
 const tlsOptional = computed((): boolean =>
-  !['hysteria', 'hysteria2', 'tuic', 'shadowtls', 'anytls', 'naive'].includes(props.outbound.type))
+  !['hysteria2', 'tuic', 'shadowtls', 'anytls', 'naive'].includes(props.outbound.type))
 
 // Getters tolerate a missing tls object; setters do not need to, because every
 // control below is only reachable once tlsEnable has created it. Same split as

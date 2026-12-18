@@ -14,7 +14,6 @@ export const OutTypes = {
   VMess: 'vmess',
   Trojan: 'trojan',
   Naive: 'naive',
-  Hysteria: 'hysteria',
   VLESS: 'vless',
   ShadowTLS: 'shadowtls',
   TUIC: 'tuic',
@@ -124,20 +123,6 @@ export interface Naive extends OutboundBasics, Dial {
   tls: oTls
 }
 
-// The QUIC fields replace hysteria's own recv_window_conn, recv_window and
-// disable_mtu_discovery, which sing-box still reads but has deprecated.
-export interface Hysteria extends OutboundBasics, Dial, QuicFields {
-  server: string
-  server_port: number
-  server_ports?: string[]
-  hop_interval?: string
-  up_mbps: number
-  down_mbps: number
-  obfs?: string
-  auth_str?: string
-  network?: "udp" | "tcp"
-  tls: oTls
-}
 
 export interface ShadowTLS extends OutboundBasics, Dial {
   server: string
@@ -270,7 +255,6 @@ const defaultValues: Record<OutType, Outbound> = {
   vmess: { type: OutTypes.VMess, tls: {}, multiplex: {}, transport: {}, security: 'auto', global_padding: false },
   trojan: { type: OutTypes.Trojan, tls: {}, multiplex: {}, transport: {} },
   naive: { type: OutTypes.Naive, tls: { enabled: true } },
-  hysteria: { type: OutTypes.Hysteria, up_mbps: 100, down_mbps: 100, tls: { enabled: true } },
   shadowtls: { type: OutTypes.ShadowTLS, version: 3, tls: { enabled: true } },
   vless: { type: OutTypes.VLESS, tls: {}, multiplex: {}, transport: {} },
   tuic: { type: OutTypes.TUIC, congestion_control: 'cubic', tls: { enabled: true } },

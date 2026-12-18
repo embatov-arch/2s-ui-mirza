@@ -44,8 +44,6 @@
 
       <!-- ===================== Server side ===================== -->
       <template v-if="side === 's'">
-        <!-- tun brings its own interface options; cloudflared dials out to the
-             Cloudflare edge and sing-box rejects listen fields on it. -->
         <template v-if="!NoListen.includes(inbound.type)">
           <Listen :data="inbound" :in-tags="inTags" :proxy-protocol="proxyProtocolOffered" />
           <MHint v-if="proxyWithoutAddrs" style="margin-bottom: 14px;">{{ $t('in.proxyProtocolNoAddrs', { port: inbound.listen_port }) }}</MHint>
@@ -53,7 +51,6 @@
         </template>
         <Direct v-if="inbound.type == inTypes.Direct" :data="inbound" />
         <Shadowsocks v-if="inbound.type == inTypes.Shadowsocks" :data="inbound" />
-        <Hysteria v-if="inbound.type == inTypes.Hysteria" :data="inbound" />
         <Hysteria2 v-if="inbound.type == inTypes.Hysteria2" :data="inbound" />
         <Naive v-if="inbound.type == inTypes.Naive" direction="in" :data="inbound" />
         <ShadowTls v-if="inbound.type == inTypes.ShadowTLS" :data="inbound" />
@@ -62,7 +59,6 @@
         <AnyTls v-if="inbound.type == inTypes.AnyTls" direction="in" :data="inbound" />
         <Mieru v-if="inbound.type == inTypes.Mieru" direction="in" :data="inbound" />
         <Snell v-if="inbound.type == inTypes.Snell" direction="in" :data="inbound" />
-        <Cloudflared v-if="inbound.type == inTypes.Cloudflared" :data="inbound" />
         <TProxy v-if="inbound.type == inTypes.TProxy" :inbound="inbound" />
         <!-- mieru's transport is its own TCP/UDP string, not the V2Ray transport
              object this form edits; switching that on would overwrite it. -->
@@ -165,7 +161,6 @@ import MHint from '@/components/ui/MHint.vue'
 import Listen from '@/components/forms/out/Listen.vue'
 import Direct from '@/components/forms/in/Direct.vue'
 import Shadowsocks from '@/components/forms/in/Shadowsocks.vue'
-import Hysteria from '@/components/forms/in/Hysteria.vue'
 import Hysteria2 from '@/components/forms/in/Hysteria2.vue'
 import Naive from '@/components/forms/in/Naive.vue'
 import ShadowTls from '@/components/forms/in/ShadowTls.vue'
@@ -173,7 +168,6 @@ import Tuic from '@/components/forms/in/Tuic.vue'
 import Tun from '@/components/forms/in/Tun.vue'
 import AnyTls from '@/components/forms/in/AnyTls.vue'
 import Mieru from '@/components/forms/in/Mieru.vue'
-import Cloudflared from '@/components/forms/in/Cloudflared.vue'
 import Snell from '@/components/forms/out/protocols/Snell.vue'
 import TProxy from '@/components/forms/in/TProxy.vue'
 import Transport from '@/components/forms/out/Transport.vue'
@@ -232,7 +226,6 @@ const HasInData = [
   InTypes.VMess,
   InTypes.ShadowTLS,
   InTypes.Trojan,
-  InTypes.Hysteria,
   InTypes.VLESS,
   InTypes.AnyTls,
   InTypes.Mieru,
@@ -245,7 +238,6 @@ const HasTls = [
   InTypes.VMess,
   InTypes.Trojan,
   InTypes.Naive,
-  InTypes.Hysteria,
   InTypes.TUIC,
   InTypes.Hysteria2,
   InTypes.VLESS,
@@ -257,7 +249,7 @@ const MuxAvailable = [
   InTypes.Trojan,
   InTypes.Shadowsocks,
 ]
-const NoListen = [InTypes.Tun, InTypes.Cloudflared]
+const NoListen = [InTypes.Tun]
 
 const inbound = ref<any>(createInbound('direct', { id: 0, tag: '' }))
 const loading = ref(false)

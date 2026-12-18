@@ -155,9 +155,6 @@
           <Field v-if="key === 'vless'" :label="key + ' · ' + $t('ui.flow')">
             <input class="input mono" style="font-size: 12.5px;" v-model="clientConfig[key].flow" />
           </Field>
-          <Field v-if="key === 'hysteria'" :label="key + ' · ' + $t('types.hy.auth')">
-            <KeyInput v-model="clientConfig[key].auth_str" @regenerate="shuffle(key)" />
-          </Field>
         </template>
       </div>
 

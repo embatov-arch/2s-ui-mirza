@@ -36,19 +36,15 @@
     <div v-if="type == inTypes.TUIC" style="display: flex; gap: 24px; flex-wrap: wrap; margin-bottom: 15px;">
       <SwitchLabel v-model="udpOverStream" label="UDP Over Stream" />
     </div>
-    <template v-if="type == inTypes.Hysteria || type == inTypes.Hysteria2">
+    <template v-if="type == inTypes.Hysteria2">
       <Field :label="$t('rule.portRange') + ' ' + $t('commaSeparated')">
         <input class="input mono" v-model="server_ports" />
       </Field>
-      <!-- hop_interval_max is hysteria2-only: 1.14 picks each hop uniformly
-           from [hop_interval, hop_interval_max] instead of hopping on a fixed
-           beat. hysteria v1 has no such option, so it keeps the single field. -->
-      <div :class="{ grid2: type == inTypes.Hysteria2 }">
+      <div class="grid2">
         <Field :label="$t('ruleset.interval') + ' (' + $t('date.s') + ')'">
           <input class="input mono" type="number" min="0" v-model.number="hop_interval" />
         </Field>
         <Field
-          v-if="type == inTypes.Hysteria2"
           :label="$t('types.hy.hopIntervalMax') + ' (' + $t('date.s') + ')'"
         >
           <input class="input mono" type="number" min="0" v-model.number="hop_interval_max" />
@@ -97,7 +93,7 @@ const props = defineProps<{ inData: any; type: string }>()
 const inTypes = InTypes
 
 // The protocols whose client config carries the shared QUIC options.
-const haveQuic = [InTypes.Hysteria, InTypes.Hysteria2, InTypes.TUIC]
+const haveQuic = [InTypes.Hysteria2, InTypes.TUIC]
 const hasQuic = computed((): boolean => haveQuic.includes(props.type))
 
 // snell's outbound speaks versions 4 and 6, its inbound 5 and 6, so a v5
@@ -120,7 +116,6 @@ const haveNetwork = [
   InTypes.Shadowsocks,
   InTypes.VMess,
   InTypes.Trojan,
-  InTypes.Hysteria,
   InTypes.VLESS,
   InTypes.TUIC,
   InTypes.Hysteria2,

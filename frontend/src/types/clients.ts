@@ -99,9 +99,6 @@ export function shuffleConfigs(configs: Config, key?: string) {
       case "snell":
         configs[k].userkey = RandomUtil.randomSeq(32)
         break
-      case "hysteria":
-        configs[k].auth_str = RandomUtil.randomSeq(10)
-        break
       case "tuic":
         configs[k].password = RandomUtil.randomSeq(10)
         configs[k].uuid = RandomUtil.randomUUID()
@@ -177,10 +174,6 @@ export function randomConfigs(user: string): Config {
     naive: {
       username: user,
       password: mixedPassword,
-    },
-    hysteria: {
-      name: user,
-      auth_str: mixedPassword,
     },
     tuic: {
       name: user,

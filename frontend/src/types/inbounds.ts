@@ -16,7 +16,6 @@ export const InTypes = {
   VMess: 'vmess',
   Trojan: 'trojan',
   Naive: 'naive',
-  Hysteria: 'hysteria',
   ShadowTLS: 'shadowtls',
   TUIC: 'tuic',
   Hysteria2: 'hysteria2',
@@ -26,7 +25,6 @@ export const InTypes = {
   Tun: 'tun',
   Redirect: 'redirect',
   TProxy: 'tproxy',
-  Cloudflared: 'cloudflared',
 }
 
 type InType = typeof InTypes[keyof typeof InTypes]
@@ -41,7 +39,7 @@ export const ProxyProtocolTypes: string[] = [InTypes.VLESS, InTypes.VMess, InTyp
 // the node import modal both gate the clients picker on it.
 export const InboundTypesWithUsers: string[] = [
   'mixed', 'socks', 'http', 'shadowsocks', 'snell', 'vmess', 'trojan', 'naive',
-  'hysteria', 'shadowtls', 'tuic', 'hysteria2', 'vless', 'anytls', 'mieru',
+  'shadowtls', 'tuic', 'hysteria2', 'vless', 'anytls', 'mieru',
 ]
 
 export interface Addr {
@@ -148,14 +146,6 @@ export interface Naive extends InboundBasics {
   tls: iTls,
   quic_congestion_control?: "" | "bbr" | "bbr2" | "cubic" | "reno"
 }
-// The QUIC fields replace hysteria's own recv_window_conn, recv_window_client,
-// max_conn_client and disable_mtu_discovery, which sing-box still reads but has
-// deprecated.
-export interface Hysteria extends InboundBasics, QuicFields {
-  up_mbps: number
-  down_mbps: number
-  obfs?: string
-}
 export interface ShadowTLS extends InboundBasics {
   version: 1|2|3
   password?: string
@@ -259,16 +249,6 @@ export interface Snell extends InboundBasics {
   obfs_mode?: 'none' | 'http' | 'tls'
   mode?: 'default' | 'unshaped' | 'unsafe-raw'
 }
-export interface Cloudflared extends InboundBasics {
-  token: string
-  ha_connections?: number
-  protocol?: 'auto' | 'quic' | 'http2' | 'h2mux'
-  post_quantum?: boolean
-  edge_ip_version?: 0 | 4 | 6
-  datagram_version?: 'v2' | 'v3'
-  grace_period?: string
-  region?: string
-}
 export interface Redirect extends InboundBasics {}
 // Only tproxy carries these: RedirectInboundOptions is ListenOptions and
 // nothing else.
@@ -287,7 +267,6 @@ type InterfaceMap = {
   vmess: VMess
   trojan: Trojan
   naive: Naive
-  hysteria: Hysteria
   shadowtls: ShadowTLS
   tuic: TUIC
   hysteria2: Hysteria2
@@ -297,7 +276,6 @@ type InterfaceMap = {
   tun: Tun
   redirect: Redirect
   tproxy: TProxy
-  cloudflared: Cloudflared
 }
 
 // Create union type from InterfaceMap
@@ -314,7 +292,6 @@ const defaultValues: Record<InType, Inbound> = {
   vmess: <VMess>{ type: InTypes.VMess, tls_id: 0, transport: {} },
   trojan: <Trojan>{ type: InTypes.Trojan, tls_id: 0, transport: {} },
   naive: <Naive>{ type: InTypes.Naive, tls_id: 0 },
-  hysteria: <Hysteria>{ type: InTypes.Hysteria, up_mbps: 100, down_mbps: 100, tls_id: 0 },
   shadowtls: <ShadowTLS>{ type: InTypes.ShadowTLS, version: 3, handshake: { server_port: 443 }, handshake_for_server_name: {} },
   tuic: <TUIC>{ type: InTypes.TUIC, congestion_control: "cubic", tls_id: 0 },
   hysteria2: <Hysteria2>{ type: InTypes.Hysteria2, tls_id: 0 },
@@ -326,7 +303,6 @@ const defaultValues: Record<InType, Inbound> = {
   tun: <Tun>{ type: InTypes.Tun, mtu: 9000, stack: 'system', udp_timeout: '5m', auto_route: false },
   redirect: <Redirect>{ type: InTypes.Redirect },
   tproxy: <TProxy>{ type: InTypes.TProxy },
-  cloudflared: <Cloudflared>{ type: InTypes.Cloudflared, token: '', protocol: 'auto' },
 }
 
 // Secrets sing-box requires on the inbound itself (as opposed to per-client

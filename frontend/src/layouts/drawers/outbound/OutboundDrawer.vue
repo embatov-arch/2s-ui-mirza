@@ -43,7 +43,6 @@
       <Bridge v-if="outbound.type == outTypes.Bridge" direction="out" :data="outbound" />
       <Vmess v-if="outbound.type == outTypes.VMess" :data="outbound" />
       <Trojan v-if="outbound.type == outTypes.Trojan" :data="outbound" />
-      <Hysteria v-if="outbound.type == OutTypes.Hysteria" :data="outbound" />
       <Naive v-if="outbound.type == outTypes.Naive" :data="outbound" />
       <ShadowTls v-if="outbound.type == outTypes.ShadowTLS" :data="outbound" />
       <Vless v-if="outbound.type == outTypes.VLESS" :data="outbound" />
@@ -100,7 +99,6 @@ import Http from '@/components/forms/out/protocols/Http.vue'
 import Shadowsocks from '@/components/forms/out/protocols/Shadowsocks.vue'
 import Vmess from '@/components/forms/out/protocols/Vmess.vue'
 import Trojan from '@/components/forms/out/protocols/Trojan.vue'
-import Hysteria from '@/components/forms/out/protocols/Hysteria.vue'
 import Naive from '@/components/forms/out/protocols/Naive.vue'
 import ShadowTls from '@/components/forms/out/protocols/OutShadowTls.vue'
 import Vless from '@/components/forms/out/protocols/Vless.vue'
@@ -122,7 +120,7 @@ const emit = defineEmits<{ close: [] }>()
 
 const { t } = useI18n({ useScope: 'global' })
 
-const { Hysteria: _removedHysteria, ...outTypes } = OutTypes
+const outTypes = OutTypes
 const NoDial = [OutTypes.Selector, OutTypes.URLTest]
 const NoServer = [OutTypes.Direct, OutTypes.Selector, OutTypes.URLTest, OutTypes.Tor, OutTypes.Bridge]
 
