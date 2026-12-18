@@ -1,3 +1,5 @@
+//go:build !linux || !cgo || !with_ngtcp2
+
 // Verbatim copy of sing-box protocol/hysteria2/inbound.go, moved into this
 // module so the panel can reach the unexported `service`/`users` fields that
 // the sing-box Inbound type does not expose. That access is what lets

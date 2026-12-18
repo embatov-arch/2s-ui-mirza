@@ -62,7 +62,6 @@ func TestZeptunNetworkClient(t *testing.T){
   c:=NewCore();if e=c.Start(b);e!=nil{t.Fatal(e)};defer c.Stop()
   if out,e:=exec.Command("ip","route","replace","198.19.0.2/32","dev","btun").CombinedOutput();e!=nil{t.Fatalf("route: %v %s",e,out)}
   // Both directions, 1200-byte and jumbo datagrams; TCP half-close.
-  if os.Getenv("MIRZA_UDP_TRACE")!="1" {
   conn,e:=net.DialTimeout("tcp","198.19.0.2:5201",8*time.Second);if e!=nil{t.Fatal(e)}
   defer conn.Close()
   if e=conn.SetDeadline(time.Now().Add(10*time.Second));e!=nil{t.Fatal(e)}
@@ -71,10 +70,9 @@ func TestZeptunNetworkClient(t *testing.T){
   go func(){_,e:=conn.Write(data);if e==nil{e=conn.(*net.TCPConn).CloseWrite()};done<-e}()
   reply,e:=io.ReadAll(conn);if e!=nil{t.Fatal(e)}
   if e=<-done;e!=nil{t.Fatal(e)};if !bytes.Equal(reply,data){t.Fatalf("TCP mismatch %d/%d",len(reply),len(data))}
-  }
   udp,e:=net.DialTimeout("udp","198.19.0.2:5201",3*time.Second);if e!=nil{t.Fatal(e)};defer udp.Close()
   if e=udp.SetDeadline(time.Now().Add(10*time.Second));e!=nil{t.Fatal(e)}
-  for _,n:=range []int{1200,8500}{
+  for _,n:=range []int{1200,4096,4097,8500}{
    payload:=bytes.Repeat([]byte{byte(n)},n)
    sent,err:=udp.Write(payload);if err!=nil{t.Fatal(err)}
    fmt.Fprintf(os.Stderr,"UDP_TRACE client.send len=%d requested=%d\n",sent,n)

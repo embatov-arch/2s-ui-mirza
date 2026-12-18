@@ -11,7 +11,9 @@ import "C"
 import (
  "errors"
  "io"
+ "net"
  "os"
+ "strconv"
  "strings"
  "unsafe"
 )
@@ -57,7 +59,33 @@ func(l *ServerListener) Visit(fn func(ServerSession)error)error{
  }
  return nil
 }
+// ServerWake is a listener eventfd. Poll may run without the listener
+// lock; Signal is safe from a routed flow. Close only after Poll returns.
+type ServerWake struct{fd C.int}
+func NewServerWake()(*ServerWake,error){
+ fd:=C.mq_wake_new();if fd<0{return nil,errors.New("native server eventfd failed")}
+ return &ServerWake{fd},nil
+}
+func(w *ServerWake) Signal(){_ = C.mq_wake_signal(w.fd)}
+func(w *ServerWake) Close(){C.mq_wake_close(w.fd)}
+func(l *ServerListener) Poll(w *ServerWake,timeout int,wantWrite bool)error{
+ var write C.int;if wantWrite{write=1}
+ if C.mq_poll_fds(C.int(l.file.Fd()),w.fd,write,C.int(timeout))<0{return errors.New("native server poll failed")}
+ return nil
+}
 type ServerSession struct{slot *C.mq_server_slot;raw *C.mq_engine}
+func(s ServerSession) Authenticated()bool{return C.mq_server_authenticated(s.raw)==1}
+func(s ServerSession) PeerAddr()(*net.UDPAddr,error){
+ var a C.struct_mq_server_addr
+ if C.mq_server_peer(s.raw,&a)!=0{return nil,errors.New("native server missing peer")}
+ ip:=make(net.IP,16);for i:=range ip{ip[i]=byte(a.ip[i])}
+ zone:="";if a.scope!=0{zone=strconv.FormatUint(uint64(a.scope),10)}
+ if a.family==4{ip=ip[:4]}
+ return &net.UDPAddr{IP:ip,Port:int(a.port),Zone:zone},nil
+}
+func(s ServerSession) StopRead(id int64)error{
+ if C.mq_stop_read(s.raw,C.int64_t(id))!=0{return errors.New("native server stop read failed")};return nil
+}
 func(s ServerSession) ID()uint64{return uint64(C.mq_server_slot_id(s.slot))}
 func(s ServerSession) Drop(){C.mq_server_slot_drop(s.slot)}
 func(s ServerSession) BrutalRate()uint64{return uint64(C.mq_server_brutal_rate(s.raw))}

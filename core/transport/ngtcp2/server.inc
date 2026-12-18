@@ -166,6 +166,18 @@ int mq_server_auth_reply(mq_engine *p,int allow,int udp,uint64_t tx,uint64_t rx,
     OPENSSL_cleanse(p->server_auth,sizeof(p->server_auth));return 0;
 }
 uint64_t mq_server_brutal_rate(mq_engine *p){return p&&p->server?p->server_brutal_rate:0;}
+int mq_server_authenticated(mq_engine *p){return p&&p->server&&!p->failed&&p->h3_done==1;}
+int mq_server_peer(mq_engine *p,struct mq_server_addr *a){
+    if(!p||!p->server||!a)return -1;
+    memset(a,0,sizeof(*a));
+    if(p->remote.ss_family==AF_INET){
+        struct sockaddr_in *v=(void*)&p->remote;a->family=4;a->port=ntohs(v->sin_port);memcpy(a->ip,&v->sin_addr,4);return 0;
+    }
+    if(p->remote.ss_family==AF_INET6){
+        struct sockaddr_in6 *v=(void*)&p->remote;a->family=6;a->port=ntohs(v->sin6_port);a->scope=v->sin6_scope_id;memcpy(a->ip,&v->sin6_addr,16);return 0;
+    }
+    return -1;
+}
 int64_t mq_server_next_stream(mq_engine *p){
     if(!p||!p->server||p->failed)return -1;
     if(p->h3_done!=1)return -2;

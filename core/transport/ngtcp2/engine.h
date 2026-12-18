@@ -35,6 +35,8 @@ int mq_server_packet(mq_engine *,uint8_t *,size_t);
  * credentials. Password is cleared when the owner sends its decision. */
 int mq_server_auth_request(mq_engine *,char *,size_t);
 uint64_t mq_server_brutal_rate(mq_engine *);
+int mq_server_authenticated(mq_engine *);
+int mq_server_peer(mq_engine *,struct mq_server_addr *);
 int mq_server_auth_reply(mq_engine *,int allow,int udp,uint64_t tx_bps,uint64_t rx_bps,int ignore_client);
 int64_t mq_server_next_stream(mq_engine *);
 int mq_server_tcp_request(mq_engine *,int64_t,struct hy2_tcp_request_stream *,struct hy2_tcp_req *);
