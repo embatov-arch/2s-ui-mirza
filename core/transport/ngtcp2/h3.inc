@@ -249,23 +249,30 @@ static nghttp3_ssize masque_body(nghttp3_conn *c,int64_t id,nghttp3_vec *vec,siz
     vec[0]=(nghttp3_vec){.base=p->masque_request,.len=p->masque_request_len};
     p->masque_request_read=1;return 1;
 }
-int64_t mq_masque_start(mq_engine *p,const char *authority,const char *path,const char *authorization){
+int64_t mq_masque_start(mq_engine *p,const char *authority,const char *path,const char *authorization,int udp){
     if(!p||!p->h3||p->h3_auth_id!=-1||mq_ready(p)!=1||!authority||!*authority||!path||path[0]!='/')return -1;
     if(p->h3_mode!=2)return -1;
     if(mq_h3_bind(p)!=0)goto fail;
     if(!p->h3_settings_seen)return -2;
     if(!p->h3_peer_connect||!p->h3_peer_datagram||!mq_max_datagram(p))goto fail;
+    p->connect_udp=!!udp;
+    if(udp){
+        /* CONNECT-UDP has no address assignment request. Leave the extended
+         * CONNECT stream open for capsules without sending an empty DATA. */
+        p->masque_request_read=1;
+    }else{
     uint8_t zero[16]={0},request[48];size_t n4=0,n6=0;
     if(xqc_h3_ext_connectip_build_address_request(request,sizeof(request),&n4,1,4,zero,32)!=XQC_OK ||
        xqc_h3_ext_connectip_build_address_request(request+n4,sizeof(request)-n4,&n6,2,6,zero,128)!=XQC_OK ||
        xqc_h3_ext_capsule_encode(p->masque_request,sizeof(p->masque_request),&p->masque_request_len,XQC_H3_CAPSULE_ADDRESS_REQUEST,request,n4+n6)!=XQC_OK)goto fail;
+    }
     int64_t id=mq_open(p,0);if(id<0)goto fail;
     p->h3_auth_id=id;find_stream(p,id)->h3=1;
     nghttp3_nv fields[]={
         h3_nv(":method","CONNECT",0),h3_nv(":scheme","https",0),
         h3_nv(":authority",authority,0),h3_nv(":path",path,0),
-        h3_nv(":protocol","connect-ip",0),h3_nv("capsule-protocol","?1",0),
-        h3_nv("authorization",authorization?authorization:"",NGHTTP3_NV_FLAG_NEVER_INDEX)
+        h3_nv(":protocol",udp?"connect-udp":"connect-ip",0),h3_nv("capsule-protocol","?1",0),
+        h3_nv(udp?"proxy-authorization":"authorization",authorization?authorization:"",NGHTTP3_NV_FLAG_NEVER_INDEX)
     };
     size_t count=sizeof(fields)/sizeof(fields[0]);if(!authorization||!*authorization)count--;
     nghttp3_data_reader dr={.read_data=masque_body};

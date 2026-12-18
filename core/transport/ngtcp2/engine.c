@@ -75,7 +75,7 @@ struct mq_engine {
     char server_auth[1025];
     ngtcp2_cid server_initial_dcid;
     mq_server_slot *server_slot;
-    int tuic,insecure;
+    int tuic,insecure,connect_udp;
     int h3_bound,h3_mode,h3_settings_seen,h3_peer_connect,h3_peer_datagram,h3_capsule;
     uint8_t masque_request[64];size_t masque_request_len;int masque_request_read;
     int h3_cc_seen,h3_cc_auto,h3_cc_applied,h3_brutal_debug;
@@ -602,7 +602,7 @@ int mq_hy2_send(mq_engine *p,uint32_t sid,uint16_t seq,const char *addr,const ui
 /* HTTP Datagram header and IP payload share the same QUIC slab.
  * No intermediate Go packet allocation and no XQUIC transport dependency. */
 int mq_masque_send(mq_engine *p,const uint8_t *ip,size_t len){
-    if(!p||p->h3_mode!=2||p->h3_done!=1||xqc_h3_ext_masque_validate_ip_packet(ip,len)!=XQC_OK)return -1;
+    if(!p||p->h3_mode!=2||p->h3_done!=1||(!p->connect_udp&&xqc_h3_ext_masque_validate_ip_packet(ip,len)!=XQC_OK))return -1;
     size_t max=mq_max_datagram(p);
     if(len>xqc_h3_ext_masque_udp_mss(max,(uint64_t)p->h3_auth_id,0))return -1;
     mq_datagram *d=dgram_new(p);if(!d)return 0;
@@ -618,9 +618,12 @@ int mq_masque_receive(mq_engine *p,uint8_t *ip,size_t cap){
         uint64_t sid,ctx;const uint8_t *data;size_t len;
         if(xqc_h3_ext_masque_unframe_udp(d->data,d->len,&sid,&ctx,&data,&len)==XQC_OK &&
            sid==(uint64_t)p->h3_auth_id/4 && ctx==0 &&
-           xqc_h3_ext_masque_validate_ip_packet(data,len)==XQC_OK){
+           (p->connect_udp||xqc_h3_ext_masque_validate_ip_packet(data,len)==XQC_OK)){
             if(cap<len){dgram_recycle(p,d);return -1;}
-            memcpy(ip,data,len);dgram_recycle(p,d);return (int)len;
+            if(len)memcpy(ip,data,len);
+            dgram_recycle(p,d);
+            /* UDP permits a zero-length payload. Reserve zero for EAGAIN. */
+            return (int)len+p->connect_udp;
         }
         dgram_recycle(p,d);
     }

@@ -53,7 +53,7 @@ int mq_h3_status(mq_engine *p,int *udp);
 int64_t mq_doh_start(mq_engine *p,const char *authority,const char *path,int post,const uint8_t *data,size_t len);
 int mq_doh_result(mq_engine *p,int64_t id);
 int mq_doh_cancel(mq_engine *p,int64_t id);
-int64_t mq_masque_start(mq_engine *p,const char *authority,const char *path,const char *authorization);
+int64_t mq_masque_start(mq_engine *p,const char *authority,const char *path,const char *authorization,int udp);
 int mq_masque_status(mq_engine *p);
 int mq_masque_send(mq_engine *p,const uint8_t *ip,size_t len);
 int mq_masque_receive(mq_engine *p,uint8_t *ip,size_t cap);
