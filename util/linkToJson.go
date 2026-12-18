@@ -193,8 +193,6 @@ func vmess(data string, i int) (*map[string]interface{}, string, error) {
 				"Host": tp_host,
 			}
 		}
-	case "quic":
-		transport["type"] = tp_net
 	case "grpc":
 		transport["type"] = tp_net
 		transport["service_name"] = tp_path
@@ -288,6 +286,9 @@ func vless(u *url.URL, i int) (*map[string]interface{}, string, error) {
 		}
 	}
 	tp_type := query.Get("type")
+	if strings.EqualFold(tp_type, "quic") {
+		return nil, "", common.NewError("V2Ray QUIC transport is unsupported")
+	}
 	tag := u.Fragment
 	if i > 0 {
 		tag = fmt.Sprintf("%d.%s", i, u.Fragment)
@@ -318,6 +319,9 @@ func trojan(u *url.URL, i int) (*map[string]interface{}, string, error) {
 		}
 	}
 	tp_type := query.Get("type")
+	if strings.EqualFold(tp_type, "quic") {
+		return nil, "", common.NewError("V2Ray QUIC transport is unsupported")
+	}
 	tag := u.Fragment
 	if i > 0 {
 		tag = fmt.Sprintf("%d.%s", i, u.Fragment)
@@ -811,8 +815,6 @@ func getTransport(tp_type string, q *url.Values) map[string]interface{} {
 				"Host": tp_host,
 			}
 		}
-	case "quic":
-		transport["type"] = "quic"
 	case "grpc":
 		transport["type"] = "grpc"
 		transport["service_name"] = q.Get("serviceName")

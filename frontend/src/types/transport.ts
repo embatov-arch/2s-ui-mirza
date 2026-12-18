@@ -1,14 +1,13 @@
 export const TrspTypes = {
   HTTP: 'http',
   WebSocket: 'ws',
-  QUIC: 'quic',
   gRPC: 'grpc',
   HTTPUpgrade: "httpupgrade"
 }
 
 export type TrspType = typeof TrspTypes[keyof typeof TrspTypes]
 
-export type Transport = HTTP|WebSocket|QUIC|gRPC|HTTPUpgrade
+export type Transport = HTTP|WebSocket|gRPC|HTTPUpgrade
 
 interface TransportBasics {
   type: TrspType
@@ -31,8 +30,6 @@ export interface WebSocket extends TransportBasics {
   max_early_data?: number
   early_data_header_name?: string
 }
-
-export interface QUIC extends TransportBasics {}
 
 export interface gRPC extends TransportBasics {
   service_name?: string
