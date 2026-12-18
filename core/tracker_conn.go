@@ -18,6 +18,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/common/network"
 )
@@ -679,6 +680,46 @@ func (w *wrappedPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksa
 	}
 	return dest, err
 }
+
+// Preserve the upstream whole-datagram reader. The normal packet copy path
+// allocates from the destination MTU; legacy Hysteria2 ReadPacket silently
+// truncates a reassembled jumbo datagram when that buffer is smaller.
+// Unwrap only counter readers, then apply their counts exactly once.
+func (w *wrappedPacketConn) CreateReadWaiter() (network.PacketReadWaiter, bool) {
+	reader, counts := network.UnwrapCountPacketReader(w.PacketConn, nil)
+	waiter, ok := bufio.CreatePacketReadWaiter(reader)
+	if !ok {
+		return nil, false
+	}
+	return &trackedPacketReadWaiter{owner:w, waiter:waiter, counts:counts}, true
+}
+
+type trackedPacketReadWaiter struct {
+	owner *wrappedPacketConn
+	waiter network.PacketReadWaiter
+	counts []network.CountFunc
+}
+
+func (w *trackedPacketReadWaiter) InitializeReadWaiter(options network.ReadWaitOptions) bool {
+	return w.waiter.InitializeReadWaiter(options)
+}
+
+func (w *trackedPacketReadWaiter) WaitReadPacket() (*buf.Buffer, M.Socksaddr, error) {
+	b, dst, err := w.waiter.WaitReadPacket()
+	if err == nil {
+		n := int64(b.Len())
+		if n > 0 {
+			for _, count := range w.counts { count(n) }
+		}
+		w.owner.info.up.Add(n)
+		w.owner.tracker.touch(w.owner.info)
+		if traceUDPTracker {fmt.Fprintf(os.Stderr,"UDP_TRACE tracker.waitread role=%s len=%d\n",os.Getenv("MIRZA_ZEPTUN_ROLE"),n)}
+	}
+	if shouldUntrackIOErr(err) { w.owner.doUntrack() }
+	return b, dst, err
+}
+
+var _ network.PacketReadWaitCreator = (*wrappedPacketConn)(nil)
 
 func (w *wrappedPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
 	// Measured before the write: a successful WritePacket releases the buffer.

@@ -7,6 +7,9 @@ import (
 	"testing"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
+	N "github.com/sagernet/sing/common/network"
 	M "github.com/sagernet/sing/common/metadata"
 )
 
@@ -256,4 +259,39 @@ func TestConnGate(t *testing.T) {
 			t.Error("a connection was refused with no gate installed")
 		}
 	})
+}
+
+type jumboPacketWaiter struct {
+	N.PacketConn
+	options N.ReadWaitOptions
+}
+
+func (w *jumboPacketWaiter) InitializeReadWaiter(o N.ReadWaitOptions) bool {
+	w.options=o
+	return false
+}
+func (w *jumboPacketWaiter) WaitReadPacket() (*buf.Buffer, M.Socksaddr, error) {
+	b:=w.options.NewBufferSize(8500)
+	data:=make([]byte,8500)
+	for i:=range data {data[i]=byte(i)}
+	_,_ = b.Write(data)
+	w.options.PostReturn(b)
+	return b,M.SocksaddrFromNetIP(netip.MustParseAddrPort("192.0.2.1:443")),nil
+}
+
+func TestWrappedPacketReadWaiterPreservesJumbo(t *testing.T) {
+	tr:=NewConnTracker()
+	info:=&ConnectionInfo{ID:"jumbo"}
+	var stats int64
+	upstream:=&trackerPacketConn{PacketConn:bufio.NewCounterPacketConn(&jumboPacketWaiter{},[]N.CountFunc{func(n int64){stats+=n}},nil)}
+	w:=tr.createWrappedPacketConn(upstream,info)
+	wait,ok:=bufio.CreatePacketReadWaiter(w)
+	if !ok {t.Fatal("panel tracker hid whole datagram reader")}
+	if wait.InitializeReadWaiter(N.ReadWaitOptions{MTU:4096}){t.Fatal("unexpected fallback")}
+	b,dst,err:=wait.WaitReadPacket()
+	if err!=nil{t.Fatal(err)}
+	defer b.Release()
+	if b.Len()!=8500||dst.Port!=443{t.Fatalf("truncated packet: %d %v",b.Len(),dst)}
+	for i,v:=range b.Bytes(){if v!=byte(i){t.Fatal("corrupt payload")}}
+	if stats!=8500||info.up.Load()!=8500{t.Fatalf("counter mismatch: %d %d",stats,info.up.Load())}
 }

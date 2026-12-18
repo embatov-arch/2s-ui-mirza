@@ -2,6 +2,7 @@
 # Requires root only for isolated namespaces/TUN. Never modifies host routes.
 set -Eeuo pipefail
 BIN=${1:?test binary required}
+"$BIN" -test.run '^TestWrappedPacketReadWaiterPreservesJumbo$' -test.v
 D=$(mktemp -d)
 A="zpa-$$"; B="zpb-$$"
 server=""
