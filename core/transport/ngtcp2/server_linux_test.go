@@ -19,11 +19,46 @@ import (
  "path/filepath"
  "testing"
  "time"
+ "sync"
 )
 
 // Both ends use the same C engine. The fixture supplies authentication and
 // echoes application bytes; no legacy server or proxy implementation.
 func TestNativeHysteria2ServerJumbo(t *testing.T){
+ for _,mode:=range []string{"plain","salamander","gecko"}{
+  t.Run(mode,func(t *testing.T){testNativeHysteria2Server(t,mode)})
+ }
+}
+
+// A test-only UDP forwarding port simulates a second advertised server port
+// and its NAT mapping. The production server continues to use one socket.
+func testHopPort(t *testing.T,target *net.UDPAddr)(*net.UDPAddr,func()){
+ t.Helper()
+ front,err:=net.ListenUDP("udp4",&net.UDPAddr{IP:net.IPv4(127,0,0,1)});if err!=nil{t.Fatal(err)}
+ up,err:=net.DialUDP("udp4",nil,target);if err!=nil{front.Close();t.Fatal(err)}
+ var mu sync.Mutex
+ var peer *net.UDPAddr
+ var wg sync.WaitGroup;wg.Add(2)
+ go func(){defer wg.Done();var b [65536]byte;for{
+  n,a,e:=front.ReadFromUDP(b[:]);if e!=nil{return}
+  mu.Lock();peer=a;mu.Unlock()
+  if _,e=up.Write(b[:n]);e!=nil{return}
+ }}()
+ go func(){defer wg.Done();var b [65536]byte;for{
+  n,e:=up.Read(b[:]);if e!=nil{return}
+  mu.Lock();a:=peer;mu.Unlock()
+  if a!=nil{if _,e=front.WriteToUDP(b[:n],a);e!=nil{return}}
+ }}()
+ return front.LocalAddr().(*net.UDPAddr),func(){front.Close();up.Close();wg.Wait()}
+}
+func testNativeHysteria2Server(t *testing.T,mode string){
+ obfs:="";if mode!="plain"{obfs="test-obfs-secret"}
+ gecko:=mode=="gecko"
+ brutal:=mode!="plain"
+ const serverTX=uint64(10000000)
+ const serverRX=uint64(20000000)
+ const clientRX=uint64(30000000)
+
  key,err:=ecdsa.GenerateKey(elliptic.P256(),rand.Reader);if err!=nil{t.Fatal(err)}
  cert:=&x509.Certificate{SerialNumber:big.NewInt(1),DNSNames:[]string{"native.test"},NotBefore:time.Now().Add(-time.Hour),NotAfter:time.Now().Add(time.Hour),KeyUsage:x509.KeyUsageDigitalSignature|x509.KeyUsageCertSign,ExtKeyUsage:[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},IsCA:true,BasicConstraintsValid:true}
  der,err:=x509.CreateCertificate(rand.Reader,cert,cert,&key.PublicKey,key);if err!=nil{t.Fatal(err)}
@@ -35,6 +70,7 @@ func TestNativeHysteria2ServerJumbo(t *testing.T){
  defer socket.Close()
  fd,err:=socket.File();if err!=nil{t.Fatal(err)}
  server,err:=NewServerListener(fd,certPath,keyPath,8,32*1024*1024);if err!=nil{t.Fatal(err)}
+ if obfs!=""{if err=server.ConfigureObfs(obfs,gecko,512,1200);err!=nil{server.Close();t.Fatal(err)}}
  ctx,cancel:=context.WithTimeout(context.Background(),25*time.Second)
  type stream struct{request ServerTCPRequest;accepted bool}
  type state struct{streams map[int64]*stream;rasm map[uint32]*Hysteria2Reassembly;seq uint16}
@@ -47,7 +83,15 @@ func TestNativeHysteria2ServerJumbo(t *testing.T){
    if _,e:=server.Step();e!=nil{done<-e;return}
    if e:=server.Visit(func(s ServerSession)error{
     pass,pending,e:=s.AuthRequest()
-    if pending {if e=s.ReplyAuth(e==nil&&pass=="test-secret",true,0,0,true);e!=nil{return e}}
+    if pending {
+     allow:=e==nil&&pass=="test-secret"
+     var tx,rx uint64;if brutal{tx=serverTX;rx=serverRX}
+     if e=s.ReplyAuth(allow,true,tx,rx,!brutal);e!=nil{return e}
+     if allow{
+      want:=uint64(0);if brutal{want=serverTX}
+      if s.BrutalRate()!=want{return fmt.Errorf("server Brutal rate %d want %d",s.BrutalRate(),want)}
+     }
+    }
     if !pending&&e!=nil{return e}
     st:=states[s.ID()];if st==nil{st=&state{streams:map[int64]*stream{},rasm:map[uint32]*Hysteria2Reassembly{}};states[s.ID()]=st}
     for {id,ok,e:=s.NextStream();if e!=nil{return e};if !ok{break};st.streams[id]=&stream{}}
@@ -84,9 +128,10 @@ func TestNativeHysteria2ServerJumbo(t *testing.T){
  dial:=func(password string)(*EventConn,error){
   udp,e:=net.DialUDP("udp4",nil,socket.LocalAddr().(*net.UDPAddr));if e!=nil{return nil,e}
   file,e:=ConnectedUDPFile(udp);_ = udp.Close();if e!=nil{return nil,e}
-  c,e:=DialEventFileWithMode(ctx,file,certPath,"native.test","h3",BBR,"",false,0,0,true)
+  c,e:=DialEventFileWithMode(ctx,file,certPath,"native.test","h3",BBR,obfs,gecko,512,1200,true)
   if e!=nil{return nil,e}
-  ok,e:=c.AuthenticateHysteria2(ctx,password,0,0,false)
+  var tx,rx uint64;if brutal{tx=serverRX*2;rx=clientRX}
+  ok,e:=c.AuthenticateHysteria2(ctx,password,tx,rx,false)
   if e!=nil||!ok{c.Close();if e==nil{e=errors.New("UDP not enabled")};return nil,e}
   return c,nil
  }
@@ -103,6 +148,17 @@ func TestNativeHysteria2ServerJumbo(t *testing.T){
   payload:=[]byte("native server TCP")
   if _,e=c.Write(ctx,id,payload);e!=nil{t.Fatal(e)}
   got:=make([]byte,len(payload));if _,e=io.ReadFull(ContextStream{Conn:c,ID:id,Context:ctx},got);e!=nil||!bytes.Equal(got,payload){t.Fatalf("TCP echo: %v",e)}
+  // Hop to a different destination UDP port while the same TCP stream
+  // is alive. The forwarder gives the native server a different source
+  // address/port, exactly the rebinding a redirected hop may produce.
+  alternate,closeHop:=testHopPort(t,socket.LocalAddr().(*net.UDPAddr))
+  defer closeHop()
+  hop,e:=net.DialUDP("udp4",nil,alternate);if e!=nil{t.Fatal(e)}
+  hopFD,e:=ConnectedUDPFile(hop);_ = hop.Close();if e!=nil{t.Fatal(e)}
+  if e=c.RotateSocket(hopFD);e!=nil{t.Fatal(e)}
+  payload=[]byte("same QUIC stream after hop")
+  if _,e=c.Write(ctx,id,payload);e!=nil{t.Fatal(e)}
+  got=make([]byte,len(payload));if _,e=io.ReadFull(ContextStream{Conn:c,ID:id,Context:ctx},got);e!=nil||!bytes.Equal(got,payload){t.Fatalf("TCP after hop: %v",e)}
   if e=c.CloseWrite(ctx,id);e!=nil{t.Fatal(e)}
   for i,size:=range []int{1200,4096,4097,8500,65507}{
    wire:=make([]byte,size);for j:=range wire{wire[j]=byte(client+j*31)}
