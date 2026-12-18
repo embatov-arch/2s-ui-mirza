@@ -39,7 +39,6 @@ export interface iTls {
 // share one, and the panel edits them in a section of their own.
 export const CertProviderTypes = {
   Acme: 'acme',
-  Tailscale: 'tailscale',
   CloudflareOriginCA: 'cloudflare-origin-ca',
 } as const
 
@@ -73,12 +72,6 @@ export interface acme extends certProviderBasics {
   http_client?: string
 }
 
-// Reads the certificate Tailscale issues for the node, so it carries no
-// material of its own.
-export interface tailscaleProvider extends certProviderBasics {
-  type: 'tailscale'
-  endpoint?: string
-}
 
 export interface originCaProvider extends certProviderBasics {
   type: 'cloudflare-origin-ca'
@@ -92,11 +85,10 @@ export interface originCaProvider extends certProviderBasics {
   http_client?: string
 }
 
-export type certProvider = acme | tailscaleProvider | originCaProvider
+export type certProvider = acme | originCaProvider
 
 const defaultProviders: Record<CertProviderType, () => certProvider> = {
   'acme': () => <acme>{ type: 'acme', tag: '', domain: [] },
-  'tailscale': () => <tailscaleProvider>{ type: 'tailscale', tag: '' },
   'cloudflare-origin-ca': () => <originCaProvider>{ type: 'cloudflare-origin-ca', tag: '', domain: [] },
 }
 
@@ -151,10 +143,6 @@ export interface oTls {
   client_certificate_path?: string
   client_key?: string[]
   client_key_path?: string
-  // OpenConnect / OpenVPN endpoints only: the server certificates they accept
-  // by fingerprint. No sing-box outbound field -- util.addTls keeps it out of
-  // every subscription.
-  peer_fingerprint?: string[]
   fragment?: boolean
   fragment_fallback_delay?: string
   record_fragment?: boolean

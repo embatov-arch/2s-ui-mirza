@@ -25,7 +25,6 @@ interface SrvBasics extends Listen {
 export interface DERP extends SrvBasics {
   tls: iTls
   config_path: string
-  verify_client_endpoint?: string[]
   verify_client_url?: any[]
   home?: string
   mesh_with?: any[]

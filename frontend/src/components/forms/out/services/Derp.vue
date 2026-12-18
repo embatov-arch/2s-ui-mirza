@@ -7,7 +7,6 @@
         <Btn variant="subtle" sm @click="toggle">{{ $t('types.derp.options') }}</Btn>
       </template>
       <div style="display: flex; flex-direction: column; gap: 2px; padding: 4px;">
-        <div class="pop-item"><SwitchLabel v-model="optionVerifyCE" :label="$t('types.derp.verifyClientEndpoint')" /></div>
         <div class="pop-item"><SwitchLabel v-model="optionVerifyCU" :label="$t('types.derp.verifyClientUrl')" /></div>
         <div class="pop-item"><SwitchLabel v-model="optionHome" :label="$t('pages.home')" /></div>
         <div class="pop-item"><SwitchLabel v-model="optionMesh" :label="$t('types.derp.meshWith')" /></div>
@@ -21,9 +20,6 @@
   </Field>
   <Field v-if="optionHome" :label="$t('pages.home')">
     <input class="input mono" v-model="data.home" placeholder="blank | http[s]://example.com:port/path" />
-  </Field>
-  <Field v-if="optionVerifyCE" :label="$t('types.derp.verifyClientEndpoint')">
-    <ChipSelect v-model="verifyClientEndpoint" :options="(tsTags ?? []).map((t: string) => ({ title: t, value: t }))" />
   </Field>
 
   <template v-if="optionVerifyCU">
@@ -123,12 +119,11 @@ import Pop from '@/components/ui/Pop.vue'
 import SwitchLabel from '@/components/ui/SwitchLabel.vue'
 import Segmented from '@/components/ui/Segmented.vue'
 import SectionLabel from '@/components/ui/SectionLabel.vue'
-import ChipSelect from '@/components/ui/ChipSelect.vue'
 import Dial from '../Dial.vue'
 import OutTLS from '../OutTLS.vue'
 import Listen from '../Listen.vue'
 
-const props = defineProps<{ data: any; tsTags?: string[]; inTags?: string[] }>()
+const props = defineProps<{ data: any; inTags?: string[] }>()
 
 const usePskText = ref<string | number>(props.data.mesh_psk == undefined ? 1 : 0)
 
@@ -137,15 +132,6 @@ const switchPskMode = (v: string | number) => {
   else delete props.data.mesh_psk
 }
 
-const verifyClientEndpoint = computed({
-  get: (): string[] => props.data.verify_client_endpoint ?? [],
-  set: (v: string[]) => { props.data.verify_client_endpoint = v },
-})
-
-const optionVerifyCE = computed({
-  get: () => props.data.verify_client_endpoint != undefined,
-  set: (v: boolean) => { props.data.verify_client_endpoint = v ? [] : undefined },
-})
 const optionVerifyCU = computed({
   get: () => props.data.verify_client_url != undefined,
   set: (v: boolean) => { props.data.verify_client_url = v ? [{ url: '' }] : undefined },

@@ -24,7 +24,7 @@
 
     <!-- oom-killer watches the process rather than listening on a socket. -->
     <Listen v-if="!NoListen.includes(srv.type)" :data="srv" :inTags="inTags" />
-    <Derp v-if="srv.type == SrvTypes.DERP" :data="srv" :tsTags="tsTags" :inTags="inTags" />
+    <Derp v-if="srv.type == SrvTypes.DERP" :data="srv" :inTags="inTags" />
     <SSMapi v-if="srv.type == srvTypes.SSMAPI" :data="srv" :ssTags="ssTags" />
     <Ocm v-if="srv.type == srvTypes.OCM" :data="srv" />
     <Ccm v-if="srv.type == srvTypes.CCM" :data="srv" />
@@ -60,7 +60,6 @@ const props = defineProps<{
   id: number
   data: string
   inTags?: string[]
-  tsTags?: string[]
   ssTags?: string[]
   tlsConfigs?: any[]
 }>()

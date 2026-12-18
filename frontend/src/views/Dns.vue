@@ -3,9 +3,7 @@
     :open="dnsDrawer.open"
     :index="dnsDrawer.index"
     :data="dnsDrawer.data"
-    :ts-tags="tsTags"
     :rslvd-tags="rslvdTags"
-    :ocv-tags="ocvTags"
     @close="dnsDrawer.open = false"
     @save="saveDnsDrawer"
   />
@@ -226,15 +224,6 @@ const saveConfig = async () => {
   }
   loading.value = false
 }
-
-const tsTags = computed((): string[] => {
-  return Data().endpoints?.filter((e: any) => e.type == 'tailscale').map((e: any) => e.tag)
-})
-
-// OpenConnect and OpenVPN DNS servers name the endpoint whose pushed
-// resolvers they use, the same way the tailscale one does.
-const ocvTags = computed((): string[] =>
-  Data().endpoints?.filter((o: any) => ['openconnect', 'openvpn-client'].includes(o.type))?.map((o: any) => o.tag) ?? [])
 
 const rslvdTags = computed((): string[] => {
   return Data().services?.filter((e: any) => e.type == 'resolved').map((e: any) => e.tag)

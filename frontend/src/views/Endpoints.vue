@@ -4,7 +4,6 @@
     :id="drawer.id"
     :data="drawer.data"
     :tags="endpointTags"
-    :tls-configs="tlsConfigs"
     @close="drawer.visible = false"
   />
   <StatsModal
@@ -40,7 +39,7 @@
         :key="item.tag"
         :title="item.tag"
         :type="item.type"
-        :color="item.type === 'tailscale' ? 'var(--violet)' : 'var(--cyan)'"
+        color="var(--cyan)"
         icon="endpoint"
         :rows="cardRows(item)"
       >
@@ -102,8 +101,6 @@ const dataStore = Data()
 const endpoints = computed((): Endpoint[] => <Endpoint[]>dataStore.endpoints)
 
 const endpointTags = computed((): string[] => endpoints.value?.map((o: Endpoint) => o.tag))
-// The OpenConnect/OpenVPN endpoints reference a panel TLS config by id.
-const tlsConfigs = computed((): any[] => dataStore.tlsConfigs)
 
 const onlines = computed(() => [
   ...dataStore.onlines.inbound ?? [],

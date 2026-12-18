@@ -4,7 +4,6 @@
     :id="drawer.id"
     :data="drawer.data"
     :in-tags="inTags"
-    :ts-tags="tsTags"
     :ss-tags="ssTags"
     :tls-configs="tlsConfigs"
     @close="drawer.visible = false"
@@ -56,9 +55,6 @@ const dataStore = Data()
 
 // ---------------- store data ----------------
 const services = computed((): Srv[] => <Srv[]>dataStore.services)
-
-const tsTags = computed((): string[] =>
-  dataStore.endpoints?.filter((o: any) => o.type == 'tailscale')?.map((o: any) => o.tag))
 
 const ssTags = computed((): string[] =>
   dataStore.inbounds?.filter((o: any) => o.type == 'shadowsocks' && !o.users)?.map((o: any) => o.tag))

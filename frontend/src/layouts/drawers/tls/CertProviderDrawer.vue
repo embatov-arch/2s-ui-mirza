@@ -25,9 +25,6 @@
 
     <Acme v-if="form.type === 'acme'" :data="form" />
     <OriginCa v-else-if="form.type === 'cloudflare-origin-ca'" :data="form" />
-    <Field v-else :label="$t('tls.provider.endpoint')" :hint="$t('tls.provider.endpointHint')">
-      <input class="input mono" v-model="tailscaleEndpoint" />
-    </Field>
   </MDrawer>
 </template>
 
@@ -83,11 +80,6 @@ const types = computed((): { title: string; value: CertProviderType }[] => {
 const providerType = computed({
   get: () => form.value.type,
   set: (t: CertProviderType) => { form.value = createCertProvider(t, form.value.tag) },
-})
-
-const tailscaleEndpoint = computed({
-  get: () => (<any>form.value).endpoint ?? '',
-  set: (v: string) => { (<any>form.value).endpoint = v.length > 0 ? v : undefined },
 })
 
 const tagError = computed((): string => {

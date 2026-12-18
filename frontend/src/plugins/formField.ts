@@ -37,7 +37,6 @@ export function optionField<T>(
 ): WritableComputedRef<boolean> {
   return computed({
     // Loose `!= undefined`, so a default of '' or 0 still reads as present.
-    // Tailscale.vue uses strict `!==` throughout — don't convert it with this.
     get: () => owner()?.[key] != undefined,
     set: (v: boolean) => {
       const o = owner()

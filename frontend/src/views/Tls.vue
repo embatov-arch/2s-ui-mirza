@@ -203,7 +203,6 @@ const providerUsers = (tag: string): string[] =>
 
 const providerTypeNames: Record<string, string> = {
   acme: 'ACME',
-  tailscale: 'Tailscale',
   'cloudflare-origin-ca': 'Cloudflare Origin CA',
 }
 const providerTypeName = (type: string): string => providerTypeNames[type] ?? type

@@ -30,12 +30,7 @@ export const DnsTypes = {
   HTTP3: 'h3',
   DHCP: 'dhcp',
   FakeIP: 'fakeip',
-  Tailscale: 'tailscale',
   Resolved: 'resolved',
-  // Resolve through the DNS an OpenConnect or OpenVPN endpoint was handed by
-  // its server, the same shape tailscale's server already has.
-  OpenConnect: 'openconnect',
-  OpenVPN: 'openvpn',
 }
 
 export type DnsType = typeof DnsTypes[keyof typeof DnsTypes]
@@ -62,10 +57,7 @@ const defaultValues: Record<DnsType, DnsServer> = {
   predefined: { type: 'predefined', rcode: 'NOERROR' },
   dhcp: { type: 'dhcp' },
   fakeip: { type: 'fakeip', inet4_range: '198.18.0.0/15', inet6_range: 'fc00::/18' },
-  tailscale: { type: 'tailscale' },
   resolved: { type: 'resolved' },
-  openconnect: { type: 'openconnect' },
-  openvpn: { type: 'openvpn' },
 }
 export function createDnsServer<T extends DnsServer>(type: string, json?: Partial<T>): DnsServer {
   // Deep copy: a shallow spread hands every new server the very same nested
