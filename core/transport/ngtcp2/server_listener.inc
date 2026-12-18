@@ -68,7 +68,34 @@ static void mq_server_cid_remove(mq_server_slot *s,const ngtcp2_cid *cid){
     if(*b)*b=e->bucket_next;
     free(e);
 }
+static int mq_listener_send(mq_server_listener *,mq_engine *);
+
+/* Notify the authenticated peer before releasing its socket and keys.
+ * Use QUIC's selected path and the same obfuscation as ordinary packets. */
+static void mq_server_close_peer(mq_server_slot *s){
+    mq_engine *p=s->engine;
+    if(!p||!p->conn||!ngtcp2_conn_get_handshake_completed2(p->conn))return;
+    ngtcp2_path_storage path;
+    ngtcp2_path_storage_zero(&path);
+    ngtcp2_ccerr err;
+    ngtcp2_ccerr_default(&err);
+    ngtcp2_ccerr_set_application_error(&err,0,NULL,0);
+    ngtcp2_ssize n=ngtcp2_conn_write_connection_close(p->conn,&path.path,NULL,
+        p->packet,MQ_PACKET,&err,mq_now());
+    if(n<=0||!path.path.remote.addr||!path.path.remote.addrlen||
+       path.path.remote.addrlen>sizeof(p->server_tx_peer))return;
+    free(p->gecko_frames);
+    p->gecko_frames=NULL;p->gecko_count=p->gecko_sent=p->gecko_cap=0;
+    p->server_tx_peer_len=path.path.remote.addrlen;
+    memcpy(&p->server_tx_peer,path.path.remote.addr,p->server_tx_peer_len);
+    p->pending_packet=p->segment=(size_t)n;
+    p->pending_offset=0;
+    if(mq_obfs_group(p,&p->pending_packet,&p->segment))return;
+    while(p->pending_packet&&mq_listener_send(s->owner,p)>0){}
+}
+
 static void mq_server_slot_free(mq_server_slot *s){
+    if(s->owner)mq_server_close_peer(s);
     if(s->engine){s->engine->server_slot=NULL;mq_free(s->engine);}
     while(s->cids){ngtcp2_cid cid=s->cids->cid;mq_server_cid_remove(s,&cid);}
     free(s);

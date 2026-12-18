@@ -323,7 +323,9 @@ func (p *mirzaPacketConn) WriteTo(data []byte, addr net.Addr) (int, error) {
 		return 0, e
 	}
 	p.seq++
-	if err := p.s.conn.SendTUICDatagram(ctx, uint16(p.id), p.seq, first.Bytes(), data); err != nil {
+	send:=p.s.conn.SendTUICDatagram
+ if p.s.owner.streamRelay {send=p.s.conn.SendTUICStream}
+ if err := send(ctx, uint16(p.id), p.seq, first.Bytes(), data); err != nil {
 		return 0, mirzaOperationError(ctx, err)
 	}
 	return len(data), nil

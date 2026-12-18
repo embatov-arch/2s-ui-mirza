@@ -5,14 +5,14 @@
  * peer paths. Static TLS files; live certificate reload and panel routing
  * remain adapter responsibilities. */
 #define MQ_SERVER_CID_LEN 12
-struct mq_server_tls {SSL_CTX *ctx;};
+struct mq_server_tls {SSL_CTX *ctx; int tuic,cc; uint8_t alpn[256];};
 
 static int mq_server_alpn(SSL *ssl,const unsigned char **out,unsigned char *outlen,
                            const unsigned char *in,unsigned int len,void *arg){
-    (void)ssl;(void)arg;
+    (void)ssl;mq_server_tls *tls=arg;
     for(unsigned int i=0;i<len;){
         unsigned int n=in[i++];if(!n||n>len-i)return SSL_TLSEXT_ERR_ALERT_FATAL;
-        if(n==2&&in[i]=='h'&&in[i+1]=='3'){*out=in+i;*outlen=2;return SSL_TLSEXT_ERR_OK;}
+        if(n==tls->alpn[0]&&!memcmp(in+i,tls->alpn+1,n)){*out=in+i;*outlen=n;return SSL_TLSEXT_ERR_OK;}
         i+=n;
     }
     return SSL_TLSEXT_ERR_ALERT_FATAL;
@@ -25,7 +25,8 @@ mq_server_tls *mq_server_tls_new(const char *cert,const char *key){
        SSL_CTX_use_certificate_chain_file(t->ctx,cert)!=1||
        SSL_CTX_use_PrivateKey_file(t->ctx,key,SSL_FILETYPE_PEM)!=1||
        SSL_CTX_check_private_key(t->ctx)!=1){mq_server_tls_free(t);return NULL;}
-    SSL_CTX_set_alpn_select_cb(t->ctx,mq_server_alpn,NULL);
+    memcpy(t->alpn,"\002h3",3);t->cc=2;
+    SSL_CTX_set_alpn_select_cb(t->ctx,mq_server_alpn,t);
     return t;
 }
 void mq_server_tls_free(mq_server_tls *t){if(t){if(t->ctx)SSL_CTX_free(t->ctx);free(t);}}
@@ -50,7 +51,8 @@ mq_engine *mq_server_accept(mq_server_tls *tls,const struct mq_server_addr *loca
     mq_engine *p=calloc(1,sizeof(*p));if(!p)return NULL;
     p->server=1;p->fd=p->prev_fd=-1;p->h3_mode=1;p->server_max_streams=256;
     p->server_initial_dcid=hd.dcid;
-    p->alpn[0]=2;p->alpn[1]='h';p->alpn[2]='3';
+    memcpy(p->alpn,tls->alpn,sizeof(p->alpn));p->tuic=tls->tuic;
+    if(p->tuic)p->h3_mode=0;
     p->tx_limit=budget/2;p->rx_limit=budget/8*3;p->d_limit=budget/16;p->rx_credit=p->rx_limit/2;
     socklen_t ll=mq_server_sockaddr(&p->local,local),rl=mq_server_sockaddr(&p->remote,peer);
     if(!ll||!rl)goto fail;
@@ -73,19 +75,19 @@ mq_engine *mq_server_accept(mq_server_tls *tls,const struct mq_server_addr *loca
     cb.acked_stream_data_offset=mq_acked;cb.stream_close=mq_stream_closed;
     cb.stream_open=mq_server_stream_open;cb.remove_connection_id=mq_server_retire_cid;
     ngtcp2_settings settings;ngtcp2_settings_default(&settings);
-    settings.initial_ts=mq_now();settings.cc_algo=NGTCP2_CC_ALGO_BBR;
+    settings.initial_ts=mq_now();settings.cc_algo=tls->cc==0?NGTCP2_CC_ALGO_RENO:tls->cc==1?NGTCP2_CC_ALGO_CUBIC:NGTCP2_CC_ALGO_BBR;
     settings.max_tx_udp_payload_size=MQ_PACKET;settings.max_window=p->rx_credit;settings.max_stream_window=p->rx_credit;
     ngtcp2_transport_params params;ngtcp2_transport_params_default(&params);
     params.original_dcid=hd.dcid;params.original_dcid_present=1;
-    params.initial_max_streams_bidi=p->server_max_streams;params.initial_max_streams_uni=3;
+    params.initial_max_streams_bidi=p->server_max_streams;params.initial_max_streams_uni=p->tuic?128:3;
     params.initial_max_stream_data_bidi_local=65536;params.initial_max_stream_data_bidi_remote=65536;
-    params.initial_max_stream_data_uni=65536;params.initial_max_data=1048576;
+    params.initial_max_stream_data_uni=p->tuic?65804:65536;params.initial_max_data=1048576;
     params.max_datagram_frame_size=MQ_PACKET;params.max_idle_timeout=30*NGTCP2_SECONDS;
     ngtcp2_cid scid={0};scid.datalen=MQ_SERVER_CID_LEN;
     if(RAND_bytes(scid.data,scid.datalen)!=1)goto fail;
     if(ngtcp2_conn_server_new(&p->conn,&hd.scid,&scid,&p->path,hd.version,&cb,&settings,&params,NULL,p)!=0)goto fail;
     ngtcp2_conn_set_tls_native_handle(p->conn,p->ssl);
-    if(mq_h3_prepare(p)!=0||mq_server_input(p,peer,initial,len)<0)goto fail;
+    if((!p->tuic&&mq_h3_prepare(p)!=0)||mq_server_input(p,peer,initial,len)<0)goto fail;
     return p;
 fail:
     p->failed=1;mq_free(p);return NULL;
@@ -120,8 +122,8 @@ int mq_server_tick(mq_engine *p){
     uint64_t now=mq_now();
     if(ngtcp2_conn_get_expiry2(p->conn)<=now&&ngtcp2_conn_handle_expiry(p->conn,now)!=0)goto fail;
     int ready=mq_ready(p);if(ready<0)goto fail;
-    if(ready&&!p->h3_bound&&mq_h3_bind(p)!=0)goto fail;
-    if(mq_h3_pump(p)<0)goto fail;
+    if(p->h3&&ready&&!p->h3_bound&&mq_h3_bind(p)!=0)goto fail;
+    if(p->h3&&mq_h3_pump(p)<0)goto fail;
     for(mq_stream *s=p->streams,*next;s;s=next){
         next=s->next;if(s->closed&&(s->abandoned||s->detached)&&!s->rx_len)mq_release(p,s->id);
     }

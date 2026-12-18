@@ -42,12 +42,12 @@ echo "comparing core/protocol/ against sing-box $VERSION"
 
 # Files that are ours rather than copies, so there is nothing upstream to
 # compare them with.
-LOCAL_ONLY="users.go forwarded.go"
+LOCAL_ONLY="users.go forwarded.go inbound_native_linux.go conn_native_linux.go tuic_native_linux.go"
 
 # Protocol directories that are ours as a whole: upstream sing-box has no such
 # protocol, so nothing in them is a copy. mieru (issue #288) is built on the
 # mieru library, not on any sing-box file.
-LOCAL_DIRS="mieru"
+LOCAL_DIRS="mieru tuicnative"
 
 # Lines each copy is expected to differ by, beyond the shared header comment,
 # keyed by "<protocol>/<file>". These are not a tolerance: each is the exact

@@ -27,7 +27,8 @@ type mirzaClient struct {
 	cc                       mq.CongestionControl
 	uuid                     [16]byte
 	heartbeat                time.Duration
-	hysteria2, udpDisabled    bool
+	hysteria2, udpDisabled, streamRelay bool
+ insecure,browser bool
 	salamander string
 	gecko bool
 	geckoMin,geckoMax int
@@ -101,7 +102,7 @@ func (c *mirzaClient) openSession(ctx context.Context) (*mirzaSession, error) {
 	if e != nil {
 		return nil, e
 	}
-	conn, e := mq.DialEventFileWithMode(ctx, file, c.ca, c.host, c.alpn, c.cc,c.salamander,c.gecko,c.geckoMin,c.geckoMax,c.hysteria2)
+	conn,e:=mq.DialProxy(ctx,file,c.ca,c.host,c.alpn,c.cc,c.salamander,c.gecko,c.geckoMin,c.geckoMax,c.hysteria2,c.insecure,c.browser)
 	if e != nil {
 		return nil, e
 	}
@@ -290,9 +291,11 @@ func (s *mirzaSession) heartbeats(d time.Duration) {
 }
 func (s *mirzaSession) receive() {
 	defer s.close()
-	buf := make([]byte, 65536)
+	recv:=s.conn.ReceiveDatagram
+ if s.owner.streamRelay {recv=s.conn.ReceiveTUICStream}
+ buf := make([]byte, 65804)
 	for {
-		n, e := s.conn.ReceiveDatagram(s.ctx, buf)
+		n, e := recv(s.ctx, buf)
 		if e != nil {
 			return
 		}

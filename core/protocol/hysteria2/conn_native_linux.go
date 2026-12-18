@@ -46,6 +46,7 @@ func(c *nativeStreamConn) reply(ok bool,msg string)error{
  for{
   h.mu.Lock()
   if c.closed||c.s.dead{h.mu.Unlock();return net.ErrClosed}
+  if h.tuic!=nil&&!ok{e:=c.s.handle.Abort(c.id,0);h.signalLocked();h.mu.Unlock();return e}
   if c.replied{h.mu.Unlock();if ok{return nil};return os.ErrInvalid}
   if !c.wd.IsZero()&&!time.Now().Before(c.wd){h.mu.Unlock();return os.ErrDeadlineExceeded}
   accepted,e:=c.s.handle.ReplyTCP(c.id,ok,msg)
@@ -106,6 +107,7 @@ type nativePacketConn struct{
  id uint32
  sequence uint16
  queue []nativePacket
+ stream bool
  rasm mq.Hysteria2Reassembly
  closed,started bool
  last,rd,wd time.Time
@@ -155,7 +157,11 @@ func(p *nativePacketConn) WritePacket(b *buf.Buffer,dst M.Socksaddr)error{
   if p.closed||p.s.dead{h.mu.Unlock();return net.ErrClosed}
   if !p.wd.IsZero()&&!time.Now().Before(p.wd){h.mu.Unlock();return os.ErrDeadlineExceeded}
   seq:=p.sequence+1;if seq==0{seq++}
-  accepted,e:=p.s.handle.SendHysteria2(p.id,seq,dst.String(),b.Bytes())
+  var accepted bool
+  var e error
+  if h.tuic!=nil{accepted,e=p.sendTUIC(seq,dst,b.Bytes())}else{
+   accepted,e=p.s.handle.SendHysteria2(p.id,seq,dst.String(),b.Bytes())
+  }
   if accepted{p.sequence=seq;p.last=time.Now();h.wake.Signal();h.mu.Unlock();return nil}
   if e!=nil{h.mu.Unlock();return e}
   ch,d:=h.changed,p.wd;h.mu.Unlock()

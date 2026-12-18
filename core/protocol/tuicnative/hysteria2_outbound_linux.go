@@ -57,7 +57,7 @@ func NewHysteria2Outbound(ctx context.Context,router adapter.Router,logger log.C
     if options.BBRProfile!=""&&options.BBRProfile!="standard"{
         return nil,errors.New("native Hysteria2: BBR profile not implemented")
     }
-    if !options.DisableChromeParrot{return nil,errors.New("native Hysteria2: set disable_chrome_parrot=true; native TLS does not implement Chrome imitation")}
+
     if len(t.ALPN)>0&&(len(t.ALPN)!=1||t.ALPN[0]!="h3"){return nil,errors.New("native Hysteria2 requires h3 ALPN")}
     host:=t.ServerName
     if host==""{host=options.Server}
@@ -70,6 +70,8 @@ func NewHysteria2Outbound(ctx context.Context,router adapter.Router,logger log.C
     network:=options.Network.Build()
     client:=newMirzaClient(ctx,d,options.ServerOptions.Build(),ca,host,"h3",mq.BBR,[16]byte{},options.Password,0)
     client.hysteria2=true
+    client.insecure=t.Insecure
+    client.browser=!options.DisableChromeParrot
     client.upBPS,client.downBPS=uint64(options.UpMbps)*125000,uint64(options.DownMbps)*125000
     client.brutalDebug=options.BrutalDebug
     client.salamander=salamander

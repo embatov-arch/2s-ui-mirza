@@ -38,11 +38,18 @@ func TestZeptunNetworkServer(t *testing.T){
   "outbounds":[]any{map[string]any{"type":"direct","tag":"direct"}},
   "route":map[string]any{"final":"direct"},
  }
+ config["inbounds"]=append(config["inbounds"].([]any),map[string]any{
+  "type":"tuic","tag":"tuic-server","listen":"198.18.1.2","listen_port":5444,
+  "users":[]any{map[string]any{"name":"test","password":"test-password","uuid":"12345678-1234-4321-8123-123456789abc"}},
+  "tls":map[string]any{"enabled":true,"alpn":[]string{"h3"},"certificate_path":filepath.Join(dir,"cert.pem"),"key_path":filepath.Join(dir,"key.pem")}})
  b,e:=json.Marshal(config);if e!=nil{t.Fatal(e)}
  c:=NewCore();if e=c.Start(b);e!=nil{t.Fatal(e)};defer c.Stop()
  inbound,ok:=c.GetInstance().Inbound().Get("hy-server");if !ok{t.Fatal("missing Hysteria2 inbound")}
  native,ok:=inbound.(interface{NativeServerActive()bool});if !ok||!native.NativeServerActive(){t.Fatalf("native Hysteria2 listener inactive: %T",inbound)}
  fmt.Fprintln(os.Stderr,"NATIVE_HY2_ACTIVE=1")
+ tuic,ok:=c.GetInstance().Inbound().Get("tuic-server");if !ok{t.Fatal("missing TUIC inbound")}
+ native,ok=tuic.(interface{NativeServerActive()bool});if !ok||!native.NativeServerActive(){t.Fatalf("native TUIC listener inactive: %T",tuic)}
+ fmt.Fprintln(os.Stderr,"NATIVE_TUIC_ACTIVE=1")
  if e=os.WriteFile(filepath.Join(dir,"ready"),[]byte("ready"),0600);e!=nil{t.Fatal(e)}
  // The driver ends the isolated server after the client exits.
  time.Sleep(90*time.Second)
@@ -50,13 +57,19 @@ func TestZeptunNetworkServer(t *testing.T){
 func TestZeptunNetworkClient(t *testing.T){
  if os.Getenv("MIRZA_ZEPTUN_ROLE")!="client"{t.Skip("requires isolated E2E namespace")}
  dir:=os.Getenv("MIRZA_ZEPTUN_TEST_DIR")
- for _,outbound:=range []string{"direct","hy2"}{t.Run(outbound,func(t *testing.T){
+ for _,outbound:=range []string{"direct","hy2","tuic-native","tuic-quic"}{t.Run(outbound,func(t *testing.T){
   outbounds:=[]any{map[string]any{"type":"direct","tag":"direct","routing_mark":4660}}
   if outbound=="hy2"{outbounds=append(outbounds,map[string]any{
     "type":"hysteria2","tag":"hy2","server":"198.18.1.2","server_port":5443,
     "password":"test-password","disable_chrome_parrot":true,
     "tls":map[string]any{"enabled":true,"server_name":"t.example.com","alpn":[]string{"h3"},"certificate_path":filepath.Join(dir,"cert.pem")},
    })}
+  if outbound=="tuic-native"||outbound=="tuic-quic"{
+   outbounds=append(outbounds,map[string]any{
+    "type":"tuic","tag":outbound,"server":"198.18.1.2","server_port":5444,
+    "password":"test-password","uuid":"12345678-1234-4321-8123-123456789abc","udp_relay_mode":outbound[5:],
+    "tls":map[string]any{"enabled":true,"server_name":"t.example.com","alpn":[]string{"h3"},"certificate_path":filepath.Join(dir,"cert.pem")}})
+  }
   b,e:=json.Marshal(map[string]any{
    "log":map[string]any{"level":"debug"},
    "inbounds":[]any{map[string]any{"type":"tun","tag":"tun-in","interface_name":"btun","address":[]string{"198.18.2.1/30"},"mtu":9000,"dns_mode":"disabled"}},

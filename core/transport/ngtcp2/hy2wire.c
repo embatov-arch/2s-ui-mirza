@@ -549,11 +549,11 @@ void hy2_rasm_free(struct hy2_rasm **head) {
     }
 }
 
-uint8_t *hy2_rasm_feed(struct hy2_rasm **head, const struct hy2_udp_msg *m, uint64_t now_ms, size_t pre,
-                       size_t *total) {
+static uint8_t *rasm_feed(struct hy2_rasm **head, const struct hy2_udp_msg *m, uint64_t now_ms, size_t pre,
+                       size_t *total, size_t limit) {
     if (!head || !m || !total) return NULL;
     *total = 0;
-    if (!m->nfrag || m->frag >= m->nfrag || m->n > 65507 || (!m->data && m->n)) return NULL;
+    if (!m->nfrag || m->frag >= m->nfrag || m->n > limit || (!m->data && m->n)) return NULL;
     if(!memchr(m->addr,0,sizeof m->addr))return NULL;
     struct hy2_rasm *r = NULL, **pp = head, **oldest = head;
     unsigned count = 0;
@@ -595,7 +595,7 @@ uint8_t *hy2_rasm_feed(struct hy2_rasm **head, const struct hy2_udp_msg *m, uint
         *head = r;
     }
     if (r->fr[m->frag].p) return NULL;                  /* повтор фрагмента */
-    if (m->n > 65507u - r->total) {
+    if (m->n > limit - r->total) {
         for (pp = head; *pp != r; pp = &(*pp)->next) {}
         *pp = r->next; rasm_free_one(r); return NULL;
     }
@@ -626,4 +626,22 @@ uint8_t *hy2_rasm_feed(struct hy2_rasm **head, const struct hy2_udp_msg *m, uint
     }
     rasm_free_one(r);
     return blk;
+}
+
+uint8_t *hy2_rasm_feed(struct hy2_rasm **head,const struct hy2_udp_msg *m,
+                       uint64_t now,size_t pre,size_t *total){
+    return rasm_feed(head,m,now,pre,total,65507);
+}
+
+/* Only TUIC fragment zero carries the destination. Preserve its binary
+ * address as a prefix until all fragments have arrived in any order. */
+uint8_t *tuic_rasm_feed(struct hy2_rasm **head,const uint8_t *b,size_t n,
+                        uint64_t now,size_t *total){
+    if(n<11||b[0]!=5||b[1]!=2||b[6]<2||b[7]>=b[6])return NULL;
+    size_t size=((size_t)b[8]<<8)|b[9];
+    if(size>n-11||n-10-size>259||n-10>65535)return NULL;
+    if(b[7]&&(n!=11+size||b[10]!=255))return NULL;
+    struct hy2_udp_msg m={.pkt=(b[4]<<8)|b[5],.frag=b[7],.nfrag=b[6],
+        .data=b+(b[7]?11:10),.n=b[7]?size:n-10};
+    return rasm_feed(head,&m,now,0,total,65507+259);
 }

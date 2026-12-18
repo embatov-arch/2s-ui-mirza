@@ -60,6 +60,12 @@ func NewFileWithMode(file *os.File,ca,host,alpn string,cc CongestionControl,pass
     return newFileWithH3Mode(file,ca,host,alpn,cc,password,gecko,minp,maxp,mode)
 }
 func newFileWithH3Mode(file *os.File,ca,host,alpn string,cc CongestionControl,password string,gecko bool,minp,maxp,h3Mode int)(*Conn,error){
+    return newFileTLS(file,ca,host,alpn,cc,password,gecko,minp,maxp,h3Mode,false,false)
+}
+func newFileTLS(file *os.File,ca,host,alpn string,cc CongestionControl,password string,gecko bool,minp,maxp,h3Mode int,insecure,browser bool)(*Conn,error){
+    var skip,profile C.int
+    if insecure {skip=1}
+    if browser {profile=1}
 	a, h, l := C.CString(ca), C.CString(host), C.CString(alpn)
 	defer C.free(unsafe.Pointer(a))
 	defer C.free(unsafe.Pointer(h))
@@ -71,7 +77,7 @@ func newFileWithH3Mode(file *os.File,ca,host,alpn string,cc CongestionControl,pa
     if gecko {mode=1}
     if minp<0||maxp<0||minp>2048||maxp>2048 {file.Close();return nil,errors.New("invalid Gecko packet size")}
 	h3:=C.int(h3Mode)
-	engine := C.mq_new_with_mode(C.int(file.Fd()), a, h, l, C.int(cc),p,mode,C.uint(minp),C.uint(maxp),h3)
+	engine := C.mq_new_tls(C.int(file.Fd()), a, h, l, C.int(cc),p,mode,C.uint(minp),C.uint(maxp),h3,skip,profile)
 	if engine == nil {
 		file.Close()
 		return nil, errors.New("native QUIC init failed")

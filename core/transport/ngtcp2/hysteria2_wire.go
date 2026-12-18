@@ -129,3 +129,11 @@ func (r *Hysteria2Reassembly) Feed(b []byte,now uint64)([]byte,bool) {
     return C.GoBytes(unsafe.Pointer(out),C.int(n)),true
 }
 func (r *Hysteria2Reassembly) Close(){C.hy2_rasm_free(&r.head)}
+
+func (r *Hysteria2Reassembly) FeedTUIC(b []byte,now uint64) []byte {
+    var n C.size_t
+    out:=C.tuic_rasm_feed(&r.head,ptr(b),C.size_t(len(b)),C.uint64_t(now),&n)
+    if out==nil{return nil}
+    defer C.free(unsafe.Pointer(out))
+    return C.GoBytes(unsafe.Pointer(out),C.int(n))
+}

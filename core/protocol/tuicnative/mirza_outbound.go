@@ -37,8 +37,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	}
 	t := options.TLS
 	if e:=validateNativeOptions(t, options.QUICOptions);e!=nil{return nil,e}
-	if options.UDPRelayMode != "" && options.UDPRelayMode != "native" {
-		return nil, errors.New("mirzaquic: use native DATAGRAM relay in this build")
+	if options.UDPRelayMode != "" && options.UDPRelayMode != "native" && options.UDPRelayMode != "quic" {
+		return nil, errors.New("mirzaquic: unknown UDP relay mode")
 	}
 	if options.ZeroRTTHandshake {
 		return nil, errors.New("mirzaquic: 0-RTT not implemented")
@@ -86,8 +86,10 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, e
 	}
 	client := newMirzaClient(ctx, d, options.ServerOptions.Build(), ca, host, alpn, cc, [16]byte(user), options.Password, time.Duration(options.Heartbeat))
+	client.insecure = t.Insecure
+	client.streamRelay = options.UDPRelayMode == "quic"
 	logger.Info("mirzaquic native TUIC outbound enabled (ngtcp2)")
 	return &Outbound{Adapter: outbound.NewAdapterWithDialerOptions(C.TypeTUIC, tag, options.Network.Build(), options.DialerOptions), logger: logger, client: client, udpStream: options.UDPOverStream}, nil
 }
 
-func validateNativeOptions(t *option.OutboundTLSOptions,q option.QUICOptions) error {return mq.ValidateOptions(t,q)}
+func validateNativeOptions(t *option.OutboundTLSOptions,q option.QUICOptions) error {copyTLS:=*t;copyTLS.Insecure=false;return mq.ValidateOptions(&copyTLS,q)}

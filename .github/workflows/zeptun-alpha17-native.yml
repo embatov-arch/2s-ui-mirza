@@ -159,18 +159,19 @@ jobs:
           export LD_LIBRARY_PATH="$RUNNER_TEMP/zeptun/zig-out/lib:${LD_LIBRARY_PATH:-}"
           tags=with_ngtcp2,with_zeptun,with_zeptun_native,with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_usbip
           go test -mod=mod -tags "$tags" -ldflags=-checklinkname=0 -c -o "$RUNNER_TEMP/zeptun-e2e" ./core
+          "$RUNNER_TEMP/zeptun-e2e" -test.run "^(TestNativeTUICInterop|TestRemovingAQUICInboundTellsItsClients|TestObfuscatedQUICInboundsAnswerTheirClients)$" -test.v
           go list -mod=mod -tags "$tags" -deps -f '{{.ImportPath}} {{join .Imports " "}}' ./core > "$RUNNER_TEMP/native-all-deps"
           if grep -E '^github.com/sagernet/sing-box/protocol/tun ' "$RUNNER_TEMP/native-all-deps"; then
             echo "Legacy TUN inbound package still reachable" >&2
             exit 1
           fi
-          go list -mod=mod -tags "$tags" -f '{{range .Imports}}{{println .}}{{end}}' ./core/protocol/hysteria2 > "$RUNNER_TEMP/native-hy2-inbound-imports"
+          go list -mod=mod -tags "$tags" -f '{{range .Imports}}{{println .}}{{end}}' ./core/protocol/hysteria2 ./core/protocol/tuic > "$RUNNER_TEMP/native-hy2-inbound-imports"
           if grep -E '^github.com/(sagernet/(sing-quic|quic-go)|quic-go/quic-go)(/|$)' "$RUNNER_TEMP/native-hy2-inbound-imports"; then
-            echo "Legacy QUIC imported directly by native Hysteria2 inbound" >&2
+            echo "Legacy QUIC imported directly by native Hysteria2 or TUIC inbound" >&2
             exit 1
           fi
           echo "Remaining sing-tun and legacy QUIC importers:"
           grep -E ' github.com/(sagernet/(sing-tun|sing-quic|quic-go)|quic-go/quic-go)(/| |$)' "$RUNNER_TEMP/native-all-deps" || true
-      - name: Actual TUN TCP/UDP through Direct and native Hysteria2
+      - name: Actual TUN TCP/UDP through native Hysteria2 and TUIC DATAGRAM and STREAM
         run: |
           sudo -n env LD_LIBRARY_PATH="$RUNNER_TEMP/zeptun/zig-out/lib" bash scripts/test-zeptun-e2e.sh "$RUNNER_TEMP/zeptun-e2e"

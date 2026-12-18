@@ -7,7 +7,14 @@
     if (ngtcp2_crypto_boringssl_configure_client_context(ctx) != 0)
         goto done;
 
-    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    SSL_CTX_set_verify(ctx, insecure ? SSL_VERIFY_NONE : SSL_VERIFY_PEER, NULL);
+    if(browser){
+        SSL_CTX_set_grease_enabled(ctx,1);
+        SSL_CTX_set_permute_extensions(ctx,1);
+        static const uint16_t groups[]={SSL_GROUP_X25519_MLKEM768,SSL_GROUP_X25519,
+            SSL_GROUP_SECP256R1,SSL_GROUP_SECP384R1};
+        if(!SSL_CTX_set1_group_ids(ctx,groups,4))goto done;
+    }
 
     static const uint16_t mq_signature_algorithms[] = {
         SSL_SIGN_ECDSA_SECP256R1_SHA256,
@@ -32,7 +39,7 @@
     fprintf(stderr, "TLS_SIGNATURE_ALGORITHMS=OK\n");
 
 
-    if (mq_load_trust(ctx, ca_file) != 1)
+    if (!insecure && mq_load_trust(ctx, ca_file) != 1)
         goto done;
 
     ssl = SSL_new(ctx);
@@ -99,10 +106,10 @@
     ngtcp2_transport_params_default(&params);
 
     params.initial_max_streams_bidi = 0;
-    params.initial_max_streams_uni = http3 ? 3 : 0;
+    params.initial_max_streams_uni = http3 == 4 ? 128 : http3 ? 3 : 0;
     params.initial_max_stream_data_bidi_local = 65536;
     params.initial_max_stream_data_bidi_remote = 65536;
-    params.initial_max_stream_data_uni = 65536;
+    params.initial_max_stream_data_uni = http3 == 4 ? 65804 : 65536;
     params.initial_max_data = 1048576;
     params.max_datagram_frame_size = 1452;
     params.max_idle_timeout = 30 * NGTCP2_SECONDS;

@@ -39,6 +39,7 @@ type Inbound struct{
  router adapter.Router
  logger log.ContextLogger
  listener *listener.Listener
+ tuic *tuicConfig
  options option.Hysteria2InboundOptions
  tx,rx uint64
  udpTimeout time.Duration
@@ -61,6 +62,8 @@ type nativeSession struct{
  user string
  credential [32]byte
  peer *net.UDPAddr
+ deadline time.Time
+ uuid [16]byte
  requests map[int64]*mq.ServerTCPRequest
  packets map[uint32]*nativePacketConn
 }
@@ -115,13 +118,16 @@ func(h *Inbound) Start(stage adapter.StartStage,scope *adapter.Scope)error{
  fd,e:=udp.File();if e!=nil{return e}
  n,e:=mq.NewServerListener(fd,h.options.TLS.CertificatePath,h.options.TLS.KeyPath,nativeSessionLimit,nativeSessionBudget)
  if e!=nil{return e}
+ if h.tuic!=nil{
+  if e=n.ConfigureTUIC(h.tuic.alpn,h.tuic.cc);e!=nil{n.Close();return e}
+ }
  if o:=h.options.Obfs;o!=nil{
   if e=n.ConfigureObfs(o.Password,o.Type=="gecko",o.GeckoOptions.MinPacketSize,o.GeckoOptions.MaxPacketSize);e!=nil{n.Close();return e}
  }
  w,e:=mq.NewServerWake();if e!=nil{n.Close();return e}
  h.mu.Lock();h.native=n;h.wake=w;h.mu.Unlock()
  scope.Add(h.closeNative)
- h.logger.Info("native Hysteria2 inbound enabled (ngtcp2/nghttp3)")
+ h.logger.Info("native ",h.Type()," inbound enabled (ngtcp2)")
  go h.loop()
  return nil
 }
@@ -176,7 +182,7 @@ func(h *Inbound) loop(){
   h.notifyLocked();h.mu.Unlock();close(h.done)
  }()
  for !h.stopping{
-  if _,e:=h.native.Step();e!=nil{h.logger.Error("native Hysteria2 listener: ",e);return}
+  if _,e:=h.native.Step();e!=nil{h.logger.Error("native QUIC listener: ",e);return}
   for _,s:=range h.sessions{s.seen=false}
   dirty:=false
   now:=time.Now()
@@ -185,16 +191,23 @@ func(h *Inbound) loop(){
    if s==nil{
     peer,e:=handle.PeerAddr();if e!=nil{handle.Drop();dirty=true;return nil}
     s=&nativeSession{owner:h,id:id,peer:peer,requests:make(map[int64]*mq.ServerTCPRequest),packets:make(map[uint32]*nativePacketConn)}
+    if h.tuic!=nil{s.deadline=now.Add(h.tuic.authTimeout)}
     h.sessions[id]=s
    }
    s.handle=handle;s.seen=true
    changed,e:=h.visitLocked(s,now);dirty=dirty||changed
-   if e!=nil{h.logger.Debug("native Hysteria2 session: ",e);h.dropLocked(s);dirty=true}
+   if e!=nil{h.logger.Debug("native QUIC session: ",e);h.dropLocked(s);dirty=true}
    return nil
-  });e!=nil{h.logger.Error("native Hysteria2 visit: ",e);return}
+  });e!=nil{h.logger.Error("native QUIC visit: ",e);return}
   wait,writable:=h.native.WaitState()
   for _,s:=range h.sessions{
    if !s.seen{h.forgetLocked(s);continue}
+   if h.tuic!=nil{
+    delay:=time.Until(s.deadline)
+    if delay<0{delay=0}
+    ms:=int((delay+time.Millisecond-1)/time.Millisecond)
+    if wait<0||ms<wait{wait=ms}
+   }
    for _,p:=range s.packets{
     p.rasm.Expire(uint64(now.UnixMilli()))
     expires:=p.last.Add(h.udpTimeout)
@@ -209,7 +222,7 @@ func(h *Inbound) loop(){
   h.mu.Unlock()
   e:=h.native.Poll(h.wake,wait,writable)
   h.mu.Lock()
-  if e!=nil{h.logger.Error("native Hysteria2 poll: ",e);return}
+  if e!=nil{h.logger.Error("native QUIC poll: ",e);return}
  }
 }
 func(h *Inbound) metadata(s *nativeSession,dst M.Socksaddr)adapter.InboundContext{
@@ -218,6 +231,7 @@ func(h *Inbound) metadata(s *nativeSession,dst M.Socksaddr)adapter.InboundContex
 }
 func(h *Inbound) visitLocked(s *nativeSession,now time.Time)(bool,error){
  dirty:=false
+ if h.tuic!=nil{return h.visitTUIC(s,now)}
  if !s.authorized{
   pass,pending,e:=s.handle.AuthRequest()
   if !pending{return false,e}

@@ -2,13 +2,6 @@
 
 package tuicnative
 
-import M "github.com/sagernet/sing/common/metadata"
+import mq "github.com/shenaba/2s-ui/core/transport/ngtcp2"
 
-// TUIC v5 wire address types. Use the existing lightweight metadata codec;
-// no import of sing-quic, and no new networking stack.
-var addressSerializer = M.NewSerializer(
-    M.AddressFamilyByte(0x00, M.AddressFamilyFqdn),
-    M.AddressFamilyByte(0x01, M.AddressFamilyIPv4),
-    M.AddressFamilyByte(0x02, M.AddressFamilyIPv6),
-    M.AddressFamilyByte(0xff, M.AddressFamilyEmpty),
-)
+var addressSerializer = mq.TUICAddress

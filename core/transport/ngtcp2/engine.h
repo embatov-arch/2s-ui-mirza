@@ -44,6 +44,7 @@ mq_engine *mq_new(int fd, const char *ca, const char *host, const char *alpn, in
 mq_engine *mq_new_with_salamander(int fd,const char *ca,const char *host,const char *alpn,int cc,const char *password);
 mq_engine *mq_new_with_obfs(int fd,const char *ca,const char *host,const char *alpn,int cc,const char *password,int gecko,unsigned minp,unsigned maxp);
 mq_engine *mq_new_with_mode(int fd,const char *ca,const char *host,const char *alpn,int cc,const char *password,int gecko,unsigned minp,unsigned maxp,int http3);
+mq_engine *mq_new_tls(int fd,const char *ca,const char *host,const char *alpn,int cc,const char *password,int gecko,unsigned minp,unsigned maxp,int http3,int insecure,int browser);
 void mq_free(mq_engine *p);
 int mq_ready(mq_engine *p);
 int mq_rotate_socket(mq_engine *p,int fd);
@@ -64,6 +65,10 @@ int mq_write(mq_engine *p, int64_t id, const uint8_t *data, size_t len, int fin)
 int mq_read(mq_engine *p, int64_t id, uint8_t *data, size_t cap);
 int mq_release(mq_engine *p, int64_t id);
 int mq_send_datagram(mq_engine *p, const uint8_t *data, size_t len);
+int mq_tuic_configure(mq_server_listener *,const uint8_t *,size_t,int);
+int mq_tuic_receive(mq_engine *,uint8_t *,size_t);
+int mq_tuic_verify(mq_engine *,const uint8_t *,const uint8_t *,size_t);
+int mq_tuic_stream(mq_engine *,uint16_t,uint16_t,const uint8_t *,size_t,const uint8_t *,size_t);
 int mq_tuic_send(mq_engine *p, uint16_t sid, uint16_t seq, const uint8_t *addr, size_t alen, const uint8_t *data, size_t len);
 int mq_hy2_send(mq_engine *p,uint32_t sid,uint16_t seq,const char *addr,const uint8_t *data,size_t len);
 int mq_hy2_response(mq_engine *p,int64_t id,struct hy2_tcp_response_stream *state,struct hy2_tcp_resp *out);

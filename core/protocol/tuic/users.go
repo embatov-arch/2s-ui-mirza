@@ -1,3 +1,5 @@
+//go:build !linux || !cgo || !with_ngtcp2
+
 package tuic
 
 import (

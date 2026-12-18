@@ -75,6 +75,7 @@ struct mq_engine {
     char server_auth[1025];
     ngtcp2_cid server_initial_dcid;
     mq_server_slot *server_slot;
+    int tuic,insecure;
     int h3_bound,h3_mode,h3_settings_seen,h3_peer_connect,h3_peer_datagram,h3_capsule;
     uint8_t masque_request[64];size_t masque_request_len;int masque_request_read;
     int h3_cc_seen,h3_cc_auto,h3_cc_applied,h3_brutal_debug;
@@ -185,9 +186,10 @@ static int mq_store_rx(mq_engine *p,mq_stream *s,uint64_t offset,const uint8_t *
 static mq_stream *mq_server_stream(mq_engine *p,int64_t id){
     mq_stream *s=find_stream(p,id);
     if(s)return s;
-    if((id&3)!=0||p->tx_mem>p->tx_limit||p->tx_limit-p->tx_mem<sizeof(*s))return NULL;
+    if(((id&3)!=0 && !(p->tuic && (id&3)==(p->server?2:3)))||p->tx_mem>p->tx_limit||p->tx_limit-p->tx_mem<sizeof(*s))return NULL;
     s=calloc(1,sizeof(*s));if(!s)return NULL;
     s->id=id;
+    if(id&2)s->write_fin=1;
     if(ngtcp2_conn_set_stream_user_data(p->conn,id,s)!=0){free(s);return NULL;}
     s->next=p->streams;p->streams=s;if(!p->cursor)p->cursor=s;
     p->tx_mem+=sizeof(*s);if(p->tx_mem>p->max_tx_mem)p->max_tx_mem=p->tx_mem;
@@ -201,7 +203,12 @@ static int mq_server_stream_open(ngtcp2_conn *conn,int64_t id,void *user){
 static int mq_recv_stream(ngtcp2_conn *conn,uint32_t flags,int64_t id,
     uint64_t offset,const uint8_t *data,size_t len,void *user_data,void *stream_user_data) {
     (void)conn;mq_engine *p=user_data;mq_stream *s=stream_user_data;
-    if(p->server){
+    if(p->tuic && (id&3)==(p->server?2:3)){
+        if(!s)s=mq_server_stream(p,id);
+        if(!s || offset+len>65804)return NGTCP2_ERR_CALLBACK_FAILURE;
+        return mq_store_rx(p,s,offset,data,len,!!(flags&NGTCP2_STREAM_DATA_FLAG_FIN));
+    }
+    if(p->server&&!p->tuic){
         int fin=!!(flags&NGTCP2_STREAM_DATA_FLAG_FIN);
         if((id&3)==2)return mq_h3_receive(p,id,data,len,fin);
         if((id&3)!=0)return NGTCP2_ERR_CALLBACK_FAILURE;
@@ -275,9 +282,17 @@ static int mq_stream_closed(ngtcp2_conn *conn, uint32_t flags, int64_t id, uint6
         if(rv!=0 && rv!=NGHTTP3_ERR_STREAM_NOT_FOUND) return NGTCP2_ERR_CALLBACK_FAILURE;
         if(s && !(p->h3_mode==2 && id==p->h3_auth_id) && !(p->h3_mode==3 && !s->uni)) s->detached=1;
     }
+    if(p->tuic && (id&3)==(p->server?2:3) && (!s||s->failed||!s->rx_len)){
+        if(s){
+            if(s->rx_len)ngtcp2_conn_extend_max_offset(conn,s->rx_len);
+            chunk_clear(s->rx_head,&p->rx_mem);
+            s->rx_head=s->rx_tail=NULL;s->rx_len=0;s->detached=1;
+        }
+        ngtcp2_conn_extend_max_streams_uni(conn,1);
+    }
     if(p->server&&(id&3)==0){
         ngtcp2_conn_extend_max_streams_bidi(p->conn,1);
-        nghttp3_conn_set_max_client_streams_bidi(p->h3,++p->server_max_streams);
+        if(p->h3)nghttp3_conn_set_max_client_streams_bidi(p->h3,++p->server_max_streams);
         if(s&&!s->server_claimed&&!s->h3){s->detached=1;if(s->rx_len)ngtcp2_conn_extend_max_offset(p->conn,s->rx_len);
             chunk_clear(s->rx_head,&p->rx_mem);s->rx_head=s->rx_tail=NULL;s->rx_len=0;}
     }
@@ -286,7 +301,8 @@ static int mq_stream_closed(ngtcp2_conn *conn, uint32_t flags, int64_t id, uint6
 static int mq_recv_datagram(ngtcp2_conn *conn,uint32_t flags,const uint8_t *data,
     size_t len,void *user_data) {
     (void)conn;(void)flags;mq_engine *p=user_data;
-    if(p->server&&(p->h3_done!=1||!p->h3_udp))return 0;
+    if(p->tuic&&len==2&&data[0]==5&&data[1]==4)return 0;
+    if(p->server&&!p->tuic&&(p->h3_done!=1||!p->h3_udp))return 0;
     mq_datagram *d=len<=MQ_PACKET?dgram_new(p):NULL;
     if(!d){p->rx_drops++;return 0;}
     memcpy(d->data,data,len);d->len=len;dgram_push(&p->rx_dhead,&p->rx_dtail,d);return 0;
@@ -317,11 +333,14 @@ static int mq_load_trust(SSL_CTX *ctx, const char *path) {
 }
 
 mq_engine *mq_new_with_mode(int fd, const char *ca_file, const char *hostname, const char *alpn, int cc,const char *password,int gecko,unsigned minp,unsigned maxp,int http3) {
+    return mq_new_tls(fd,ca_file,hostname,alpn,cc,password,gecko,minp,maxp,http3,0,0);
+}
+mq_engine *mq_new_tls(int fd, const char *ca_file, const char *hostname, const char *alpn, int cc,const char *password,int gecko,unsigned minp,unsigned maxp,int http3,int insecure,int browser) {
     mq_engine *p=calloc(1,sizeof(*p));
     if (!p) return NULL;
     SSL_CTX *ctx=NULL; SSL *ssl=NULL;
     int rv=0; const char *stage="socket";
-    p->fd=fd;p->prev_fd=-1;
+    p->fd=fd;p->prev_fd=-1;p->insecure=insecure;
     if(password && *password) {
         if(strlen(password)>HY2_OBFS_PASS_MAX)goto done;
         hy2_salamander_init(&p->sm,password);p->salamander=1;
@@ -351,6 +370,8 @@ mq_engine *mq_new_with_mode(int fd, const char *ca_file, const char *hostname, c
     /* Install the parser before receiving the peer's first 1-RTT packet.
      * TUIC may use ALPN h3 as well; the protocol, not ALPN, selects this. */
     /* 1: Hysteria2; 2: MASQUE; 3: DNS over HTTP/3. */
+    p->tuic=http3==4;
+    if(p->tuic)http3=0;
     if(http3<0||http3>3)goto done;
     p->h3_mode=http3;
     if(http3){stage="HTTP/3 init";if(mq_h3_prepare(p)!=0)goto done;}
@@ -412,7 +433,7 @@ int mq_rotate_socket(mq_engine *p,int fd) {
 int mq_ready(mq_engine *p) {
     if (!p || p->failed) return -1;
     if (!ngtcp2_conn_get_handshake_completed2(p->conn)) return 0;
-    if (!p->server && SSL_get_verify_result(p->ssl)!=X509_V_OK) return -1;
+    if (!p->server && !p->insecure && SSL_get_verify_result(p->ssl)!=X509_V_OK) return -1;
     const uint8_t *alpn=NULL; unsigned len=0;
     SSL_get0_alpn_selected(p->ssl,&alpn,&len);
     return len==p->alpn[0] && memcmp(alpn,p->alpn+1,len)==0 ? 1 : -1;
@@ -828,6 +849,7 @@ static int build_packet(mq_engine *p) {
  #include "h3.inc"
 #include "server.inc"
 #include "server_listener.inc"
+#include "tuic.inc"
 int mq_step(mq_engine *p,int wait_ms) {
     if(!p || p->failed || p->server)return -1;
     p->steps++;

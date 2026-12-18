@@ -97,6 +97,7 @@ size_t hy2_udp_header(uint8_t *out, size_t cap, uint32_t sid, uint16_t pkt, uint
 #define HY2_RASM_TOTAL_BYTES (16u*1024u*1024u)
 #define HY2_RASM_TOTAL_ENTRIES 1024u
 struct hy2_rasm;
+uint8_t *tuic_rasm_feed(struct hy2_rasm **,const uint8_t *,size_t,uint64_t,size_t *);
 /* Принять фрагмент (m уже разобран hy2_udp_parse, nfrag > 1). Собралась — вернуть блок malloc: pre байт
  * места под заголовок вызывающего, затем *total байт датаграммы; не собралась или брак (число
  * фрагментов, превышение 65507 байт) — NULL. now_ms — монотонные часы для срока. */
