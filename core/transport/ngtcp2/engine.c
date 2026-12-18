@@ -49,6 +49,9 @@ typedef struct mq_stream {
     size_t doh_request_len;
     int doh_request_read,doh_status,doh_mime,doh_headers,doh_bad;
     int server_claimed;
+    uint8_t *fields;
+    size_t fields_len,fields_cap;
+    int headers_ready,submitted;
     mq_chunk *tx_head,*tx_tail,*tx_cur,*rx_head,*rx_tail;
 } mq_stream;
 typedef struct mq_dslab mq_dslab;
@@ -217,13 +220,14 @@ static int mq_recv_stream(ngtcp2_conn *conn,uint32_t flags,int64_t id,
         if((id&3)!=0)return NGTCP2_ERR_CALLBACK_FAILURE;
         if(!s)s=mq_server_stream(p,id);
         if(!s)return NGTCP2_ERR_CALLBACK_FAILURE;
+        if(p->h3_mode==5){s->h3=1;return mq_h3_receive(p,id,data,len,fin);}
         if(p->h3_auth_id==-1){p->h3_auth_id=id;s->h3=1;}
         if(id==p->h3_auth_id)return mq_h3_receive(p,id,data,len,fin);
         if(p->h3_done!=1)return NGTCP2_ERR_CALLBACK_FAILURE;
         if(s->discard_read)return 0;
         return mq_store_rx(p,s,offset,data,len,fin);
     }
-    if(p->h3 && (id==p->h3_auth_id || (id&3)==3 || (p->h3_mode==3 && s && s->h3)))
+    if(p->h3 && (id==p->h3_auth_id || (id&3)==3 || ((p->h3_mode==3||p->h3_mode==5) && s && s->h3)))
         return mq_h3_receive(p,id,data,len,!!(flags&NGTCP2_STREAM_DATA_FLAG_FIN));
     if(s && s->discard_read)return 0;
     return mq_store_rx(p,s,offset,data,len,!!(flags&NGTCP2_STREAM_DATA_FLAG_FIN));
@@ -283,7 +287,7 @@ static int mq_stream_closed(ngtcp2_conn *conn, uint32_t flags, int64_t id, uint6
         if(id==p->h3_auth_id && (!p->h3_done || (s && s->failed))) p->h3_done=-1;
         int rv=nghttp3_conn_close_stream(p->h3,id,code);
         if(rv!=0 && rv!=NGHTTP3_ERR_STREAM_NOT_FOUND) return NGTCP2_ERR_CALLBACK_FAILURE;
-        if(s && !(p->h3_mode==2 && id==p->h3_auth_id) && !(p->h3_mode==3 && !s->uni)) s->detached=1;
+        if(s && !(p->h3_mode==2 && id==p->h3_auth_id) && !((p->h3_mode==3||(p->h3_mode==5&&!p->server)) && !s->uni)) s->detached=1;
     }
     if(p->tuic && (id&3)==(p->server?2:3) && (!s||s->failed||!s->rx_len)){
         if(s){
@@ -384,7 +388,7 @@ mq_engine *mq_new_tls(int fd, const char *ca_file, const char *hostname, const c
     /* 1: Hysteria2; 2: MASQUE; 3: DNS over HTTP/3. */
     p->tuic=http3==4;
     if(p->tuic)http3=0;
-    if(http3<0||http3>3)goto done;
+    if(http3<0||http3>5)goto done;
     p->h3_mode=http3;
     if(http3){stage="HTTP/3 init";if(mq_h3_prepare(p)!=0)goto done;}
     const char *mode=getenv("MQ_IO");
@@ -520,6 +524,7 @@ int mq_hy2_response(mq_engine *p,int64_t id,struct hy2_tcp_response_stream *stat
 }
 static void stream_free(mq_engine *p,mq_stream *s){
     chunk_clear(s->tx_head,&p->tx_mem);chunk_clear(s->rx_head,&p->rx_mem);
+    if(s->fields){p->rx_mem-=s->fields_cap;free(s->fields);}
     if(s->doh_request){p->tx_mem-=s->doh_request_len;free(s->doh_request);}
     p->tx_mem-=sizeof(*s);free(s);
 }
@@ -865,6 +870,7 @@ static int build_packet(mq_engine *p) {
 #include "server.inc"
 #include "server_listener.inc"
 #include "tuic.inc"
+#include "http3.inc"
 int mq_step(mq_engine *p,int wait_ms) {
     if(!p || p->failed || p->server)return -1;
     p->steps++;

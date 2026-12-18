@@ -65,6 +65,11 @@ int mq_write(mq_engine *p, int64_t id, const uint8_t *data, size_t len, int fin)
 int mq_read(mq_engine *p, int64_t id, uint8_t *data, size_t cap);
 int mq_release(mq_engine *p, int64_t id);
 int mq_send_datagram(mq_engine *p, const uint8_t *data, size_t len);
+int mq_http_server(mq_server_listener *);
+int64_t mq_http_submit(mq_engine *,int64_t,const uint8_t *,size_t,const uint8_t *,size_t);
+int64_t mq_http_next(mq_engine *);
+int mq_http_fields(mq_engine *,int64_t,uint8_t *,size_t);
+int mq_http_cancel(mq_engine *,int64_t);
 int mq_tuic_early_server(mq_server_listener *);
 int mq_tuic_resume(mq_engine *,const uint8_t *,size_t,const uint8_t *);
 int mq_tuic_ticket(mq_engine *,uint8_t *,size_t);

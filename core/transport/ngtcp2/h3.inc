@@ -41,11 +41,13 @@ static int hy2_server_header(mq_engine *p,nghttp3_vec n,nghttp3_vec v){
     }
     return 0;
 }
+static int mq_http_field(mq_engine *,int64_t,nghttp3_vec,nghttp3_vec);
 static int h3_header(nghttp3_conn *c,int64_t id,int32_t token,
     nghttp3_rcbuf *name,nghttp3_rcbuf *value,uint8_t flags,void *user,void *stream) {
     (void)c;(void)token;(void)flags;(void)stream;
     mq_engine *p=user;
     nghttp3_vec n=nghttp3_rcbuf_get_buf(name),v=nghttp3_rcbuf_get_buf(value);
+    if(p->h3_mode==5)return mq_http_field(p,id,n,v);
     if(p->server)return id==p->h3_auth_id?hy2_server_header(p,n,v):NGHTTP3_ERR_CALLBACK_FAILURE;
     if(p->h3_mode==3)return doh_header(p,id,n,v);
     if(id!=p->h3_auth_id) return NGHTTP3_ERR_CALLBACK_FAILURE;
@@ -79,6 +81,14 @@ static int h3_header(nghttp3_conn *c,int64_t id,int32_t token,
 static int h3_headers_end(nghttp3_conn *c,int64_t id,int fin,void *user,void *stream) {
     (void)c;(void)fin;(void)stream;
     mq_engine *p=user;
+    if(p->h3_mode==5){
+        mq_stream *s=find_stream(p,id);
+        if(!s)return NGHTTP3_ERR_CALLBACK_FAILURE;
+        if(!p->server && s->doh_status<200){
+            s->fields_len=0;s->doh_status=0;
+        }else s->headers_ready=1;
+        return 0;
+    }
     if(p->server)return id==p->h3_auth_id?0:NGHTTP3_ERR_CALLBACK_FAILURE;
     if(p->h3_mode==3){
         mq_stream *s=find_stream(p,id);if(!s||!s->doh_status)return NGHTTP3_ERR_CALLBACK_FAILURE;
@@ -96,6 +106,12 @@ static int h3_headers_end(nghttp3_conn *c,int64_t id,int fin,void *user,void *st
 static int h3_recv_body(nghttp3_conn *c,int64_t id,const uint8_t *data,size_t len,void *user,void *stream) {
     (void)c;(void)stream;
     mq_engine *p=user;
+    if(p->h3_mode==5){
+        mq_stream *s=find_stream(p,id);
+        if(!s||!s->headers_ready)return NGHTTP3_ERR_CALLBACK_FAILURE;
+        if(s->discard_read)return mq_h3_credit(p,id,len)?NGHTTP3_ERR_CALLBACK_FAILURE:0;
+        return mq_store_rx(p,s,s->rx_offset,data,len,0);
+    }
     if(p->server){if(len)p->server_bad=1;return mq_h3_credit(p,id,len)?NGHTTP3_ERR_CALLBACK_FAILURE:0;}
     if(p->h3_mode==3){
         mq_stream *s=find_stream(p,id);
@@ -130,6 +146,11 @@ static int h3_settings(nghttp3_conn *c,const nghttp3_settings *settings,void *us
 }
 static int h3_end_stream(nghttp3_conn *c,int64_t id,void *user,void *stream){
     (void)c;(void)stream;mq_engine *p=user;
+    if(p->h3_mode==5){
+        mq_stream *s=find_stream(p,id);
+        if(s)s->read_fin=1;
+        return 0;
+    }
     if(p->server){
         if(id!=p->h3_auth_id)return NGHTTP3_ERR_CALLBACK_FAILURE;
         if(!p->h3_done)p->server_auth_pending=1;

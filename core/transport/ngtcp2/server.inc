@@ -5,7 +5,7 @@
  * peer paths. Static TLS files; live certificate reload and panel routing
  * remain adapter responsibilities. */
 #define MQ_SERVER_CID_LEN 12
-struct mq_server_tls {SSL_CTX *ctx; int tuic,cc,early; uint8_t alpn[256];};
+struct mq_server_tls {SSL_CTX *ctx; int tuic,cc,early,http3; uint8_t alpn[256];};
 
 static int mq_server_alpn(SSL *ssl,const unsigned char **out,unsigned char *outlen,
                            const unsigned char *in,unsigned int len,void *arg){
@@ -53,6 +53,7 @@ mq_engine *mq_server_accept(mq_server_tls *tls,const struct mq_server_addr *loca
     p->server_initial_dcid=hd.dcid;
     memcpy(p->alpn,tls->alpn,sizeof(p->alpn));p->tuic=tls->tuic;
     if(p->tuic)p->h3_mode=0;
+    if(tls->http3)p->h3_mode=5;
     p->tx_limit=budget/2;p->rx_limit=budget/8*3;p->d_limit=budget/16;p->rx_credit=p->rx_limit/2;
     socklen_t ll=mq_server_sockaddr(&p->local,local),rl=mq_server_sockaddr(&p->remote,peer);
     if(!ll||!rl)goto fail;
