@@ -62,6 +62,10 @@ jobs:
           TAGS=with_ngtcp2,with_naive_outbound,with_zeptun,with_zeptun_native,with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_usbip
 
           mkdir -p dist/s-ui
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+          export CC=clang CXX=clang++
+          export CGO_LDFLAGS="$CGO_LDFLAGS -fuse-ld=lld"
           go build -mod=mod -tags "$TAGS" \
             -ldflags="-s -w -checklinkname=0" \
             -o dist/s-ui/sui main.go
