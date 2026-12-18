@@ -411,7 +411,7 @@ func (s *InboundService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) {
 // check it against anything, and snell drifted out of NewClientConfig that way.
 var inboundTypesWithUsers = []string{
 	"mixed", "socks", "http", "shadowsocks", "snell", "vmess", "trojan",
-	"naive", "hysteria", "shadowtls", "tuic", "hysteria2", "vless", "anytls",
+	"naive", "shadowtls", "tuic", "hysteria2", "vless", "anytls",
 	"mieru",
 }
 

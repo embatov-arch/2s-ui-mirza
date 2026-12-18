@@ -63,17 +63,6 @@ func TestJsonSubscriptionParsesAsSingBoxConfig(t *testing.T) {
 		{"tuic", "tuic", `{"tuic":{"uuid":"11111111-1111-1111-1111-111111111111","password":"p4ss"}}`, "", ""},
 		{"shadowsocks", "shadowsocks", `{"shadowsocks":{"password":"c2hvcnRrZXkxMjM0NTY3OA=="}}`, "", ""},
 		{
-			// hysteria v1 is the one protocol carrying a requirement only
-			// NewBox enforces: sing-quic refuses a client with no bandwidth.
-			// The listener requires it too, so a hysteria inbound that runs at
-			// all has the values for hysteriaOut to copy -- which is exactly
-			// why the generated link has to keep carrying them.
-			"hysteria", "hysteria",
-			`{"hysteria":{"auth_str":"a"}}`,
-			`{"listen_port":443,"up_mbps":100,"down_mbps":200}`,
-			"",
-		},
-		{
 			// The port-hopping round trip, which is where parse-only passed and
 			// NewBox did not: a single port has to leave as the bare "443" the
 			// link format uses and come back as the "443:443" sing-box starts

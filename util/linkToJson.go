@@ -28,8 +28,6 @@ func GetOutbound(uri string, i int) (*map[string]interface{}, string, error) {
 			return vless(u, i)
 		case "trojan":
 			return trojan(u, i)
-		case "hy", "hysteria":
-			return hy(u, i)
 		case "hy2", "hysteria2":
 			return hy2(u, i)
 		case "anytls":
@@ -336,61 +334,6 @@ func trojan(u *url.URL, i int) (*map[string]interface{}, string, error) {
 		"transport":   getTransport(tp_type, &query),
 	}
 	return &trojan, tag, nil
-}
-
-func hy(u *url.URL, i int) (*map[string]interface{}, string, error) {
-	query, _ := url.ParseQuery(u.RawQuery)
-	host, portStr, _ := net.SplitHostPort(u.Host)
-	port := 443
-	if len(portStr) > 0 {
-		port, _ = strconv.Atoi(portStr)
-	}
-
-	security := query.Get("security")
-	if len(security) == 0 {
-		security = "tls"
-	}
-
-	tag := u.Fragment
-	if i > 0 {
-		tag = fmt.Sprintf("%d.%s", i, u.Fragment)
-	}
-	hy := map[string]interface{}{
-		"type":        "hysteria",
-		"tag":         tag,
-		"server":      host,
-		"server_port": port,
-		"obfs":        query.Get("obfsParam"),
-		"auth_str":    query.Get("auth"),
-		"tls":         getQuicTls(security, &query),
-	}
-	down, _ := strconv.Atoi(query.Get("downmbps"))
-	up, _ := strconv.Atoi(query.Get("upmbps"))
-	recv_window_conn, _ := strconv.Atoi(query.Get("recv_window_conn"))
-	recv_window, _ := strconv.Atoi(query.Get("recv_window"))
-	// Both bandwidths are mandatory for hysteria v1 and the URI makes them
-	// optional, so a link can legally arrive without them -- and sing-quic
-	// refuses such a client with "missing upload speed" at start-up, after the
-	// document has already parsed. That failure is not survivable by the one
-	// outbound: option.Options fails whole, so a single bandwidth-less external
-	// link costs every client referencing it its entire sing-box subscription.
-	//
-	// Refused as a link instead. GetExternalOutbounds already skips a link it
-	// cannot decode, so the bad one drops itself rather than the document, and
-	// api/linkConvert tells the operator why at the moment they paste it --
-	// which is the only place a useful message can still reach them.
-	if down <= 0 || up <= 0 {
-		return nil, "", common.NewError("hysteria link is missing upmbps/downmbps, which sing-box requires")
-	}
-	hy["down_mbps"] = down
-	hy["up_mbps"] = up
-	if recv_window_conn > 0 {
-		hy["recv_window_conn"] = recv_window_conn
-	}
-	if recv_window > 0 {
-		hy["recv_window"] = recv_window
-	}
-	return &hy, tag, nil
 }
 
 // The hysteria2 obfs types, as sing-box's constant package spells them. This
@@ -903,7 +846,7 @@ func GetOutboundForClash(uri string, i int) (*map[string]interface{}, string, er
 	return outbound, tag, nil
 }
 
-// getQuicTls is getTls for hysteria, hysteria2 and tuic links, which can carry
+// getQuicTls is getTls for hysteria2 and tuic links, which can carry
 // an fp that their protocol cannot honour (StripQuicTls).
 func getQuicTls(security string, q *url.Values) map[string]interface{} {
 	tls := getTls(security, q)

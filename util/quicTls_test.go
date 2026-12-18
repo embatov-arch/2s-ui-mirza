@@ -27,7 +27,6 @@ func TestFillOutJsonDropsUtlsOnQuic(t *testing.T) {
 	}{
 		{"tuic", `{"listen_port":443}`, false},
 		{"hysteria2", `{"listen_port":443}`, false},
-		{"hysteria", `{"listen_port":443,"up_mbps":10,"down_mbps":10}`, false},
 		{"vless", `{"listen_port":443}`, true},
 		{"trojan", `{"listen_port":443}`, true},
 	}
@@ -66,7 +65,6 @@ func TestQuicLinksOmitFingerprint(t *testing.T) {
 	}{
 		{"tuic", `{"tuic":{"uuid":"u-1","password":"pw"}}`, false},
 		{"hysteria2", `{"hysteria2":{"password":"pw"}}`, false},
-		{"hysteria", `{"hysteria":{"auth_str":"pw"}}`, false},
 		{"vless", `{"vless":{"uuid":"u-1"}}`, true},
 	}
 	for _, tt := range tests {
@@ -101,7 +99,6 @@ func TestQuicLinkFingerprintNotParsedAsUtls(t *testing.T) {
 	}{
 		{"tuic://u-1:pw@example.com:443?sni=example.com&fp=chrome&congestion_control=bbr#t", false},
 		{"hysteria2://pw@example.com:443?sni=example.com&fp=chrome#h2", false},
-		{"hysteria://example.com:443?auth=pw&upmbps=10&downmbps=10&sni=example.com&fp=chrome#h1", false},
 		{"vless://u-1@example.com:443?security=tls&sni=example.com&fp=chrome#v", true},
 	}
 	for _, tt := range tests {
@@ -126,7 +123,6 @@ func TestDropQuicLinkFingerprint(t *testing.T) {
 		{"tuic://u:p@h.com:443?sni=h.com&fp=chrome&alpn=h3#a%20b", "tuic://u:p@h.com:443?sni=h.com&alpn=h3#a%20b"},
 		{"hysteria2://p@h.com:443?fp=chrome#x", "hysteria2://p@h.com:443#x"},
 		{"hy2://p@h.com:443?fp=chrome", "hy2://p@h.com:443"},
-		{"hysteria://h.com:443?auth=x&fp=ios&upmbps=1", "hysteria://h.com:443?auth=x&upmbps=1"},
 		// Untouched: other schemes, no fp, a parameter merely ending in fp.
 		{"vless://u@h.com:443?fp=chrome#v", "vless://u@h.com:443?fp=chrome#v"},
 		{"tuic://u:p@h.com:443?sni=h.com#fp=chrome", "tuic://u:p@h.com:443?sni=h.com#fp=chrome"},

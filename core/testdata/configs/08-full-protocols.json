@@ -17,9 +17,6 @@
      "tls": {"enabled": true, "server_name": "t.example.com", "alpn": ["h3"], "key_path": "__KEY__", "certificate_path": "__CERT__"}},
     {"type": "tuic", "tag": "tuic-in", "listen": "127.0.0.1", "listen_port": 42007,
      "users": [{"uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "password": "tuicpass"}],
-     "tls": {"enabled": true, "server_name": "t.example.com", "alpn": ["h3"], "key_path": "__KEY__", "certificate_path": "__CERT__"}},
-    {"type": "hysteria", "tag": "hy1-in", "listen": "127.0.0.1", "listen_port": 42008,
-     "up_mbps": 100, "down_mbps": 100, "users": [{"auth_str": "hy1pass"}],
      "tls": {"enabled": true, "server_name": "t.example.com", "alpn": ["h3"], "key_path": "__KEY__", "certificate_path": "__CERT__"}}
   ],
   "outbounds": [{"type": "direct", "tag": "direct"}]

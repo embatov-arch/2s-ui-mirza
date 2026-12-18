@@ -41,15 +41,6 @@
       "idle_timeout": "30s",
       "connection_receive_window": "16mb",
       "initial_packet_size": 1280
-    },
-    {
-      "type": "hysteria", "tag": "hy-out", "server": "127.0.0.1", "server_port": 443,
-      "up_mbps": 100, "down_mbps": 100, "auth_str": "hunter2",
-      "tls": {"enabled": true, "insecure": true},
-      "keep_alive_period": "15s",
-      "stream_receive_window": 67108864,
-      "connection_receive_window": 15728640,
-      "disable_path_mtu_discovery": true
     }
   ],
   "services": [

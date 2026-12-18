@@ -55,8 +55,6 @@ func FillOutJson(i *model.Inbound, hostname string) error {
 		snellOut(&outJson, *inbound)
 	case "shadowtls":
 		shadowTlsOut(&outJson, *inbound)
-	case "hysteria":
-		hysteriaOut(&outJson, *inbound)
 	case "hysteria2":
 		hysteria2Out(&outJson, *inbound)
 	case "tuic":
@@ -341,70 +339,6 @@ func ShadowTlsServerName(options map[string]interface{}) string {
 		return ""
 	}
 	return server
-}
-
-// hysteriaQUICFieldsFromInbound are the transport options seeded from the
-// listener into the client config. sing-box 1.14 gives both sides the same
-// names, so they copy across unchanged -- unlike the bandwidths, which swap.
-// They are the same two the deprecated recv_window_conn / disable_mtu_discovery
-// used to carry, which is why the stream window is not among them: that one has
-// always been the client's own, set in the client-config tab.
-//
-// A value already in out_json is the operator's override and wins, the same way
-// an explicit network does on a shadowsocks client config. Clearing the field
-// there lets the listener's value seed it again on the next save.
-var hysteriaQUICFieldsFromInbound = []string{"connection_receive_window", "disable_path_mtu_discovery"}
-
-// hysteriaDeprecatedOutFields are the names hysteria used before sing-box 1.14
-// gave every QUIC protocol the same ones, mapped to their replacements as the
-// outbound side spells them -- what an inbound calls recv_window_client an
-// outbound calls recv_window, and both mean the stream window.
-//
-// migrateHysteriaQUICFields renames these in every stored row once, so a client
-// config only carries one afterwards if it was hand-edited or restored from a
-// pre-1.14 backup. Folding it in rather than deleting it means such a row heals
-// itself on the next save instead of silently losing the value; the modern name
-// wins when both are present, matching how sing-box reads them.
-var hysteriaDeprecatedOutFields = map[string]string{
-	"recv_window_conn":      "connection_receive_window",
-	"recv_window":           "stream_receive_window",
-	"disable_mtu_discovery": "disable_path_mtu_discovery",
-}
-
-func hysteriaOut(out *map[string]interface{}, inbound map[string]interface{}) {
-	delete(*out, "down_mbps")
-	delete(*out, "up_mbps")
-	delete(*out, "obfs")
-
-	for deprecated, quic := range hysteriaDeprecatedOutFields {
-		value, carried := (*out)[deprecated]
-		if !carried {
-			continue
-		}
-		delete(*out, deprecated)
-		if _, set := (*out)[quic]; !set {
-			(*out)[quic] = value
-		}
-	}
-
-	if upMbps, ok := inbound["down_mbps"]; ok {
-		(*out)["up_mbps"] = upMbps
-	}
-	if downMbps, ok := inbound["up_mbps"]; ok {
-		(*out)["down_mbps"] = downMbps
-	}
-	if obfs, ok := inbound["obfs"]; ok {
-		(*out)["obfs"] = obfs
-	}
-	for _, field := range hysteriaQUICFieldsFromInbound {
-		if _, set := (*out)[field]; set {
-			continue
-		}
-		if value, ok := inbound[field]; ok {
-			(*out)[field] = value
-		}
-	}
-	normalizeOutPortRanges(out)
 }
 
 // snellOut builds the client half of a snell listener.

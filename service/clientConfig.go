@@ -62,7 +62,6 @@ func NewClientConfig(name string) (json.RawMessage, error) {
 		// The listener's psk is shared by everyone on it and lives on the
 		// inbound; the userkey is what tells one client from another.
 		"snell":     {"name": name, "userkey": common.Random(32)},
-		"hysteria":  {"name": name, "auth_str": shared},
 		"hysteria2": {"name": name, "password": shared},
 		"tuic":      {"name": name, "uuid": uid, "password": shared},
 	}

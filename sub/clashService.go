@@ -186,43 +186,30 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}, b
 			}
 			proxy["username"] = obMap["username"]
 			proxy["password"] = obMap["password"]
-		case "hysteria", "hysteria2":
-			// hy() runs the bandwidths through strconv.Atoi, so an external
-			// link carries them as Go ints and the .(float64) these replace
-			// dropped both -- mihomo needs them to size its send window, and a
-			// hysteria proxy without them falls back to its own default.
-			// The value is still passed through rather than the parsed one, so
-			// a stored row keeps whatever it holds.
+		case "hysteria2":
 			if _, ok := util.AsInt64(obMap["up_mbps"]); ok {
 				proxy["up"] = obMap["up_mbps"]
 			}
 			if _, ok := util.AsInt64(obMap["down_mbps"]); ok {
 				proxy["down"] = obMap["down_mbps"]
 			}
-			if t == "hysteria" {
-				proxy["auth-str"] = obMap["auth_str"]
-				if obfs, ok := obMap["obfs"].(string); ok {
-					proxy["obfs"] = obfs
-				}
-			} else {
-				proxy["password"] = obMap["password"]
-				// mihomo spells it bbr-profile and takes the same three names.
-				if profile, ok := obMap["bbr_profile"].(string); ok && profile != "" {
-					proxy["bbr-profile"] = profile
-				}
-				if obfs, ok := obMap["obfs"].(map[string]interface{}); ok {
-					proxy["obfs"] = obfs["type"]
-					proxy["obfs-password"] = obfs["password"]
-					// Gecko's padding range, under mihomo's names for it. An
-					// unset or zero size is left out rather than written as 0.
-					if obfs["type"] == util.Hysteria2ObfsGecko {
-						for option, key := range map[string]string{
-							"min_packet_size": "obfs-min-packet-size",
-							"max_packet_size": "obfs-max-packet-size",
-						} {
-							if size, ok := util.AsInt64(obfs[option]); ok && size > 0 {
-								proxy[key] = size
-							}
+			proxy["password"] = obMap["password"]
+			// mihomo spells it bbr-profile and takes the same three names.
+			if profile, ok := obMap["bbr_profile"].(string); ok && profile != "" {
+				proxy["bbr-profile"] = profile
+			}
+			if obfs, ok := obMap["obfs"].(map[string]interface{}); ok {
+				proxy["obfs"] = obfs["type"]
+				proxy["obfs-password"] = obfs["password"]
+				// Gecko's padding range, under mihomo's names for it. An
+				// unset or zero size is left out rather than written as 0.
+				if obfs["type"] == util.Hysteria2ObfsGecko {
+					for option, key := range map[string]string{
+						"min_packet_size": "obfs-min-packet-size",
+						"max_packet_size": "obfs-max-packet-size",
+					} {
+						if size, ok := util.AsInt64(obfs[option]); ok && size > 0 {
+							proxy[key] = size
 						}
 					}
 				}
@@ -345,7 +332,7 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}, b
 			proxy["tls"] = true
 
 			switch t {
-			case "hysteria", "hysteria2", "tuic":
+			case "hysteria2", "tuic":
 				proxy["alpn"] = []string{"h3"}
 			default:
 				// Through the same reader the link builders use, rather than

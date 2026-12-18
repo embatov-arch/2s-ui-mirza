@@ -3,10 +3,10 @@ package util
 import "strings"
 
 // IsQuicProtocol reports whether a protocol runs its TLS handshake inside
-// QUIC: hysteria, hysteria2 and tuic.
+// QUIC: hysteria2 and tuic.
 func IsQuicProtocol(protocol string) bool {
 	switch protocol {
-	case "hysteria", "hysteria2", "tuic":
+	case "hysteria2", "tuic":
 		return true
 	}
 	return false
@@ -35,7 +35,7 @@ func StripQuicOutboundTls(outbound map[string]interface{}) {
 	StripQuicTls(protocol, tls)
 }
 
-// DropQuicLinkFingerprint removes the fp parameter from a hysteria, hysteria2
+// DropQuicLinkFingerprint removes the fp parameter from a hysteria2
 // or tuic share link, for links stored before the generator stopped writing
 // one (getTlsParams). A client that reads fp as uTLS cannot connect over QUIC.
 //
@@ -47,7 +47,7 @@ func DropQuicLinkFingerprint(uri string) string {
 		return uri
 	}
 	switch strings.ToLower(scheme) {
-	case "hysteria", "hysteria2", "hy2", "tuic":
+	case "hysteria2", "hy2", "tuic":
 	default:
 		return uri
 	}

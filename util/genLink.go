@@ -14,7 +14,7 @@ import (
 	"github.com/shenaba/2s-ui/util/common"
 )
 
-var InboundTypeWithLink = []string{"socks", "http", "mixed", "shadowsocks", "naive", "hysteria", "hysteria2", "anytls", "tuic", "vless", "trojan", "vmess", "mieru"}
+var InboundTypeWithLink = []string{"socks", "http", "mixed", "shadowsocks", "naive", "hysteria2", "anytls", "tuic", "vless", "trojan", "vmess", "mieru"}
 
 type LinkParam struct {
 	Key   string
@@ -151,8 +151,6 @@ func LinkGenerator(clientConfig json.RawMessage, i *model.Inbound, hostname stri
 		return shadowsocksLink(userConfig, *inbound, Addrs)
 	case "naive":
 		return naiveLink(userConfig["naive"], *inbound, Addrs)
-	case "hysteria":
-		return hysteriaLink(userConfig["hysteria"], *inbound, Addrs)
 	case "hysteria2":
 		return hysteria2Link(userConfig["hysteria2"], *inbound, Addrs)
 	case "tuic":
@@ -546,59 +544,13 @@ func naiveUDPOverTCP(inbound map[string]interface{}) bool {
 	return UDPOverTCPEnabled(outJson["udp_over_tcp"])
 }
 
-func hysteriaLink(
-	userConfig map[string]interface{},
-	inbound map[string]interface{},
-	addrs []map[string]interface{}) []string {
-
-	// Read once, not once per address: it only looks at the inbound, and it
-	// reports a malformed out_json through the logger. Left in the loop, one
-	// corrupt column fanned that warning out across every address of every
-	// client the inbound has -- the fan-out warnTlsRowOnce exists to prevent.
-	mport := portHoppingParam(inbound)
-	var links []string
-
-	for _, addr := range addrs {
-		var params []LinkParam
-		if upmbps, ok := inbound["up_mbps"].(float64); ok {
-			params = append(params, LinkParam{"downmbps", fmt.Sprintf("%.0f", upmbps)})
-		}
-		if downmbps, ok := inbound["down_mbps"].(float64); ok {
-			params = append(params, LinkParam{"upmbps", fmt.Sprintf("%.0f", downmbps)})
-		}
-		if auth, ok := userConfig["auth_str"].(string); ok {
-			params = append(params, LinkParam{"auth", auth})
-		}
-		if tls, ok := addr["tls"].(map[string]interface{}); ok {
-			getTlsParams(&params, tls, "hysteria")
-		}
-		if obfs, ok := inbound["obfs"].(string); ok {
-			params = append(params, LinkParam{"obfs", obfs})
-		}
-		if tfo, ok := inbound["tcp_fast_open"].(bool); ok && tfo {
-			params = append(params, LinkParam{"fastopen", "1"})
-		} else {
-			params = append(params, LinkParam{"fastopen", "0"})
-		}
-		if mport != "" {
-			params = append(params, LinkParam{"mport", mport})
-		}
-
-		port, _ := addr["server_port"].(float64)
-		links = append(links, linkURL("hysteria", nil,
-			AsString(addr["server"]), port, params, AsString(addr["remark"])))
-	}
-
-	return links
-}
-
 func hysteria2Link(
 	userConfig map[string]interface{},
 	inbound map[string]interface{},
 	addrs []map[string]interface{}) []string {
 
 	password, _ := userConfig["password"].(string)
-	// Loop-invariant, and it logs on a malformed out_json -- see hysteriaLink.
+	// Loop-invariant, and it logs on a malformed out_json.
 	mport := portHoppingParam(inbound)
 	var links []string
 
@@ -1018,7 +970,7 @@ func addParams(uri string, params []LinkParam, remark string) string {
 // a range where sing-box writes a colon.
 //
 // Both consumers want the dash -- mihomo's `ports` and the "mport" query param
-// hysteria and hysteria2 links carry -- and this package's own decoder says so
+// hysteria2 links carry -- and this package's own decoder says so
 // too: linkToJson's hy2 reads mport back through
 // strings.ReplaceAll(..., "-", ":"), which only round-trips a link that was
 // written with dashes. Exported so the Clash converter shares it rather than
@@ -1139,7 +1091,7 @@ func NormalizePortRanges(v interface{}) []string {
 }
 
 // serverPortsFromMport is PortHoppingRanges backwards: it reads the "mport"
-// param off a hysteria or hysteria2 link and returns what server_ports wants.
+// param off a hysteria2 link and returns what server_ports wants.
 // It used to be a bare ReplaceAll of the dash, which left a single port as the
 // bare "443" sing-box refuses to start on.
 func serverPortsFromMport(mport string) []string {
@@ -1149,7 +1101,7 @@ func serverPortsFromMport(mport string) []string {
 	return NormalizePortRanges(strings.Split(mport, ","))
 }
 
-// portHoppingParam reads the multi-port range hysteria and hysteria2 advertise
+// portHoppingParam reads the multi-port range hysteria2 advertise
 // as "mport".
 //
 // It used to assert on inbound["out_json"] and bail out of the whole function
@@ -1278,7 +1230,7 @@ func insecureKeyFor(protocol string) string {
 // URI scheme (hy/hy2) uses "pinSHA256" (upstream #1093 follow-up).
 func pcsKeyFor(protocol string) string {
 	switch protocol {
-	case "hysteria", "hysteria2":
+	case "hysteria2":
 		return "pinSHA256"
 	}
 	return "pcs"

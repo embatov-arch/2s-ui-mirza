@@ -182,13 +182,6 @@ func TestClashKeepsGoShapedFieldsOfExternalLinks(t *testing.T) {
 			want: "gecko",
 		},
 		{
-			// hy runs the bandwidths through strconv.Atoi, yielding ints.
-			name: "hysteria bandwidth",
-			link: "hy://e.com:443?auth=a&upmbps=100&downmbps=200#node",
-			key:  "up",
-			want: 100,
-		},
-		{
 			// vmess stores alter_id as an int. mihomo, unlike sing-box, still
 			// speaks non-AEAD vmess, so the value has to survive.
 			name: "vmess alterId",
