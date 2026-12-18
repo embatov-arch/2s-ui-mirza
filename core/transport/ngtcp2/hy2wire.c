@@ -139,6 +139,60 @@ int hy2_tcp_response(const uint8_t *data,size_t n,struct hy2_tcp_resp *response)
     return result>0?(int)consumed:result;
 }
 
+/* Server request parser. Only the address is retained; padding is
+ * consumed directly and the first application byte remains unread. */
+int hy2_tcp_request_feed(struct hy2_tcp_request_stream *s,const uint8_t *data,size_t n,
+                         size_t *consumed,struct hy2_tcp_req *request) {
+    if(!s||!consumed||!request)return -1;
+    *consumed=0;
+    if(!data&&n)s->result=-1;
+    while(*consumed<n&&!s->result){
+        if(s->phase==2||s->phase==4){
+            size_t take=s->remaining<n-*consumed?(size_t)s->remaining:n-*consumed;
+            if(s->phase==2){
+                if(memchr(data+*consumed,0,take)){s->result=-1;break;}
+                memcpy(s->request.addr+s->kept,data+*consumed,take);
+                s->kept+=take;s->request.addr[s->kept]=0;
+            }
+            *consumed+=take;s->remaining-=take;
+            if(!s->remaining){if(s->phase==2)s->phase=3;else s->result=1;}
+            continue;
+        }
+        uint8_t b=data[(*consumed)++];
+        if(!s->var_have){s->var_need=1u<<(b>>6);s->value=b&63u;}
+        else s->value=(s->value<<8)|b;
+        if(++s->var_have<s->var_need)continue;
+        s->var_have=0;
+        switch(s->phase){
+        case 0:
+            if(s->value!=HY2_TCP_REQ_ID)s->result=-1;
+            else s->phase=1;
+            break;
+        case 1:
+            if(!s->value||s->value>HY2_MAX_ADDRESS)s->result=-1;
+            else{s->remaining=s->value;s->phase=2;}
+            break;
+        case 3:
+            if(s->value>HY2_MAX_PADDING)s->result=-1;
+            else if(s->value){s->remaining=s->value;s->phase=4;}
+            else s->result=1;
+            break;
+        default:s->result=-1;break;
+        }
+    }
+    if(s->result==1)*request=s->request;
+    return s->result;
+}
+size_t hy2_tcp_reply(uint8_t *out,size_t cap,int ok,const char *message,size_t padding){
+    if(!out||padding>HY2_MAX_PADDING)return 0;
+    size_t len=message?strlen(message):0;
+    if(len>HY2_MAX_PADDING)return 0;
+    struct wr w={out,cap,0,0};
+    w_u8(&w,ok?0:1);w_vi(&w,len);w_bytes(&w,message,len);
+    w_vi(&w,padding);w_pad(&w,padding);
+    return w.over?0:w.n;
+}
+
 /* ---- UDP ------------------------------------------------------------------------------------ */
 
 size_t hy2_udp_header(uint8_t *out, size_t cap, uint32_t sid, uint16_t pkt, uint8_t frag,
@@ -170,6 +224,31 @@ int hy2_udp_parse(const uint8_t *d, size_t n, struct hy2_udp_msg *m) {
     return 0;
 }
 
+
+int hy2_udp_plan_init(struct hy2_udp_plan *p,size_t max_frame,uint32_t sid,
+                      uint16_t seq,const char *addr,size_t len){
+    if(!p||!addr||!*addr||strlen(addr)>HY2_MAX_ADDRESS||len>HY2_MAX_UDP_PAYLOAD)return -1;
+    memset(p,0,sizeof(*p));
+    size_t h=hy2_udp_header(p->header,sizeof(p->header),sid,seq,0,1,addr);
+    if(!h||max_frame<=h)return -1;
+    size_t chunk=max_frame-h;
+    size_t count=len?1+(len-1)/chunk:1;
+    if(count>255||(count>1&&!seq))return -1;
+    if(count==1)p->header[4]=p->header[5]=0;
+    p->header[7]=(uint8_t)count;
+    p->header_len=h;p->chunk=chunk;p->count=count;p->length=len;
+    return 0;
+}
+size_t hy2_udp_plan_fragment(const struct hy2_udp_plan *p,size_t i,
+                              const uint8_t *data,uint8_t *out,size_t cap){
+    if(!p||!out||i>=p->count||!p->chunk||(!data&&p->length))return 0;
+    size_t off=i*p->chunk,n=p->length-off;
+    if(n>p->chunk)n=p->chunk;
+    if(p->header_len>cap||n>cap-p->header_len)return 0;
+    memcpy(out,p->header,p->header_len);out[6]=(uint8_t)i;
+    if(n)memcpy(out+p->header_len,data+off,n);
+    return p->header_len+n;
+}
 
 /* ---- BLAKE2b-256 ---------------------------------------------------------------------------- */
 

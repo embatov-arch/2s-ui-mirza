@@ -40,6 +40,36 @@ struct hy2_tcp_response_stream {
 int hy2_tcp_response_feed(struct hy2_tcp_response_stream *,const uint8_t *,size_t,
                           size_t *consumed,struct hy2_tcp_resp *);
 
+/* Server-side wire framing, RFC Hysteria 2 v4. Header state is bounded
+ * and never consumes coalesced application bytes. */
+#define HY2_MAX_ADDRESS 263u
+#define HY2_MAX_PADDING 4096u
+#define HY2_MAX_UDP_PAYLOAD 65507u
+struct hy2_tcp_req {
+    char addr[HY2_MAX_ADDRESS+1];
+};
+struct hy2_tcp_request_stream {
+    struct hy2_tcp_req request;
+    uint64_t value,remaining;
+    size_t kept;
+    unsigned phase,var_have,var_need;
+    int result;
+};
+int hy2_tcp_request_feed(struct hy2_tcp_request_stream *,const uint8_t *,size_t,
+                         size_t *consumed,struct hy2_tcp_req *);
+size_t hy2_tcp_reply(uint8_t *out,size_t cap,int ok,const char *message,size_t padding);
+
+/* Plan complete UDP messages for both directions. The QUIC frame limit
+ * determines fragment size, never the application's UDP datagram size. */
+struct hy2_udp_plan {
+    uint8_t header[300];
+    size_t header_len,chunk,count,length;
+};
+int hy2_udp_plan_init(struct hy2_udp_plan *,size_t max_frame,uint32_t sid,
+                      uint16_t seq,const char *addr,size_t len);
+size_t hy2_udp_plan_fragment(const struct hy2_udp_plan *,size_t i,
+                              const uint8_t *data,uint8_t *out,size_t cap);
+
 /* ---- UDP ---- */
 struct hy2_udp_msg {
     uint32_t sid;

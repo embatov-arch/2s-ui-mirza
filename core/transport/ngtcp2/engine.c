@@ -463,29 +463,20 @@ int mq_send_datagram(mq_engine *p,const uint8_t *data,size_t len){
  * resource pressure roll back and let the existing EventConn wait.
  * No Go wire buffer, per-fragment cgo call or duplicate send queue. */
 int mq_hy2_send(mq_engine *p,uint32_t sid,uint16_t seq,const char *addr,const uint8_t *data,size_t len) {
-    if(!p||!addr||!*addr||strlen(addr)>=sizeof(((struct hy2_udp_msg*)0)->addr)||len>65535||(!data&&len))return -1;
-    uint8_t header[300];
-    size_t h=hy2_udp_header(header,sizeof(header),sid,seq,0,1,addr);
+    if(!p||(!data&&len))return -1;
     size_t max=mq_max_datagram(p);
-    if(!h||max<=h||max>MQ_PACKET)return -1;
-    size_t chunk=max-h;
-    size_t count=len?(len+chunk-1)/chunk:1;
-    if(count>255 || (count>1 && !seq))return -1;
-    // Steer: unfragmented datagrams have ID zero; fragmented IDs are nonzero.
-    if(count==1)header[4]=header[5]=0;
+    struct hy2_udp_plan plan;
+    if(max>MQ_PACKET||hy2_udp_plan_init(&plan,max,sid,seq,addr,len)!=0)return -1;
     mq_datagram *head=NULL,*tail=NULL;
-    size_t off=0;
-    for(size_t i=0;i<count;i++) {
+    for(size_t i=0;i<plan.count;i++){
         mq_datagram *d=dgram_new(p);
-        if(!d) {
+        if(!d){while((d=dgram_pop(&head,&tail)))dgram_recycle(p,d);return 0;}
+        d->len=hy2_udp_plan_fragment(&plan,i,data,d->data,sizeof(d->data));
+        if(!d->len){
+            dgram_recycle(p,d);
             while((d=dgram_pop(&head,&tail)))dgram_recycle(p,d);
-            return 0;
+            return -1;
         }
-        size_t n=len-off;if(n>chunk)n=chunk;
-        memcpy(d->data,header,h);
-        d->data[6]=(uint8_t)i;d->data[7]=(uint8_t)count;
-        if(n)memcpy(d->data+h,data+off,n);
-        d->len=h+n;off+=n;
         dgram_push(&head,&tail,d);
     }
     if(p->tx_dtail)p->tx_dtail->next=head;else p->tx_dhead=head;

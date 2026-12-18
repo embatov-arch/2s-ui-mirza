@@ -73,5 +73,49 @@ int main(void) {
     hy2_rasm_expire(&ras,100+HY2_RASM_TTL_MS);assert(!ras);
     hy2_rasm_free(&ras);
     unsigned entries,used_bytes;hy2_rasm_usage(&entries,&used_bytes);assert(!entries&&!used_bytes);
+
+    /* Native server request parsing, split at every possible byte and
+       with the first application payload attached to the last fragment. */
+    uint8_t req[512];
+    size_t req_len=hy2_tcp_request(req,sizeof req,"2001:db8::1",443,17);
+    assert(req_len>0);memcpy(req+req_len,"hello",5);
+    for(size_t split=0;split<req_len;split++){
+        struct hy2_tcp_request_stream parser={0};struct hy2_tcp_req dest={0};
+        size_t used=0;
+        assert(hy2_tcp_request_feed(&parser,req,split,&used,&dest)==0&&used==split);
+        assert(hy2_tcp_request_feed(&parser,req+split,req_len+5-split,&used,&dest)==1);
+        assert(used==req_len-split&&!strcmp(dest.addr,"[2001:db8::1]:443"));
+    }
+    uint8_t invalid[]={1,1,'x',0};
+    struct hy2_tcp_request_stream bad={0};struct hy2_tcp_req dest={0};
+    assert(hy2_tcp_request_feed(&bad,invalid,sizeof invalid,&used,&dest)<0);
+    n=hy2_tcp_reply(b,sizeof b,1,"",9);
+    assert(n==12&&hy2_tcp_response(b,n,&r)==(int)n&&r.ok);
+    n=hy2_tcp_reply(b,sizeof b,0,"denied",0);
+    assert(n&&hy2_tcp_response(b,n,&r)==(int)n&&!r.ok&&!strcmp(r.msg,"denied"));
+
+    /* Same packet generator for server and client. Reassemble 1200, 4096,
+       4097, 8500, and a maximum portable IPv4 UDP payload. */
+    size_t sizes[]={1200,4096,4097,8500,HY2_MAX_UDP_PAYLOAD};
+    uint8_t *full=malloc(HY2_MAX_UDP_PAYLOAD);assert(full);
+    for(size_t j=0;j<HY2_MAX_UDP_PAYLOAD;j++)full[j]=(uint8_t)(j*31);
+    for(size_t j=0;j<sizeof sizes/sizeof sizes[0];j++){
+        struct hy2_udp_plan plan;
+        assert(!hy2_udp_plan_init(&plan,1250,123,17,"192.0.2.1:443",sizes[j]));
+        assert(plan.count>=1);
+        uint8_t frame[1250];struct hy2_rasm *head=NULL;
+        uint8_t *out=NULL;size_t outlen=0;
+        for(size_t i=plan.count;i>0;i--){
+            size_t flen=hy2_udp_plan_fragment(&plan,i-1,full,frame,sizeof frame);
+            assert(flen>0&&flen<=sizeof frame);
+            assert(!hy2_udp_parse(frame,flen,&m));
+            assert(m.sid==123&&m.nfrag==plan.count&&m.frag==i-1);
+            if(plan.count==1){assert(m.pkt==0&&m.n==sizes[j]&&!memcmp(full,m.data,m.n));}
+            else {assert(m.pkt==17);out=hy2_rasm_feed(&head,&m,100,0,&outlen);if(i>1)assert(!out);}
+        }
+        if(plan.count>1){assert(out&&outlen==sizes[j]&&!memcmp(out,full,outlen));free(out);}
+        hy2_rasm_free(&head);
+    }
+    free(full);
     return 0;
 }
