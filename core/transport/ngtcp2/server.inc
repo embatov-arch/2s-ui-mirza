@@ -37,6 +37,11 @@ static socklen_t mq_server_sockaddr(struct sockaddr_storage *s,const struct mq_s
         memcpy(&v->sin6_addr,a->ip,16);v->sin6_scope_id=a->scope;return sizeof(*v);}
     return 0;
 }
+static int mq_server_retire_cid(ngtcp2_conn *conn,const ngtcp2_cid *cid,void *user){
+    (void)conn;mq_engine *p=user;
+    if(p->server_slot)mq_server_cid_remove(p->server_slot,cid);
+    return 0;
+}
 mq_engine *mq_server_accept(mq_server_tls *tls,const struct mq_server_addr *local,
     const struct mq_server_addr *peer,const uint8_t *initial,size_t len,size_t budget){
     if(!tls||!tls->ctx||!initial||len<1200||budget<16U*1024U*1024U)return NULL;
@@ -66,7 +71,7 @@ mq_engine *mq_server_accept(mq_server_tls *tls,const struct mq_server_addr *loca
     cb.version_negotiation=ngtcp2_crypto_version_negotiation_cb;
     cb.recv_stream_data=mq_recv_stream;cb.recv_datagram=mq_recv_datagram;
     cb.acked_stream_data_offset=mq_acked;cb.stream_close=mq_stream_closed;
-    cb.stream_open=mq_server_stream_open;
+    cb.stream_open=mq_server_stream_open;cb.remove_connection_id=mq_server_retire_cid;
     ngtcp2_settings settings;ngtcp2_settings_default(&settings);
     settings.initial_ts=mq_now();settings.cc_algo=NGTCP2_CC_ALGO_BBR;
     settings.max_tx_udp_payload_size=MQ_PACKET;settings.max_window=p->rx_credit;settings.max_stream_window=p->rx_credit;

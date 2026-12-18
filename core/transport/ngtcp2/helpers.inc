@@ -44,7 +44,7 @@ static int mq_new_cid(
     void *user_data)
 {
     (void)conn;
-    (void)user_data;
+    mq_engine *p=user_data;
 
     if (len > NGTCP2_MAX_CIDLEN)
         return NGTCP2_ERR_CALLBACK_FAILURE;
@@ -54,6 +54,6 @@ static int mq_new_cid(
     if (RAND_bytes(cid->data, len) != 1 ||
         RAND_bytes(token->data, sizeof(token->data)) != 1)
         return NGTCP2_ERR_CALLBACK_FAILURE;
-
+    if(p&&p->server_slot&&mq_server_cid_add(p->server_slot,cid)!=0)return NGTCP2_ERR_CALLBACK_FAILURE;
     return 0;
 }

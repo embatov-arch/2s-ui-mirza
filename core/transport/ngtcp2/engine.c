@@ -74,6 +74,7 @@ struct mq_engine {
     uint64_t server_client_rx,server_max_streams;
     char server_auth[1025];
     ngtcp2_cid server_initial_dcid;
+    mq_server_slot *server_slot;
     int h3_bound,h3_mode,h3_settings_seen,h3_peer_connect,h3_peer_datagram,h3_capsule;
     uint8_t masque_request[64];size_t masque_request_len;int masque_request_read;
     int h3_cc_seen,h3_cc_auto,h3_cc_applied,h3_brutal_debug;
@@ -110,6 +111,8 @@ struct mq_engine {
     uint8_t input[65536];
 };
 typedef mq_engine mq_probe;
+static int mq_server_cid_add(mq_server_slot *,const ngtcp2_cid *);
+static void mq_server_cid_remove(mq_server_slot *,const ngtcp2_cid *);
 #include "helpers.inc"
 
 static mq_stream *find_stream(mq_engine *p,int64_t id) {
@@ -772,6 +775,7 @@ static int build_packet(mq_engine *p) {
 }
  #include "h3.inc"
 #include "server.inc"
+#include "server_listener.inc"
 int mq_step(mq_engine *p,int wait_ms) {
     if(!p || p->failed || p->server)return -1;
     p->steps++;

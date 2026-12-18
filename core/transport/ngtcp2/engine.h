@@ -8,6 +8,19 @@ typedef struct mq_engine mq_engine;
  * Call all operations for a session from its single event-loop owner.
  * Feed decoded QUIC packets; obfuscation belongs to the listener. */
 typedef struct mq_server_tls mq_server_tls;
+typedef struct mq_server_listener mq_server_listener;
+typedef struct mq_server_slot mq_server_slot;
+/* Borrow fd; caller owns its lifetime. Session pointers are valid only until
+ * next Step, and all calls are serialized by the listener's owner. */
+mq_server_listener *mq_server_listener_new(int fd,const char *cert,const char *key,size_t max_sessions,size_t session_budget);
+void mq_server_listener_free(mq_server_listener *);
+int mq_server_listener_step(mq_server_listener *);
+int mq_server_listener_wait(mq_server_listener *,int *want_write);
+mq_server_slot *mq_server_listener_first(mq_server_listener *);
+mq_server_slot *mq_server_listener_next(mq_server_slot *);
+mq_engine *mq_server_slot_engine(mq_server_slot *);
+uint64_t mq_server_slot_id(mq_server_slot *);
+void mq_server_slot_drop(mq_server_slot *);
 struct mq_server_addr {uint8_t ip[16];uint16_t port;uint8_t family;uint32_t scope;};
 mq_server_tls *mq_server_tls_new(const char *cert,const char *key);
 void mq_server_tls_free(mq_server_tls *);
