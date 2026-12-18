@@ -33,6 +33,8 @@ type Inbound struct{
  platformOptions option.TunInboundOptions
 }
 func NewInbound(ctx context.Context,r adapter.Router,logger log.ContextLogger,tag string,o option.TunInboundOptions)(adapter.Inbound,error){
+ // Legacy subscription stack selectors all use the native Zeptun stack.
+ if o.Stack=="mixed"||o.Stack=="system"||o.Stack=="gvisor"{o.Stack="zeptun"}
  if platform:=service.FromContext[adapter.PlatformInterface](ctx);platform!=nil&&platform.UsePlatformInterface(){
   if runtime.GOOS!="android"{return nil,errors.New("Zeptun native platform FD currently supports Android only")}
   native,ok:=platform.(nativeTunPlatform)
@@ -42,6 +44,8 @@ func NewInbound(ctx context.Context,r adapter.Router,logger log.ContextLogger,ta
   if o.MTU==0{o.MTU=9000}
   return &Inbound{Adapter:inbound.NewAdapter(C.TypeTun,tag),router:r,logger:logger,config:config,workers:1,platform:native,platformOptions:o},nil
  }
+ // Platform proxy settings only apply when an OS VPN provider owns the FD.
+ o.Platform=nil
  config,workers,err:=nativeTunConfig(o)
  if err!=nil{return nil,err}
  if o.AutoRoute {
