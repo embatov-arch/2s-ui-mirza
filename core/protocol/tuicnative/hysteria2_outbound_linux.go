@@ -53,9 +53,6 @@ func NewHysteria2Outbound(ctx context.Context,router adapter.Router,logger log.C
     if options.UpMbps<0||options.DownMbps<0||uint64(options.UpMbps)>^uint64(0)/125000||uint64(options.DownMbps)>^uint64(0)/125000 {
         return nil,errors.New("invalid Hysteria2 bandwidth")
     }
-    if options.BBRProfile!=""&&options.BBRProfile!="standard"{
-        return nil,errors.New("native Hysteria2: BBR profile not implemented")
-    }
 
     if len(t.ALPN)>0&&(len(t.ALPN)!=1||t.ALPN[0]!="h3"){return nil,errors.New("native Hysteria2 requires h3 ALPN")}
     host:=t.ServerName
@@ -69,6 +66,7 @@ func NewHysteria2Outbound(ctx context.Context,router adapter.Router,logger log.C
     network:=options.Network.Build()
     client:=newMirzaClient(ctx,d,options.ServerOptions.Build(),ca,host,"h3",mq.BBR,[16]byte{},options.Password,0)
     client.quicOptions, _ = mq.ProxyOptions(options.QUICOptions) // validated above
+    if err:=client.quicOptions.SetBBRProfile(options.BBRProfile);err!=nil{return nil,err}
     client.hysteria2=true
     client.insecure=t.Insecure
     client.browser=!options.DisableChromeParrot

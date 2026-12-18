@@ -12,7 +12,7 @@ typedef struct mq_server_listener mq_server_listener;
 typedef struct {
     uint64_t idle, keep, stream, connection, streams;
     uint16_t packet;
-    int fixed;
+    int fixed,profile;
 } mq_options;
 int mq_configure(mq_server_listener *, mq_options);
 

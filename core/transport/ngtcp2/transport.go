@@ -162,6 +162,7 @@ func (c *Conn) MaxPending() uint64 { return uint64(C.mq_max_pending(c.engine)) }
 func (o Options) native() C.mq_options {
  v:=C.mq_options{idle:C.uint64_t(o.idle),keep:C.uint64_t(o.keep),stream:C.uint64_t(o.stream),connection:C.uint64_t(o.connection),streams:C.uint64_t(o.streams),packet:C.uint16_t(o.packet)}
  if o.fixed {v.fixed=1}
+ v.profile=C.int(o.profile)
  return v
 }
 func (l *ServerListener) ConfigureOptions(o Options)error{

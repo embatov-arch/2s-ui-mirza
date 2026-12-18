@@ -117,6 +117,7 @@ type Options struct {
 	idle, keep, stream, connection, streams uint64
 	packet                                  uint16
 	fixed                                   bool
+	profile                                 int
 }
 
 func ProxyOptions(q option.QUICOptions) (Options, error) {
@@ -124,5 +125,19 @@ func ProxyOptions(q option.QUICOptions) (Options, error) {
 		(q.InitialPacketSize != 0 && (q.InitialPacketSize < 1200 || q.InitialPacketSize > 1452)) {
 		return Options{}, errors.New("invalid native QUIC timeout, stream count or packet size")
 	}
-	return Options{uint64(q.IdleTimeout), uint64(q.KeepAlivePeriod), q.StreamReceiveWindow.Value(), q.ConnectionReceiveWindow.Value(), uint64(q.MaxConcurrentStreams), uint16(q.InitialPacketSize), q.DisablePathMTUDiscovery}, nil
+	return Options{uint64(q.IdleTimeout), uint64(q.KeepAlivePeriod), q.StreamReceiveWindow.Value(), q.ConnectionReceiveWindow.Value(), uint64(q.MaxConcurrentStreams), uint16(q.InitialPacketSize), q.DisablePathMTUDiscovery, 0}, nil
+}
+
+func (o *Options) SetBBRProfile(name string) error {
+	switch name {
+	case "", "standard":
+		o.profile = 0
+	case "conservative":
+		o.profile = 1
+	case "aggressive":
+		o.profile = 2
+	default:
+		return fmt.Errorf("unknown BBR profile %q", name)
+	}
+	return nil
 }

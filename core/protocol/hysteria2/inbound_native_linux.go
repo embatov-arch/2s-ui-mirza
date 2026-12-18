@@ -94,7 +94,7 @@ func NewInbound(ctx context.Context,router adapter.Router,logger log.ContextLogg
  // Do not silently drop previously supported options or fall back to Go.
  if o.Realm!=nil{return nil,errors.New("native Hysteria2 realm not implemented")}
  if o.Masquerade!=nil&&o.Masquerade.Type!=""{return nil,errors.New("native Hysteria2 HTTP masquerade not implemented")}
- if o.BBRProfile!=""&&o.BBRProfile!="standard"{return nil,errors.New("native Hysteria2 custom BBR profile not implemented")}
+ var profile mq.Options;if err:=profile.SetBBRProfile(o.BBRProfile);err!=nil{return nil,err}
  if e:=mq.ValidateOptions(&option.OutboundTLSOptions{},o.QUICOptions);e!=nil{return nil,e}
  if o.UpMbps<0||o.DownMbps<0||uint64(o.UpMbps)>math.MaxUint64/125000||uint64(o.DownMbps)>math.MaxUint64/125000{return nil,errors.New("invalid Hysteria2 bandwidth")}
  if o.Obfs!=nil{
@@ -119,6 +119,7 @@ func(h *Inbound) Start(stage adapter.StartStage,scope *adapter.Scope)error{
  n,e:=mq.NewServerListener(fd,h.options.TLS.CertificatePath,h.options.TLS.KeyPath,nativeSessionLimit,nativeSessionBudget)
  if e!=nil{return e}
  opts,e:=mq.ProxyOptions(h.options.QUICOptions);if e!=nil{n.Close();return e}
+ if e=opts.SetBBRProfile(h.options.BBRProfile);e!=nil{n.Close();return e}
  if e=n.ConfigureOptions(opts);e!=nil{n.Close();return e}
  if h.tuic!=nil{
   if e=n.ConfigureTUIC(h.tuic.alpn,h.tuic.cc);e!=nil{n.Close();return e}

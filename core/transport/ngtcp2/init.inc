@@ -142,4 +142,5 @@
         goto done;
 
     ngtcp2_conn_set_tls_native_handle(p->conn, ssl);
+    if(opts.profile && ngtcp2_conn_set_bbr_profile(p->conn,opts.profile,settings.initial_ts)){rv=-1;goto done;}
     ngtcp2_conn_set_keep_alive_timeout(p->conn, opts.keep);

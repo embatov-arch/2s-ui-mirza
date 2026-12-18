@@ -70,6 +70,9 @@ func testNativeHysteria2Server(t *testing.T,mode string){
  defer socket.Close()
  fd,err:=socket.File();if err!=nil{t.Fatal(err)}
  server,err:=NewServerListener(fd,certPath,keyPath,8,32*1024*1024);if err!=nil{t.Fatal(err)}
+ var opts Options;profile:="conservative";if gecko{profile="aggressive"}
+ if err=opts.SetBBRProfile(profile);err!=nil{t.Fatal(err)}
+ if err=server.ConfigureOptions(opts);err!=nil{server.Close();t.Fatal(err)}
  if obfs!=""{if err=server.ConfigureObfs(obfs,gecko,512,1200);err!=nil{server.Close();t.Fatal(err)}}
  ctx,cancel:=context.WithTimeout(context.Background(),25*time.Second)
  type stream struct{request ServerTCPRequest;accepted bool}

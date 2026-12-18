@@ -104,6 +104,7 @@ mq_engine *mq_server_accept(mq_server_tls *tls,const struct mq_server_addr *loca
     ngtcp2_cid scid={0};scid.datalen=MQ_SERVER_CID_LEN;
     if(RAND_bytes(scid.data,scid.datalen)!=1)goto fail;
     if(ngtcp2_conn_server_new(&p->conn,&hd.scid,&scid,&p->path,hd.version,&cb,&settings,&params,NULL,p)!=0)goto fail;
+    if(tls->opts.profile && ngtcp2_conn_set_bbr_profile(p->conn,tls->opts.profile,settings.initial_ts))goto fail;
     ngtcp2_conn_set_keep_alive_timeout(p->conn,tls->opts.keep);
     ngtcp2_conn_set_tls_native_handle(p->conn,p->ssl);
     if((!p->tuic&&mq_h3_prepare(p)!=0)||mq_server_input(p,peer,initial,len)<0)goto fail;

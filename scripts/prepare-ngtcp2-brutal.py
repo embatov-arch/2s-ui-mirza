@@ -40,6 +40,22 @@ edits = [
     "  ngtcp2_bbr.c\n  ngtcp2_brutal.c"
   ]
 ]
+# Per-connection BBRv2 presets. Keep the upstream defaults for standard.
+edits.extend([
+    ["lib/includes/ngtcp2/ngtcp2.h", "NGTCP2_EXTERN int ngtcp2_conn_set_cc_brutal(",
+     "NGTCP2_EXTERN int ngtcp2_conn_set_bbr_profile(ngtcp2_conn *, int, ngtcp2_tstamp);\nNGTCP2_EXTERN int ngtcp2_conn_set_cc_brutal("],
+    ["lib/ngtcp2_bbr.h", "  size_t full_bw_count;", "  int profile;\n  size_t full_bw_count;"],
+    ["lib/ngtcp2_bbr.c", "#define NGTCP2_BBR_STARTUP_PACING_GAIN_H 277",
+     "#define NGTCP2_BBR_STARTUP_PACING_GAIN_H (bbr->profile == 1 ? 225 : bbr->profile == 2 ? 300 : 277)"],
+    ["lib/ngtcp2_bbr.c", "#define NGTCP2_BBR_DEFAULT_CWND_GAIN_H 200",
+     "#define NGTCP2_BBR_DEFAULT_CWND_GAIN_H (bbr->profile == 1 ? 175 : bbr->profile == 2 ? 250 : 200)"],
+    ["lib/ngtcp2_bbr.c", "bbr->full_bw_count >= 3;",
+     "bbr->full_bw_count >= (bbr->profile == 1 ? 2u : bbr->profile == 2 ? 4u : 3u);"],
+    ["lib/ngtcp2_bbr.c", "bbr->pacing_gain_h = NGTCP2_BBR_STARTUP_PACING_GAIN_H;\n  bbr->cwnd_gain_h = NGTCP2_BBR_DEFAULT_CWND_GAIN_H;",
+     "bbr->pacing_gain_h = NGTCP2_BBR_STARTUP_PACING_GAIN_H;\n  bbr->cwnd_gain_h = bbr->profile == 2 ? 225 : NGTCP2_BBR_DEFAULT_CWND_GAIN_H;"],
+    ["lib/ngtcp2_bbr.c", "bbr->cwnd_gain_h = 225;",
+     "bbr->cwnd_gain_h = bbr->profile == 1 ? 200 : bbr->profile == 2 ? 275 : 225;"],
+])
 updates = {}
 for path, old, new in edits:
     p = src / path
@@ -56,6 +72,17 @@ if setter not in s:
     if "ngtcp2_conn_set_cc_brutal(" in s:
         raise SystemExit("conflicting Brutal setter")
     updates[p] = s.rstrip() + "\n\n" + setter
+profile = """
+int ngtcp2_conn_set_bbr_profile(ngtcp2_conn *conn, int profile, ngtcp2_tstamp ts) {
+  if (conn->cc_algo != NGTCP2_CC_ALGO_BBR || profile < 0 || profile > 2)
+    return NGTCP2_ERR_INVALID_ARGUMENT;
+  conn->bbr.profile = profile;
+  conn->bbr.cc.reset(&conn->bbr.cc, &conn->cstat, ts);
+  return 0;
+}
+"""
+if profile not in s:
+    updates[p] = updates.get(p,s) + profile
 for p, s in updates.items():
     p.write_text(s)
 for name in ("ngtcp2_brutal.c", "ngtcp2_brutal.h"):
