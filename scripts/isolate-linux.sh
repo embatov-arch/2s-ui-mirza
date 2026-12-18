@@ -43,7 +43,7 @@ for api in mq_new mq_free mq_step mq_write_some \
     grep -Fxq "$api" "$D/exports.txt"
 done
 
-ld.lld -r --force-group-allocation \
+/usr/bin/ld.bfd -r --force-group-allocation \
     -o "$D/combined.o" "${OBJECTS[@]}" \
     --start-group \
     "$W/install/lib/libnghttp3.a" \
