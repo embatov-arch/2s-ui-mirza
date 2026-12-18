@@ -55,7 +55,7 @@ func (c *PunchPacketConn) WritePacket(b []byte, addr net.Addr, info PacketInfo) 
 
 func (c *PunchPacketConn) InterceptPacket(b []byte, addr net.Addr, info PacketInfo) bool {
 	if stun.IsMessage(b) {
-		message, decodeErr := stun.Decode(b)
+		message, decodeErr := stun.Decode(append([]byte(nil), b...))
 		address := M.SocksaddrFromNet(addr).Unwrap().AddrPort()
 		if decodeErr == nil && address.IsValid() {
 			select {
