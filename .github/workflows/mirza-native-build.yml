@@ -59,7 +59,7 @@ jobs:
           Z="$RUNNER_TEMP/zeptun"
           export CGO_CFLAGS="$CGO_CFLAGS -I$Z/include"
           export CGO_LDFLAGS="$CGO_LDFLAGS -L$Z/zig-out/lib -lzeptun -Wl,-rpath,\$ORIGIN"
-          TAGS=with_ngtcp2,with_zeptun,with_zeptun_native,with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_usbip
+          TAGS=with_ngtcp2,with_naive_outbound,with_zeptun,with_zeptun_native,with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_usbip
 
           mkdir -p dist/s-ui
           go build -mod=mod -tags "$TAGS" \
