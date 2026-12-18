@@ -281,3 +281,8 @@ func UnmarshalECHKeys(raw []byte) ([]tls.EncryptedClientHelloKey, error) {
 	}
 	return keys, nil
 }
+
+// ResolveNativeECH resolves ECH through the configured DNS router.
+func (s *ECHClientConfig) ResolveNativeECH(ctx context.Context) ([]byte, error) {
+	return s.loadECHConfigList(ctx)
+}

@@ -31,6 +31,7 @@ type http3BrokenEntry struct {
 }
 
 type http3FallbackTransport struct {
+	native        NativeHTTP3Transport
 	h3Transport   *http3.Transport
 	h2Fallback    innerTransport
 	fallbackDelay time.Duration
@@ -91,6 +92,10 @@ func newHTTP3Transport(
 	baseTLSConfig tls.Config,
 	options option.QUICOptions,
 ) (innerTransport, error) {
+	if nativeHTTP3Factory != nil {
+		return NewNativeHTTP3(rawDialer, baseTLSConfig, options)
+	}
+
 	return &http3Transport{
 		h3Transport: newHTTP3RoundTripper(rawDialer, baseTLSConfig, options),
 	}, nil
@@ -103,6 +108,21 @@ func newHTTP3FallbackTransport(
 	options option.QUICOptions,
 	fallbackDelay time.Duration,
 ) (innerTransport, error) {
+	if nativeHTTP3Factory != nil {
+		native, err := NewNativeHTTP3(
+			rawDialer, baseTLSConfig, options,
+		)
+		if err != nil {
+			return nil, err
+		}
+		return &http3FallbackTransport{
+			native:        native,
+			h2Fallback:    h2Fallback,
+			fallbackDelay: fallbackDelay,
+			broken:        make(map[string]http3BrokenEntry),
+		}, nil
+	}
+
 	return &http3FallbackTransport{
 		h3Transport:   newHTTP3RoundTripper(rawDialer, baseTLSConfig, options),
 		h2Fallback:    h2Fallback,
@@ -149,7 +169,7 @@ func (t *http3FallbackTransport) roundTripHTTP3(request *http.Request) (*http.Re
 		return t.h2FallbackRoundTrip(request)
 	}
 	if !requestReplayable(request) {
-		response, err := t.h3Transport.RoundTrip(request)
+		response, err := t.roundTripNative(request)
 		if err == nil {
 			t.clearH3Broken(authority)
 			return response, nil
@@ -159,7 +179,7 @@ func (t *http3FallbackTransport) roundTripHTTP3(request *http.Request) (*http.Re
 		}
 		return nil, err
 	}
-	response, err := t.h3Transport.RoundTripOpt(request, http3.RoundTripOpt{OnlyCachedConn: true})
+	response, err := t.roundTripCachedNative(request)
 	if err == nil {
 		t.clearH3Broken(authority)
 		return response, nil
@@ -194,7 +214,7 @@ func (t *http3FallbackTransport) roundTripHTTP3Race(request *http.Request, autho
 			var response *http.Response
 			if err == nil {
 				if useH3 {
-					response, err = roundTripHTTP3(t.h3Transport, raceRequest)
+					response, err = t.roundTripNativeRetry(raceRequest)
 				} else {
 					response, err = t.h2FallbackRoundTrip(raceRequest)
 				}
@@ -294,12 +314,19 @@ func (t *http3FallbackTransport) h2FallbackRoundTrip(request *http.Request) (*ht
 }
 
 func (t *http3FallbackTransport) CloseIdleConnections() {
-	t.h3Transport.CloseIdleConnections()
+	if t.native != nil {
+		t.native.CloseIdleConnections()
+	} else {
+		t.h3Transport.CloseIdleConnections()
+	}
 	t.h2Fallback.CloseIdleConnections()
 }
 
 func (t *http3FallbackTransport) Close() error {
 	t.CloseIdleConnections()
+	if t.native != nil {
+		return t.native.Close()
+	}
 	return t.h3Transport.Close()
 }
 
@@ -365,4 +392,52 @@ func NewQUICConfig(options option.QUICOptions) *quic.Config {
 		quicConfig.MaxIncomingStreams = int64(options.MaxConcurrentStreams)
 	}
 	return quicConfig
+}
+
+func (t *http3FallbackTransport) roundTripNative(
+	request *http.Request,
+) (*http.Response, error) {
+	if t.native != nil {
+		response, err := t.native.RoundTrip(request)
+		if errors.Is(err, ErrNativeH3NoMoreStreams) {
+			err = http3.ErrNoMoreStreams
+		}
+		return response, err
+	}
+	return t.h3Transport.RoundTrip(request)
+}
+
+func (t *http3FallbackTransport) roundTripCachedNative(
+	request *http.Request,
+) (*http.Response, error) {
+	if t.native != nil {
+		response, err := t.native.RoundTripCached(request)
+		switch {
+		case errors.Is(err, ErrNativeH3NoCachedConn):
+			err = http3.ErrNoCachedConn
+		case errors.Is(err, ErrNativeH3NoMoreStreams):
+			err = http3.ErrNoMoreStreams
+		}
+		return response, err
+	}
+	return t.h3Transport.RoundTripOpt(
+		request, http3.RoundTripOpt{OnlyCachedConn: true},
+	)
+}
+
+func (t *http3FallbackTransport) roundTripNativeRetry(
+	request *http.Request,
+) (*http.Response, error) {
+	response, err := t.roundTripNative(request)
+	if !errors.Is(err, http3.ErrNoMoreStreams) ||
+		!requestReplayable(request) {
+		return response, err
+	}
+
+	request, err = cloneRequestForRetry(request)
+	if err != nil {
+		return nil, err
+	}
+
+	return t.roundTripNative(request)
 }

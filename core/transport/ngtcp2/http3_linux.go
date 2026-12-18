@@ -23,7 +23,40 @@ import (
 )
 
 func DialHTTP3(ctx context.Context, file *os.File, ca, host string) (*EventConn, error) {
-	raw, err := newFileWithH3Mode(file, ca, host, "h3", BBR, "", false, 0, 0, 5)
+	return DialHTTP3WithOptions(ctx, file, ca, host, false, Options{})
+}
+
+func DialHTTP3WithOptions(
+	ctx context.Context,
+	file *os.File,
+	ca, host string,
+	insecure bool,
+	opts Options,
+) (*EventConn, error) {
+	raw, err := newFileTLS(
+		file, ca, host, "h3", BBR,
+		"", false, 0, 0, 5,
+		insecure, false, opts,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return dialEventRaw(ctx, raw)
+}
+
+func DialHTTP3WithECH(
+	ctx context.Context,
+	file *os.File,
+	ca, host string,
+	insecure bool,
+	opts Options,
+	ech []byte,
+) (*EventConn, error) {
+	raw, err := newFileTLSECH(
+		file, ca, host, "h3", BBR,
+		"", false, 0, 0, 5,
+		insecure, false, opts, ech,
+	)
 	if err != nil {
 		return nil, err
 	}

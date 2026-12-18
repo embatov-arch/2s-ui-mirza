@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #endif
 #include "base.inc"
+#include <openssl/pool.h>
 #include <strings.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -90,6 +91,7 @@ struct mq_engine {
     ngtcp2_crypto_conn_ref ref;
     SSL_CTX *ctx;
     SSL *ssl;
+    uintptr_t verify_handle;
     int fd,prev_fd,failed;
     uint8_t alpn[256];
     struct sockaddr_storage local,remote;
@@ -378,6 +380,53 @@ static int mq_apply_options(mq_engine *p, ngtcp2_settings *s,
     return 0;
 }
 mq_engine *mq_new_tls(int fd, const char *ca_file, const char *hostname, const char *alpn, int cc,const char *password,int gecko,unsigned minp,unsigned maxp,int http3,int insecure,int browser,mq_options opts) {
+    return mq_new_tls_ech(fd,ca_file,hostname,alpn,cc,
+        password,gecko,minp,maxp,http3,insecure,browser,
+        opts,NULL,0);
+}
+
+
+extern int mq_go_verify(uintptr_t handle, void *ssl);
+
+static enum ssl_verify_result_t mq_custom_verify(
+    SSL *ssl, uint8_t *alert) {
+    ngtcp2_crypto_conn_ref *ref = SSL_get_app_data(ssl);
+    mq_engine *p = ref ? ref->user_data : NULL;
+    if (p && p->verify_handle &&
+        mq_go_verify(p->verify_handle, ssl) == 1)
+        return ssl_verify_ok;
+    *alert = SSL_AD_BAD_CERTIFICATE;
+    return ssl_verify_invalid;
+}
+
+int mq_peer_cert_count(void *ssl) {
+    const STACK_OF(CRYPTO_BUFFER) *chain =
+        SSL_get0_peer_certificates(ssl);
+    return chain ? (int)sk_CRYPTO_BUFFER_num(chain) : 0;
+}
+
+const uint8_t *mq_peer_cert(
+    void *ssl, int index, size_t *len) {
+    const STACK_OF(CRYPTO_BUFFER) *chain =
+        SSL_get0_peer_certificates(ssl);
+    if (!chain || index < 0 ||
+        (size_t)index >= sk_CRYPTO_BUFFER_num(chain))
+        return NULL;
+    const CRYPTO_BUFFER *cert =
+        sk_CRYPTO_BUFFER_value(chain,index);
+    *len = CRYPTO_BUFFER_len(cert);
+    return CRYPTO_BUFFER_data(cert);
+}
+
+int mq_set_verify_handle(mq_engine *p, uintptr_t handle) {
+    if (!p || !p->ssl || !handle) return -1;
+    p->verify_handle = handle;
+    SSL_set_custom_verify(
+        p->ssl, SSL_VERIFY_PEER, mq_custom_verify);
+    return 0;
+}
+
+mq_engine *mq_new_tls_ech(int fd, const char *ca_file, const char *hostname, const char *alpn, int cc,const char *password,int gecko,unsigned minp,unsigned maxp,int http3,int insecure,int browser,mq_options opts,const uint8_t *ech,size_t ech_len) {
     mq_engine *p=calloc(1,sizeof(*p));
     if (!p) return NULL;
     SSL_CTX *ctx=NULL; SSL *ssl=NULL;

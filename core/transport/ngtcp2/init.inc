@@ -56,6 +56,12 @@
     SSL_set_app_data(ssl, &p->ref);
     SSL_set_connect_state(ssl);
 
+    if (ech_len != 0) {
+        if (!ech || !SSL_set1_ech_config_list(ssl,ech,ech_len))
+            goto done;
+    }
+
+
     SSL_set_quic_use_legacy_codepoint(ssl, 0);
     SSL_set_hostflags(ssl, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
 
