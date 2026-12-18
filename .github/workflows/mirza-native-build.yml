@@ -35,6 +35,12 @@ jobs:
           bash scripts/build-native-ngtcp2.sh \
             "$RUNNER_TEMP/native-quic"
 
+      - name: Isolate native QUIC symbols
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm
+          bash scripts/isolate-linux.sh "$RUNNER_TEMP/native-quic"
+
       - name: Native Zeptun
         run: |
           Z="$RUNNER_TEMP/zeptun"
@@ -62,8 +68,6 @@ jobs:
           TAGS=with_ngtcp2,with_naive_outbound,with_zeptun,with_zeptun_native,with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_usbip
 
           mkdir -p dist/s-ui
-          sudo apt-get update
-          sudo apt-get install -y clang lld
           export CC=clang CXX=clang++
           export CGO_LDFLAGS="$CGO_LDFLAGS -fuse-ld=lld"
           go build -mod=mod -tags "$TAGS" \
