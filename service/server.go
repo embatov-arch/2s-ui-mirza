@@ -6,7 +6,6 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/pem"
 	"math/big"
 	"net/netip"
@@ -272,8 +271,6 @@ func (s *ServerService) GenKeypair(keyType string, options string) ([]string, er
 		return s.generateRealityKeyPair()
 	case "wireguard":
 		return s.generateWireGuardKey(options)
-	case "openvpn":
-		return s.generateOpenVPNStaticKey()
 	case "":
 		return nil, common.NewErrorf("no keypair type given")
 	}
@@ -381,32 +378,6 @@ func (s *ServerService) generateTLSClientKeyPair(commonName string) ([]string, e
 	return append(strings.Split(string(keyPem), "\n"), strings.Split(string(certificatePem), "\n")...), nil
 }
 
-// generateOpenVPNStaticKey produces what `openvpn --genkey secret` writes:
-// 256 random bytes as hex between OpenVPN's own markers, 32 characters to a
-// line.
-//
-// static_key mode takes one of these rather than a PEM, and both ends of the
-// tunnel have to carry the same one. Without this the operator had to go and
-// run openvpn on the host to get a file to point static_key_path at, which is
-// not something a panel should send anyone to a shell for.
-func (s *ServerService) generateOpenVPNStaticKey() ([]string, error) {
-	material := make([]byte, 256)
-	if _, err := rand.Read(material); err != nil {
-		return nil, common.NewErrorf("failed to generate OpenVPN static key: %v", err)
-	}
-	encoded := hex.EncodeToString(material)
-
-	lines := []string{
-		"#",
-		"# 2048 bit OpenVPN static key",
-		"#",
-		"-----BEGIN OpenVPN Static key V1-----",
-	}
-	for offset := 0; offset < len(encoded); offset += 32 {
-		lines = append(lines, encoded[offset:offset+32])
-	}
-	return append(lines, "-----END OpenVPN Static key V1-----"), nil
-}
 
 func (s *ServerService) generateRealityKeyPair() ([]string, error) {
 	privateKey, err := wgtypes.GeneratePrivateKey()
