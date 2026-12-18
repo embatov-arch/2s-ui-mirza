@@ -3,10 +3,13 @@
 package tuicnative
 
 import (
+	"github.com/shenaba/2s-ui/core/transport/realm"
+
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/sagernet/sing-box/log"
 	"net"
 	"os"
 	"strconv"
@@ -20,29 +23,33 @@ import (
 )
 
 type mirzaClient struct {
-	ctx                      context.Context
-	dialer                   N.Dialer
-	server                   M.Socksaddr
-	ca, host, alpn, password string
-	cc                       mq.CongestionControl
-	uuid                     [16]byte
-	heartbeat                time.Duration
+	logger        log.ContextLogger
+	realmOptions  *realm.Options
+	controlClient *realm.ControlClient
+
+	ctx                                 context.Context
+	dialer                              N.Dialer
+	server                              M.Socksaddr
+	ca, host, alpn, password            string
+	cc                                  mq.CongestionControl
+	uuid                                [16]byte
+	heartbeat                           time.Duration
 	hysteria2, udpDisabled, streamRelay bool
- quicOptions mq.Options
- insecure,browser bool
- ticket *mq.TUICResumption
-	salamander string
-	gecko bool
-	geckoMin,geckoMax int
-	upBPS,downBPS uint64
-	brutalDebug bool
-	hopPorts []hopRange
-	hopMin,hopMax time.Duration
-	mu                       sync.Mutex
-	current                  *mirzaSession
-	pending                  *mirzaOffer
-	keepIdle                 bool
-	udpBudget                int64
+	quicOptions                         mq.Options
+	insecure, browser                   bool
+	ticket                              *mq.TUICResumption
+	salamander                          string
+	gecko                               bool
+	geckoMin, geckoMax                  int
+	upBPS, downBPS                      uint64
+	brutalDebug                         bool
+	hopPorts                            []hopRange
+	hopMin, hopMax                      time.Duration
+	mu                                  sync.Mutex
+	current                             *mirzaSession
+	pending                             *mirzaOffer
+	keepIdle                            bool
+	udpBudget                           int64
 }
 type mirzaOffer struct {
 	done   chan struct{}
@@ -50,20 +57,20 @@ type mirzaOffer struct {
 	err    error
 }
 type mirzaSession struct {
-	owner     *mirzaClient
-	ctx       context.Context
-	cancel    context.CancelFunc
-	raw       net.Conn
-	hopPeer M.Socksaddr
-	conn      *mq.EventConn
-	closeOnce sync.Once
-	users     int // owner.mu
-	mu        sync.Mutex
-	packets   map[uint32]*mirzaPacketConn
-	nextID    uint32
+	owner              *mirzaClient
+	ctx                context.Context
+	cancel             context.CancelFunc
+	raw                net.Conn
+	hopPeer            M.Socksaddr
+	conn               *mq.EventConn
+	closeOnce          sync.Once
+	users              int // owner.mu
+	mu                 sync.Mutex
+	packets            map[uint32]*mirzaPacketConn
+	nextID             uint32
 	udpOK, idExhausted bool
-	udpMem    atomic.Int64
-	udpDrops  atomic.Uint64
+	udpMem             atomic.Int64
+	udpDrops           atomic.Uint64
 }
 
 func newMirzaClient(ctx context.Context, d N.Dialer, server M.Socksaddr, ca, host, alpn string, cc mq.CongestionControl, user [16]byte, password string, heartbeat time.Duration) *mirzaClient {
@@ -81,11 +88,22 @@ func newMirzaClient(ctx context.Context, d N.Dialer, server M.Socksaddr, ca, hos
 
 // Preserve sing-box socket creation (protect/bind/mark/DNS). Duplicate only
 // its FD; no second network socket and no copy of packet payload here.
-func mirzaSocketFile(raw net.Conn) (*os.File,error) { return mq.ConnectedUDPFile(raw) }
+func mirzaSocketFile(raw net.Conn) (*os.File, error) { return mq.ConnectedUDPFile(raw) }
 func (c *mirzaClient) openSession(ctx context.Context) (*mirzaSession, error) {
-	destination:=c.server
-	if len(c.hopPorts)>0 {destination.Port=pickHopPort(c.hopPorts)}
-	raw, e := c.dialer.DialContext(ctx, "udp", destination)
+	destination := c.server
+	if len(c.hopPorts) > 0 {
+		destination.Port = pickHopPort(c.hopPorts)
+	}
+
+	var raw net.Conn
+	var mapper *realm.PortMapper
+	var e error
+	if c.realmOptions != nil {
+		raw, mapper, e = c.offerNewRealm(ctx)
+	} else {
+		raw, e = c.dialer.DialContext(ctx, "udp", destination)
+	}
+
 	if e != nil {
 		return nil, e
 	}
@@ -93,18 +111,24 @@ func (c *mirzaClient) openSession(ctx context.Context) (*mirzaSession, error) {
 	defer func() {
 		if !ok {
 			_ = raw.Close()
+			if mapper != nil {
+				_ = mapper.Close()
+			}
+
 		}
 	}()
 	var hopPeer M.Socksaddr
-	if len(c.hopPorts)>0 {
-		hopPeer=M.SocksaddrFromNet(raw.RemoteAddr()).Unwrap()
-		if !hopPeer.IsIP()||hopPeer.Port!=destination.Port{return nil,errors.New("port hopping requires a connected UDP peer matching the selected port")}
+	if len(c.hopPorts) > 0 {
+		hopPeer = M.SocksaddrFromNet(raw.RemoteAddr()).Unwrap()
+		if !hopPeer.IsIP() || hopPeer.Port != destination.Port {
+			return nil, errors.New("port hopping requires a connected UDP peer matching the selected port")
+		}
 	}
 	file, e := mirzaSocketFile(raw)
 	if e != nil {
 		return nil, e
 	}
-	conn,e:=mq.DialProxy(ctx,file,c.ca,c.host,c.alpn,c.cc,c.salamander,c.gecko,c.geckoMin,c.geckoMax,c.hysteria2,c.insecure,c.browser,c.ticket,c.uuid,c.quicOptions)
+	conn, e := mq.DialProxy(ctx, file, c.ca, c.host, c.alpn, c.cc, c.salamander, c.gecko, c.geckoMin, c.geckoMax, c.hysteria2, c.insecure, c.browser, c.ticket, c.uuid, c.quicOptions)
 	if e != nil {
 		return nil, e
 	}
@@ -115,8 +139,10 @@ func (c *mirzaClient) openSession(ctx context.Context) (*mirzaSession, error) {
 	}()
 	udpOK := !c.udpDisabled
 	if c.hysteria2 {
-		allowed, err := conn.AuthenticateHysteria2(ctx,c.password,c.upBPS,c.downBPS,c.brutalDebug)
-		if err != nil {return nil,err}
+		allowed, err := conn.AuthenticateHysteria2(ctx, c.password, c.upBPS, c.downBPS, c.brutalDebug)
+		if err != nil {
+			return nil, err
+		}
 		udpOK = udpOK && allowed
 	} else {
 		var auth [50]byte
@@ -143,6 +169,10 @@ func (c *mirzaClient) openSession(ctx context.Context) (*mirzaSession, error) {
 	}
 	sessionCtx, cancel := context.WithCancel(c.ctx)
 	s := &mirzaSession{owner: c, ctx: sessionCtx, cancel: cancel, raw: raw, hopPeer: hopPeer, conn: conn, packets: make(map[uint32]*mirzaPacketConn), udpOK: udpOK}
+
+	if mapper != nil {
+		go mapper.KeepAlive(sessionCtx.Done())
+	}
 	ok = true
 	fmt.Fprintln(os.Stderr, "MIRZAQUIC_NATIVE_SESSION=OK")
 	return s, nil
@@ -197,7 +227,9 @@ func (c *mirzaClient) complete(p *mirzaOffer, ctx context.Context) {
 	if e == nil {
 		c.current = s
 		go s.receive()
-		if len(c.hopPorts)>0 {go s.hopLoop()}
+		if len(c.hopPorts) > 0 {
+			go s.hopLoop()
+		}
 		if !c.hysteria2 && c.heartbeat > 0 {
 			go s.heartbeats(c.heartbeat)
 		}
@@ -293,9 +325,11 @@ func (s *mirzaSession) heartbeats(d time.Duration) {
 }
 func (s *mirzaSession) receive() {
 	defer s.close()
-	recv:=s.conn.ReceiveDatagram
- if s.owner.streamRelay {recv=s.conn.ReceiveTUICStream}
- buf := make([]byte, 65804)
+	recv := s.conn.ReceiveDatagram
+	if s.owner.streamRelay {
+		recv = s.conn.ReceiveTUICStream
+	}
+	buf := make([]byte, 65804)
 	for {
 		n, e := recv(s.ctx, buf)
 		if e != nil {
@@ -304,11 +338,15 @@ func (s *mirzaSession) receive() {
 		b := buf[:n]
 		var id uint32
 		if s.owner.hysteria2 {
-			if len(b)<9 {continue}
-			id=binary.BigEndian.Uint32(b[:4])
+			if len(b) < 9 {
+				continue
+			}
+			id = binary.BigEndian.Uint32(b[:4])
 		} else {
-			if len(b)<10 || b[0]!=5 || b[1]!=2 {continue}
-			id=uint32(binary.BigEndian.Uint16(b[2:4]))
+			if len(b) < 10 || b[0] != 5 || b[1] != 2 {
+				continue
+			}
+			id = uint32(binary.BigEndian.Uint16(b[2:4]))
 		}
 		s.mu.Lock()
 		p := s.packets[id]

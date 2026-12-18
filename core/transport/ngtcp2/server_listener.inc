@@ -24,6 +24,8 @@ typedef struct mq_gk_peer {
     struct hy2_gecko gecko;
 } mq_gk_peer;
 struct mq_server_listener {
+    uintptr_t realm_handle;
+
     int fd,want_write,immediate;
     size_t max_sessions,count,budget,buckets;
     uint64_t next_id;
@@ -243,6 +245,21 @@ static int mq_listener_send(mq_server_listener *l,mq_engine *p){
     p->pending_packet=p->pending_offset=p->segment=0;
     ngtcp2_conn_update_pkt_tx_time(p->conn,mq_now());return 1;
 }
+
+extern int mqGoRealmIntercept(
+    uintptr_t handle,
+    uint8_t *packet,
+    size_t length,
+    struct mq_server_addr *peer,
+    struct mq_server_addr *local,
+    unsigned ifindex);
+
+void mq_server_listener_set_realm(
+    mq_server_listener *l, uintptr_t handle)
+{
+    if(l) l->realm_handle=handle;
+}
+
 int mq_server_listener_step(mq_server_listener *l){
     if(!l)return -1;
     l->immediate=l->want_write=0;
@@ -256,15 +273,19 @@ int mq_server_listener_step(mq_server_listener *l){
         if(n<0){if(errno==EINTR)continue;if(errno==EAGAIN||errno==EWOULDBLOCK)break;return -1;}
         if(!n||m.msg_flags&(MSG_TRUNC|MSG_CTRUNC))continue;
         struct mq_server_addr pa,la=l->local;
+        unsigned realm_ifindex=0;
+
         if(mq_addr_unpack(&pa,&peer)!=0)continue;
         size_t seg=(size_t)n;
         for(struct cmsghdr *c=CMSG_FIRSTHDR(&m);c;c=CMSG_NXTHDR(&m,c)){
             if(c->cmsg_level==IPPROTO_IP&&c->cmsg_type==IP_PKTINFO&&c->cmsg_len>=CMSG_LEN(sizeof(struct in_pktinfo))){
                 struct in_pktinfo pi;memcpy(&pi,CMSG_DATA(c),sizeof(pi));
+                realm_ifindex=pi.ipi_ifindex;
                 if(la.family==4)memcpy(la.ip,&pi.ipi_addr,4);
                 else {memset(la.ip,0,10);la.ip[10]=la.ip[11]=255;memcpy(la.ip+12,&pi.ipi_addr,4);la.scope=0;}
             }else if(c->cmsg_level==IPPROTO_IPV6&&c->cmsg_type==IPV6_PKTINFO&&c->cmsg_len>=CMSG_LEN(sizeof(struct in6_pktinfo))){
-                struct in6_pktinfo pi;memcpy(&pi,CMSG_DATA(c),sizeof(pi));memcpy(la.ip,&pi.ipi6_addr,16);
+                struct in6_pktinfo pi;memcpy(&pi,CMSG_DATA(c),sizeof(pi));
+                realm_ifindex=pi.ipi6_ifindex;memcpy(la.ip,&pi.ipi6_addr,16);
                 la.scope=IN6_IS_ADDR_LINKLOCAL(&pi.ipi6_addr)?pi.ipi6_ifindex:0;
             }else if(c->cmsg_level==IPPROTO_UDP&&c->cmsg_type==UDP_GRO&&c->cmsg_len>=CMSG_LEN(sizeof(int))){
                 int v;memcpy(&v,CMSG_DATA(c),sizeof(v));if(v>0&&v<=n)seg=(size_t)v;
@@ -272,6 +293,14 @@ int mq_server_listener_step(mq_server_listener *l){
         }
         for(size_t off=0;off<(size_t)n;off+=seg){
             size_t len=(size_t)n-off;if(len>seg)len=seg;
+
+            if(l->realm_handle &&
+               mqGoRealmIntercept(
+                   l->realm_handle,data+off,len,
+                   &pa,&la,realm_ifindex)){
+                work++;
+                continue;
+            }
             const uint8_t *packet=data+off;uint8_t decoded[12000];
             if(l->obfs){len=mq_listener_decode(l,&la,&pa,packet,len,decoded);if(!len)continue;packet=decoded;}
             work+=mq_listener_ingest(l,&la,&pa,packet,len);
