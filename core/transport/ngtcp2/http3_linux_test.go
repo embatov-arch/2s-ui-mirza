@@ -23,7 +23,9 @@ import (
 	"github.com/shenaba/2s-ui/core/transport/internal/quictest"
 )
 
-func TestHTTP3NativeMultiplex(t *testing.T) {
+func TestHTTP3NativeMultiplex(t *testing.T)  { testHTTP3Multiplex(t, 0) }
+func TestHTTP3NativePacketLoss(t *testing.T) { testHTTP3Multiplex(t, 100) }
+func testHTTP3Multiplex(t *testing.T, dropEvery int) {
 	ca, cert := quictest.Certificate(t)
 	key, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
 	if err != nil {
@@ -118,7 +120,13 @@ func TestHTTP3NativeMultiplex(t *testing.T) {
 			t.Error(e)
 		}
 	}()
-	udp, err := net.DialUDP("udp4", nil, sock.LocalAddr().(*net.UDPAddr))
+	addr := sock.LocalAddr().(*net.UDPAddr)
+	if dropEvery > 0 {
+		relay, closeRelay := testPacketRelay(t, addr, dropEvery)
+		defer closeRelay()
+		addr = relay
+	}
+	udp, err := net.DialUDP("udp4", nil, addr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,6 +140,7 @@ func TestHTTP3NativeMultiplex(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
+	start := time.Now()
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
@@ -152,6 +161,9 @@ func TestHTTP3NativeMultiplex(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	if !t.Failed() {
+		t.Logf("aggregate payload %.2f Mbit/s", 2*8*(8*128*1024+28)/time.Since(start).Seconds()/1e6)
+	}
 	pool := x509.NewCertPool()
 	leaf, err := x509.ParseCertificate(cert.Certificate[0])
 	if err != nil {

@@ -33,7 +33,11 @@ func TestNativeHysteria2ServerJumbo(t *testing.T){
 // A test-only UDP forwarding port simulates a second advertised server port
 // and its NAT mapping. The production server continues to use one socket.
 func testHopPort(t *testing.T,target *net.UDPAddr)(*net.UDPAddr,func()){
+ return testPacketRelay(t,target,0)
+}
+func testPacketRelay(t *testing.T,target *net.UDPAddr,dropEvery int)(*net.UDPAddr,func()){
  t.Helper()
+ var sent,dropped [2]int
  front,err:=net.ListenUDP("udp4",&net.UDPAddr{IP:net.IPv4(127,0,0,1)});if err!=nil{t.Fatal(err)}
  up,err:=net.DialUDP("udp4",nil,target);if err!=nil{front.Close();t.Fatal(err)}
  var mu sync.Mutex
@@ -41,15 +45,24 @@ func testHopPort(t *testing.T,target *net.UDPAddr)(*net.UDPAddr,func()){
  var wg sync.WaitGroup;wg.Add(2)
  go func(){defer wg.Done();var b [65536]byte;for{
   n,a,e:=front.ReadFromUDP(b[:]);if e!=nil{return}
+  sent[0]++
+  if dropEvery>0&&sent[0]%dropEvery==0{dropped[0]++;continue}
   mu.Lock();peer=a;mu.Unlock()
   if _,e=up.Write(b[:n]);e!=nil{return}
  }}()
  go func(){defer wg.Done();var b [65536]byte;for{
   n,e:=up.Read(b[:]);if e!=nil{return}
+  sent[1]++
+  if dropEvery>0&&sent[1]%dropEvery==0{dropped[1]++;continue}
   mu.Lock();a:=peer;mu.Unlock()
   if a!=nil{if _,e=front.WriteToUDP(b[:n],a);e!=nil{return}}
  }}()
- return front.LocalAddr().(*net.UDPAddr),func(){front.Close();up.Close();wg.Wait()}
+ return front.LocalAddr().(*net.UDPAddr),func(){front.Close();up.Close();wg.Wait()
+  if dropEvery>0{
+   t.Logf("UDP packets per direction %v, dropped %v",sent,dropped)
+   if dropped[0]==0||dropped[1]==0{t.Error("expected packet loss in both directions")}
+  }
+ }
 }
 func testNativeHysteria2Server(t *testing.T,mode string){
  obfs:="";if mode!="plain"{obfs="test-obfs-secret"}
