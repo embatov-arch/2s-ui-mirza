@@ -1,0 +1,76 @@
+name: Mirza Native Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - integrate/native-release-alpha17
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '25'
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.16.0
+
+      - name: Native QUIC
+        run: |
+          bash scripts/build-native-ngtcp2.sh \
+            "$RUNNER_TEMP/native-quic"
+
+      - name: Native Zeptun
+        run: |
+          Z="$RUNNER_TEMP/zeptun"
+          git clone https://github.com/Noisemux/zeptun.git "$Z"
+          git -C "$Z" checkout 7b584572a46facce35cbc2ba1657fa4ce1973d13
+          bash scripts/prepare-zeptun-native.sh "$Z"
+          cd "$Z"
+          zig build -Doptimize=ReleaseFast
+
+      - name: Frontend
+        run: |
+          cd frontend
+          npm ci
+          npm run build
+          cd ..
+          cp -a frontend/dist/. web/html/
+          cp -a frontend/subscriber/dist/. sub/dashboard/
+
+      - name: Build native panel
+        run: |
+          source "$RUNNER_TEMP/native-quic/cgo.env"
+          Z="$RUNNER_TEMP/zeptun"
+          export CGO_CFLAGS="$CGO_CFLAGS -I$Z/include"
+          export CGO_LDFLAGS="$CGO_LDFLAGS -L$Z/zig-out/lib -lzeptun -Wl,-rpath,\$ORIGIN"
+          TAGS=with_ngtcp2,with_zeptun,with_zeptun_native,with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_usbip
+
+          mkdir -p dist/s-ui
+          go build -mod=mod -tags "$TAGS" \
+            -ldflags="-s -w -checklinkname=0" \
+            -o dist/s-ui/sui main.go
+
+          cp s-ui.service s-ui.openrc s-ui.sh dist/s-ui/
+          cp -a "$Z"/zig-out/lib/libzeptun.so* dist/s-ui/ 2>/dev/null || true
+          tar -C dist -czf dist/mirza-panel-linux-amd64.tar.gz s-ui
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mirza-panel-linux-amd64
+          path: dist/mirza-panel-linux-amd64.tar.gz
