@@ -6,12 +6,27 @@
 static int h3_equal(nghttp3_vec v,const char *s) {
     size_t n=strlen(s); return v.len==n && !memcmp(v.base,s,n);
 }
+/* RFC 8484 responses must be successful HTTP DNS wire messages. Keep
+ * HTTP status, body length and lifecycle isolated per QUIC stream. */
+static int doh_header(mq_engine *p,int64_t id,nghttp3_vec n,nghttp3_vec v){
+    mq_stream *s=find_stream(p,id);
+    if(!s||s->uni||!s->h3)return NGHTTP3_ERR_CALLBACK_FAILURE;
+    if(h3_equal(n,":status")){
+        if(s->doh_status||v.len!=3||v.base[0]<'1'||v.base[0]>'5'||v.base[1]<'0'||v.base[1]>'9'||v.base[2]<'0'||v.base[2]>'9')return NGHTTP3_ERR_CALLBACK_FAILURE;
+        s->doh_status=(v.base[0]-'0')*100+(v.base[1]-'0')*10+v.base[2]-'0';
+    }else if(h3_equal(n,"content-type")){
+        const char mime[]="application/dns-message";size_t len=sizeof(mime)-1;
+        s->doh_mime=v.len>=len&&!strncasecmp((const char*)v.base,mime,len)&&(v.len==len||v.base[len]==';');
+    }
+    return 0;
+}
 static int h3_header(nghttp3_conn *c,int64_t id,int32_t token,
     nghttp3_rcbuf *name,nghttp3_rcbuf *value,uint8_t flags,void *user,void *stream) {
     (void)c;(void)token;(void)flags;(void)stream;
     mq_engine *p=user;
-    if(id!=p->h3_auth_id) return NGHTTP3_ERR_CALLBACK_FAILURE;
     nghttp3_vec n=nghttp3_rcbuf_get_buf(name),v=nghttp3_rcbuf_get_buf(value);
+    if(p->h3_mode==3)return doh_header(p,id,n,v);
+    if(id!=p->h3_auth_id) return NGHTTP3_ERR_CALLBACK_FAILURE;
     if(h3_equal(n,":status")) {
         if(p->h3_status || v.len!=3 || v.base[0]<'1' || v.base[0]>'5' ||
            v.base[1]<'0' || v.base[1]>'9' || v.base[2]<'0' || v.base[2]>'9')
@@ -42,6 +57,13 @@ static int h3_header(nghttp3_conn *c,int64_t id,int32_t token,
 static int h3_headers_end(nghttp3_conn *c,int64_t id,int fin,void *user,void *stream) {
     (void)c;(void)fin;(void)stream;
     mq_engine *p=user;
+    if(p->h3_mode==3){
+        mq_stream *s=find_stream(p,id);if(!s||!s->doh_status)return NGHTTP3_ERR_CALLBACK_FAILURE;
+        if(s->doh_status<200){s->doh_status=s->doh_mime=0;return 0;}
+        s->doh_headers=1;
+        if(s->doh_status!=200||!s->doh_mime)s->doh_bad=1;
+        return 0;
+    }
     if(id!=p->h3_auth_id) return NGHTTP3_ERR_CALLBACK_FAILURE;
     if(p->h3_status<200){p->h3_status=0;p->h3_udp=-1;p->h3_cc_seen=p->h3_cc_auto=0;p->h3_server_rx=0;return 0;}
     if(p->h3_mode==2){p->h3_done=(p->h3_status>=200&&p->h3_status<300&&p->h3_capsule&&!fin)?1:-1;return 0;}
@@ -51,6 +73,16 @@ static int h3_headers_end(nghttp3_conn *c,int64_t id,int fin,void *user,void *st
 static int h3_recv_body(nghttp3_conn *c,int64_t id,const uint8_t *data,size_t len,void *user,void *stream) {
     (void)c;(void)stream;
     mq_engine *p=user;
+    if(p->h3_mode==3){
+        mq_stream *s=find_stream(p,id);
+        if(!s||!s->doh_headers)return NGHTTP3_ERR_CALLBACK_FAILURE;
+        if(s->discard_read||s->abandoned||s->doh_bad||s->rx_len>65535||len>65535-s->rx_len){
+            s->doh_bad=1;
+            return mq_h3_credit(p,id,len)?NGHTTP3_ERR_CALLBACK_FAILURE:0;
+        }
+        if(mq_store_rx(p,s,s->rx_offset,data,len,0)!=0)return NGHTTP3_ERR_CALLBACK_FAILURE;
+        return 0;
+    }
     if(p->h3_mode==2&&id==p->h3_auth_id){
         mq_stream *s=find_stream(p,id);
         if(!s||mq_store_rx(p,s,s->rx_offset,data,len,0)!=0)return NGHTTP3_ERR_CALLBACK_FAILURE;
@@ -74,6 +106,10 @@ static int h3_settings(nghttp3_conn *c,const nghttp3_settings *settings,void *us
 }
 static int h3_end_stream(nghttp3_conn *c,int64_t id,void *user,void *stream){
     (void)c;(void)stream;mq_engine *p=user;
+    if(p->h3_mode==3){
+        mq_stream *s=find_stream(p,id);if(s)s->read_fin=1;
+        return 0;
+    }
     if(p->h3_mode==2&&id==p->h3_auth_id){
         mq_stream *s=find_stream(p,id);if(s)s->read_fin=1;p->h3_done=-1;
     }
@@ -206,4 +242,58 @@ fail:
 }
 int mq_masque_status(mq_engine *p){
     return !p||p->failed||p->h3_mode!=2?-1:p->h3_done;
+}
+
+/* DoH uses the same ngtcp2 event loop, HTTP/3 control streams, TLS
+ * verification and ACK-owned memory as Hysteria2/MASQUE. */
+static nghttp3_ssize doh_body(nghttp3_conn *c,int64_t id,nghttp3_vec *vec,size_t count,uint32_t *flags,void *user,void *stream){
+    (void)c;(void)stream;mq_engine *p=user;mq_stream *s=find_stream(p,id);
+    if(!s||!count||!s->doh_request)return NGHTTP3_ERR_CALLBACK_FAILURE;
+    *flags|=NGHTTP3_DATA_FLAG_EOF;
+    if(s->doh_request_read)return 0;
+    s->doh_request_read=1;
+    vec[0]=(nghttp3_vec){.base=s->doh_request,.len=s->doh_request_len};
+    return 1;
+}
+int64_t mq_doh_start(mq_engine *p,const char *authority,const char *path,int post,const uint8_t *data,size_t len){
+    if(!p||!p->h3||p->h3_mode!=3||mq_ready(p)!=1||!authority||!*authority||!path||path[0]!='/'||
+        len>65535||(post&&(!data||!len))||(!post&&len))return -1;
+    if(mq_h3_bind(p)!=0){p->failed=1;return -1;}
+    if(p->tx_mem>p->tx_limit||len+sizeof(mq_stream)>p->tx_limit-p->tx_mem)return -1;
+    uint8_t *body=NULL;
+    if(post){body=malloc(len);if(!body)return -1;memcpy(body,data,len);}
+    int64_t id=mq_open(p,0);
+    if(id<0){free(body);return id;}
+    mq_stream *s=find_stream(p,id);s->h3=1;
+    s->doh_request=body;s->doh_request_len=len;p->tx_mem+=len;
+    if(p->tx_mem>p->max_tx_mem)p->max_tx_mem=p->tx_mem;
+    char length[24];snprintf(length,sizeof(length),"%zu",len);
+    nghttp3_nv fields[]={
+        h3_nv(":method",post?"POST":"GET",0),h3_nv(":scheme","https",0),
+        h3_nv(":authority",authority,0),h3_nv(":path",path,0),
+        h3_nv("accept","application/dns-message",0),
+        h3_nv("content-type","application/dns-message",0),h3_nv("content-length",length,0)
+    };
+    nghttp3_data_reader dr={.read_data=doh_body};
+    if(nghttp3_conn_submit_request(p->h3,id,fields,post?7:5,post?&dr:NULL,NULL)!=0){
+        p->failed=1;return -1;
+    }
+    return id;
+}
+int mq_doh_result(mq_engine *p,int64_t id){
+    if(!p||p->failed||p->h3_mode!=3)return -1;
+    mq_stream *s=find_stream(p,id);
+    if(!s||s->failed||s->doh_bad)return -1;
+    if(!s->read_fin)return s->closed?-1:0;
+    return s->doh_headers&&s->doh_status==200&&s->doh_mime&&s->rx_len>=12&&s->rx_len<=65535?(int)s->rx_len:-1;
+}
+int mq_doh_cancel(mq_engine *p,int64_t id){
+    if(!p||p->h3_mode!=3)return -1;
+    mq_stream *s=find_stream(p,id);
+    if(!s)return 0;
+    if(!s->closed){
+        nghttp3_conn_shutdown_stream_write(p->h3,id);
+        (void)nghttp3_conn_shutdown_stream_read(p->h3,id);
+    }
+    return mq_abort(p,id,0x10c); /* H3_REQUEST_CANCELLED */
 }

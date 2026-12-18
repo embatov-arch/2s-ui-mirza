@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #endif
 #include "base.inc"
+#include <strings.h>
 #include <netinet/in.h>
 #include <netinet/udp.h>
 #include <sys/uio.h>
@@ -42,6 +43,11 @@ typedef struct mq_stream {
     int64_t id;
     uint64_t tx_len,tx_sent,tx_acked,rx_offset;
     size_t rx_len;
+    /* DoH request memory is charged to the same connection TX budget.
+     * Each HTTP request owns its independent response state. */
+    uint8_t *doh_request;
+    size_t doh_request_len;
+    int doh_request_read,doh_status,doh_mime,doh_headers,doh_bad;
     mq_chunk *tx_head,*tx_tail,*tx_cur,*rx_head,*rx_tail;
 } mq_stream;
 typedef struct mq_dslab mq_dslab;
@@ -167,7 +173,7 @@ static int mq_store_rx(mq_engine *p,mq_stream *s,uint64_t offset,const uint8_t *
 static int mq_recv_stream(ngtcp2_conn *conn,uint32_t flags,int64_t id,
     uint64_t offset,const uint8_t *data,size_t len,void *user_data,void *stream_user_data) {
     (void)conn;mq_engine *p=user_data;mq_stream *s=stream_user_data;
-    if(p->h3 && (id==p->h3_auth_id || (id&3)==3))
+    if(p->h3 && (id==p->h3_auth_id || (id&3)==3 || (p->h3_mode==3 && s && s->h3)))
         return mq_h3_receive(p,id,data,len,!!(flags&NGTCP2_STREAM_DATA_FLAG_FIN));
     if(s && s->discard_read)return 0;
     return mq_store_rx(p,s,offset,data,len,!!(flags&NGTCP2_STREAM_DATA_FLAG_FIN));
@@ -227,7 +233,7 @@ static int mq_stream_closed(ngtcp2_conn *conn, uint32_t flags, int64_t id, uint6
         if(id==p->h3_auth_id && (!p->h3_done || (s && s->failed))) p->h3_done=-1;
         int rv=nghttp3_conn_close_stream(p->h3,id,code);
         if(rv!=0 && rv!=NGHTTP3_ERR_STREAM_NOT_FOUND) return NGTCP2_ERR_CALLBACK_FAILURE;
-        if(s && !(p->h3_mode==2 && id==p->h3_auth_id)) s->detached=1;
+        if(s && !(p->h3_mode==2 && id==p->h3_auth_id) && !(p->h3_mode==3 && !s->uni)) s->detached=1;
     }
     return 0;
 }
@@ -297,9 +303,8 @@ mq_engine *mq_new_with_mode(int fd, const char *ca_file, const char *hostname, c
     p->ctx=ctx; p->ssl=ssl;
     /* Install the parser before receiving the peer's first 1-RTT packet.
      * TUIC may use ALPN h3 as well; the protocol, not ALPN, selects this. */
-    /* 1: Hysteria2 raw QUIC DATAGRAM; 2: MASQUE HTTP Datagram.
-     * Choose before nghttp3 constructs SETTINGS, not after handshake. */
-    if(http3<0||http3>2)goto done;
+    /* 1: Hysteria2; 2: MASQUE; 3: DNS over HTTP/3. */
+    if(http3<0||http3>3)goto done;
     p->h3_mode=http3;
     if(http3){stage="HTTP/3 init";if(mq_h3_prepare(p)!=0)goto done;}
     const char *mode=getenv("MQ_IO");
@@ -435,6 +440,7 @@ int mq_hy2_response(mq_engine *p,int64_t id,struct hy2_tcp_response_stream *stat
 }
 static void stream_free(mq_engine *p,mq_stream *s){
     chunk_clear(s->tx_head,&p->tx_mem);chunk_clear(s->rx_head,&p->rx_mem);
+    if(s->doh_request){p->tx_mem-=s->doh_request_len;free(s->doh_request);}
     p->tx_mem-=sizeof(*s);free(s);
 }
 int mq_release(mq_engine *p,int64_t id){
@@ -828,9 +834,9 @@ void mq_free(mq_engine *p) {
         ngtcp2_conn_del(p->conn);
     }
     fprintf(stderr,"PEAK_TX_ALLOC_BYTES=%zu\nPEAK_RX_ALLOC_BYTES=%zu\nPEAK_DATAGRAM_ALLOC_BYTES=%zu\nPEAK_STREAM_COUNT=%zu\n",p->max_tx_mem,p->max_rx_mem,p->max_d_mem,p->max_streams);
+    if(p->h3)nghttp3_conn_del(p->h3);
     while(p->streams){mq_stream *s=p->streams;p->streams=s->next;stream_free(p,s);}
     while(p->d_slabs){mq_dslab *slab=p->d_slabs;p->d_slabs=slab->next;free(slab);}
-    if(p->h3)nghttp3_conn_del(p->h3);
     if(p->ssl)SSL_free(p->ssl);if(p->ctx)SSL_CTX_free(p->ctx);
     free(p->gecko_frames);hy2_gecko_free(&p->gk);
     OPENSSL_cleanse(&p->gk,sizeof(p->gk));OPENSSL_cleanse(&p->sm,sizeof(p->sm));free(p);

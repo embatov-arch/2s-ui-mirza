@@ -7,3 +7,5 @@ import (
  "github.com/sagernet/sing-box/dns/transport/quic"
 )
 func registerDoQ(r *dns.TransportRegistry){quic.RegisterTransport(r)}
+
+func registerDoH3(r *dns.TransportRegistry){quic.RegisterHTTP3Transport(r)}

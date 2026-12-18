@@ -22,7 +22,6 @@ import (
 	"github.com/sagernet/sing-box/dns/transport/hosts"
 	"github.com/sagernet/sing-box/dns/transport/local"
 	"github.com/sagernet/sing-box/dns/transport/mdns"
-	"github.com/sagernet/sing-box/dns/transport/quic"
 	"github.com/sagernet/sing-box/protocol/anytls"
 	"github.com/sagernet/sing-box/protocol/block"
 	"github.com/sagernet/sing-box/protocol/bridge"
@@ -131,7 +130,7 @@ func DNSTransportRegistry() *dns.TransportRegistry {
 	resolved.RegisterTransport(registry)
 
 	registerDoQ(registry)
-	quic.RegisterHTTP3Transport(registry)
+	registerDoH3(registry)
 	dhcp.RegisterTransport(registry)
 
 	return registry
