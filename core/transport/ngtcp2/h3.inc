@@ -20,11 +20,33 @@ static int doh_header(mq_engine *p,int64_t id,nghttp3_vec n,nghttp3_vec v){
     }
     return 0;
 }
+/* The server only exposes complete, bounded auth requests to its owner.
+ * It never authorizes a stream on receipt of a password alone. */
+static int hy2_server_header(mq_engine *p,nghttp3_vec n,nghttp3_vec v){
+    if(h3_equal(n,":method"))p->server_method=h3_equal(v,"POST");
+    else if(h3_equal(n,":authority"))p->server_authority=h3_equal(v,"hysteria");
+    else if(h3_equal(n,":path"))p->server_path=h3_equal(v,"/auth");
+    else if(h3_equal(n,"hysteria-auth")){
+        if(p->server_auth_seen++||!v.len||v.len>=sizeof(p->server_auth)||memchr(v.base,0,v.len))p->server_bad=1;
+        else {memcpy(p->server_auth,v.base,v.len);p->server_auth[v.len]=0;}
+    }else if(h3_equal(n,"hysteria-cc-rx")){
+        if(p->server_rx_seen++||!v.len||v.len>20){p->server_bad=1;return 0;}
+        uint64_t rate=0;
+        for(size_t i=0;i<v.len;i++){
+            unsigned digit=(unsigned)(v.base[i]-'0');
+            if(digit>9||rate>(UINT64_MAX-digit)/10){p->server_bad=1;return 0;}
+            rate=rate*10+digit;
+        }
+        p->server_client_rx=rate;
+    }
+    return 0;
+}
 static int h3_header(nghttp3_conn *c,int64_t id,int32_t token,
     nghttp3_rcbuf *name,nghttp3_rcbuf *value,uint8_t flags,void *user,void *stream) {
     (void)c;(void)token;(void)flags;(void)stream;
     mq_engine *p=user;
     nghttp3_vec n=nghttp3_rcbuf_get_buf(name),v=nghttp3_rcbuf_get_buf(value);
+    if(p->server)return id==p->h3_auth_id?hy2_server_header(p,n,v):NGHTTP3_ERR_CALLBACK_FAILURE;
     if(p->h3_mode==3)return doh_header(p,id,n,v);
     if(id!=p->h3_auth_id) return NGHTTP3_ERR_CALLBACK_FAILURE;
     if(h3_equal(n,":status")) {
@@ -57,6 +79,7 @@ static int h3_header(nghttp3_conn *c,int64_t id,int32_t token,
 static int h3_headers_end(nghttp3_conn *c,int64_t id,int fin,void *user,void *stream) {
     (void)c;(void)fin;(void)stream;
     mq_engine *p=user;
+    if(p->server)return id==p->h3_auth_id?0:NGHTTP3_ERR_CALLBACK_FAILURE;
     if(p->h3_mode==3){
         mq_stream *s=find_stream(p,id);if(!s||!s->doh_status)return NGHTTP3_ERR_CALLBACK_FAILURE;
         if(s->doh_status<200){s->doh_status=s->doh_mime=0;return 0;}
@@ -73,6 +96,7 @@ static int h3_headers_end(nghttp3_conn *c,int64_t id,int fin,void *user,void *st
 static int h3_recv_body(nghttp3_conn *c,int64_t id,const uint8_t *data,size_t len,void *user,void *stream) {
     (void)c;(void)stream;
     mq_engine *p=user;
+    if(p->server){if(len)p->server_bad=1;return mq_h3_credit(p,id,len)?NGHTTP3_ERR_CALLBACK_FAILURE:0;}
     if(p->h3_mode==3){
         mq_stream *s=find_stream(p,id);
         if(!s||!s->doh_headers)return NGHTTP3_ERR_CALLBACK_FAILURE;
@@ -106,6 +130,11 @@ static int h3_settings(nghttp3_conn *c,const nghttp3_settings *settings,void *us
 }
 static int h3_end_stream(nghttp3_conn *c,int64_t id,void *user,void *stream){
     (void)c;(void)stream;mq_engine *p=user;
+    if(p->server){
+        if(id!=p->h3_auth_id)return NGHTTP3_ERR_CALLBACK_FAILURE;
+        if(!p->h3_done)p->server_auth_pending=1;
+        return 0;
+    }
     if(p->h3_mode==3){
         mq_stream *s=find_stream(p,id);if(s)s->read_fin=1;
         return 0;
@@ -129,6 +158,11 @@ static int mq_h3_prepare(mq_engine *p) {
     settings.h3_datagram=(p->h3_mode==2);
     settings.max_field_section_size=65536;
     p->h3_auth_id=-1;p->h3_udp=-1;
+    if(p->server){
+        int rv=nghttp3_conn_server_new(&p->h3,&cb,&settings,NULL,p);
+        if(!rv)nghttp3_conn_set_max_client_streams_bidi(p->h3,p->server_max_streams);
+        return rv;
+    }
     return nghttp3_conn_client_new(&p->h3,&cb,&settings,NULL,p);
 }
 static int mq_h3_bind(mq_engine *p){

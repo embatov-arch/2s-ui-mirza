@@ -48,6 +48,7 @@ typedef struct mq_stream {
     uint8_t *doh_request;
     size_t doh_request_len;
     int doh_request_read,doh_status,doh_mime,doh_headers,doh_bad;
+    int server_claimed;
     mq_chunk *tx_head,*tx_tail,*tx_cur,*rx_head,*rx_tail;
 } mq_stream;
 typedef struct mq_dslab mq_dslab;
@@ -68,6 +69,11 @@ struct mq_engine {
     nghttp3_conn *h3;
     int64_t h3_auth_id;
     int h3_status,h3_udp,h3_done;
+    int server,server_auth_pending,server_method,server_path,server_authority,server_bad;
+    int server_auth_seen,server_rx_seen;
+    uint64_t server_client_rx,server_max_streams;
+    char server_auth[1025];
+    ngtcp2_cid server_initial_dcid;
     int h3_bound,h3_mode,h3_settings_seen,h3_peer_connect,h3_peer_datagram,h3_capsule;
     uint8_t masque_request[64];size_t masque_request_len;int masque_request_read;
     int h3_cc_seen,h3_cc_auto,h3_cc_applied,h3_brutal_debug;
@@ -170,9 +176,38 @@ static int mq_h3_receive(mq_engine *p,int64_t id,const uint8_t *data,size_t len,
     return 0;
 }
 static int mq_store_rx(mq_engine *p,mq_stream *s,uint64_t offset,const uint8_t *data,size_t len,int fin);
+/* Incoming stream ownership uses the same RX/TX budget as client streams. */
+static mq_stream *mq_server_stream(mq_engine *p,int64_t id){
+    mq_stream *s=find_stream(p,id);
+    if(s)return s;
+    if((id&3)!=0||p->tx_mem>p->tx_limit||p->tx_limit-p->tx_mem<sizeof(*s))return NULL;
+    s=calloc(1,sizeof(*s));if(!s)return NULL;
+    s->id=id;
+    if(ngtcp2_conn_set_stream_user_data(p->conn,id,s)!=0){free(s);return NULL;}
+    s->next=p->streams;p->streams=s;if(!p->cursor)p->cursor=s;
+    p->tx_mem+=sizeof(*s);if(p->tx_mem>p->max_tx_mem)p->max_tx_mem=p->tx_mem;
+    if(++p->stream_count>p->max_streams)p->max_streams=p->stream_count;
+    return s;
+}
+static int mq_server_stream_open(ngtcp2_conn *conn,int64_t id,void *user){
+    (void)conn;mq_engine *p=user;
+    return (id&3)==0&&!mq_server_stream(p,id)?NGTCP2_ERR_CALLBACK_FAILURE:0;
+}
 static int mq_recv_stream(ngtcp2_conn *conn,uint32_t flags,int64_t id,
     uint64_t offset,const uint8_t *data,size_t len,void *user_data,void *stream_user_data) {
     (void)conn;mq_engine *p=user_data;mq_stream *s=stream_user_data;
+    if(p->server){
+        int fin=!!(flags&NGTCP2_STREAM_DATA_FLAG_FIN);
+        if((id&3)==2)return mq_h3_receive(p,id,data,len,fin);
+        if((id&3)!=0)return NGTCP2_ERR_CALLBACK_FAILURE;
+        if(!s)s=mq_server_stream(p,id);
+        if(!s)return NGTCP2_ERR_CALLBACK_FAILURE;
+        if(p->h3_auth_id==-1){p->h3_auth_id=id;s->h3=1;}
+        if(id==p->h3_auth_id)return mq_h3_receive(p,id,data,len,fin);
+        if(p->h3_done!=1)return NGTCP2_ERR_CALLBACK_FAILURE;
+        if(s->discard_read)return 0;
+        return mq_store_rx(p,s,offset,data,len,fin);
+    }
     if(p->h3 && (id==p->h3_auth_id || (id&3)==3 || (p->h3_mode==3 && s && s->h3)))
         return mq_h3_receive(p,id,data,len,!!(flags&NGTCP2_STREAM_DATA_FLAG_FIN));
     if(s && s->discard_read)return 0;
@@ -229,17 +264,24 @@ static int mq_stream_closed(ngtcp2_conn *conn, uint32_t flags, int64_t id, uint6
     mq_engine *p=user_data;
     mq_stream *s=stream_user_data;
     if (s) { s->closed=1; s->failed=!!(flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET); }
-    if(p->h3 && (id==p->h3_auth_id || (id&3)==3 || (s && s->h3))) {
+    if(p->h3 && (id==p->h3_auth_id || (id&3)==(p->server?2:3) || (s && s->h3))) {
         if(id==p->h3_auth_id && (!p->h3_done || (s && s->failed))) p->h3_done=-1;
         int rv=nghttp3_conn_close_stream(p->h3,id,code);
         if(rv!=0 && rv!=NGHTTP3_ERR_STREAM_NOT_FOUND) return NGTCP2_ERR_CALLBACK_FAILURE;
         if(s && !(p->h3_mode==2 && id==p->h3_auth_id) && !(p->h3_mode==3 && !s->uni)) s->detached=1;
+    }
+    if(p->server&&(id&3)==0){
+        ngtcp2_conn_extend_max_streams_bidi(p->conn,1);
+        nghttp3_conn_set_max_client_streams_bidi(p->h3,++p->server_max_streams);
+        if(s&&!s->server_claimed&&!s->h3){s->detached=1;if(s->rx_len)ngtcp2_conn_extend_max_offset(p->conn,s->rx_len);
+            chunk_clear(s->rx_head,&p->rx_mem);s->rx_head=s->rx_tail=NULL;s->rx_len=0;}
     }
     return 0;
 }
 static int mq_recv_datagram(ngtcp2_conn *conn,uint32_t flags,const uint8_t *data,
     size_t len,void *user_data) {
     (void)conn;(void)flags;mq_engine *p=user_data;
+    if(p->server&&(p->h3_done!=1||!p->h3_udp))return 0;
     mq_datagram *d=len<=MQ_PACKET?dgram_new(p):NULL;
     if(!d){p->rx_drops++;return 0;}
     memcpy(d->data,data,len);d->len=len;dgram_push(&p->rx_dhead,&p->rx_dtail,d);return 0;
@@ -365,7 +407,7 @@ int mq_rotate_socket(mq_engine *p,int fd) {
 int mq_ready(mq_engine *p) {
     if (!p || p->failed) return -1;
     if (!ngtcp2_conn_get_handshake_completed2(p->conn)) return 0;
-    if (SSL_get_verify_result(p->ssl)!=X509_V_OK) return -1;
+    if (!p->server && SSL_get_verify_result(p->ssl)!=X509_V_OK) return -1;
     const uint8_t *alpn=NULL; unsigned len=0;
     SSL_get0_alpn_selected(p->ssl,&alpn,&len);
     return len==p->alpn[0] && memcmp(alpn,p->alpn+1,len)==0 ? 1 : -1;
@@ -469,7 +511,7 @@ int mq_send_datagram(mq_engine *p,const uint8_t *data,size_t len){
  * resource pressure roll back and let the existing EventConn wait.
  * No Go wire buffer, per-fragment cgo call or duplicate send queue. */
 int mq_hy2_send(mq_engine *p,uint32_t sid,uint16_t seq,const char *addr,const uint8_t *data,size_t len) {
-    if(!p||(!data&&len))return -1;
+    if(!p||(!data&&len)||(p->server&&(p->h3_done!=1||!p->h3_udp)))return -1;
     size_t max=mq_max_datagram(p);
     struct hy2_udp_plan plan;
     if(max>MQ_PACKET||hy2_udp_plan_init(&plan,max,sid,seq,addr,len)!=0)return -1;
@@ -728,9 +770,10 @@ static int build_packet(mq_engine *p) {
     p->pending_offset=0;p->segment=segment;
     return n>0;
 }
-#include "h3.inc"
+ #include "h3.inc"
+#include "server.inc"
 int mq_step(mq_engine *p,int wait_ms) {
-    if(!p || p->failed)return -1;
+    if(!p || p->failed || p->server)return -1;
     p->steps++;
     int progress=0,rv=0;
     for(unsigned sockidx=0;sockidx<2;sockidx++) {
@@ -822,7 +865,7 @@ void mq_free(mq_engine *p) {
             (unsigned long long)p->poll_calls,(unsigned long long)p->steps);
     }
     if(p->conn){
-        if(!p->failed){ngtcp2_ccerr e;ngtcp2_ccerr_default(&e);
+        if(!p->failed&&!p->server){ngtcp2_ccerr e;ngtcp2_ccerr_default(&e);
             ngtcp2_ssize n=ngtcp2_conn_write_connection_close(p->conn,NULL,NULL,p->packet,MQ_PACKET,&e,mq_now());
             if(n>0 && !p->gecko_count){
                 size_t total=(size_t)n,seg=total;
@@ -839,7 +882,7 @@ void mq_free(mq_engine *p) {
     while(p->d_slabs){mq_dslab *slab=p->d_slabs;p->d_slabs=slab->next;free(slab);}
     if(p->ssl)SSL_free(p->ssl);if(p->ctx)SSL_CTX_free(p->ctx);
     free(p->gecko_frames);hy2_gecko_free(&p->gk);
-    OPENSSL_cleanse(&p->gk,sizeof(p->gk));OPENSSL_cleanse(&p->sm,sizeof(p->sm));free(p);
+    OPENSSL_cleanse(&p->server_auth,sizeof(p->server_auth));OPENSSL_cleanse(&p->gk,sizeof(p->gk));OPENSSL_cleanse(&p->sm,sizeof(p->sm));free(p);
 }
 
 /* Called under the Go connection mutex. No allocation or pacing duplication. */

@@ -4,6 +4,25 @@
 #include <stddef.h>
 #include "hy2wire.h"
 typedef struct mq_engine mq_engine;
+/* Listener-owned UDP I/O. A server session never creates a second socket.
+ * Call all operations for a session from its single event-loop owner.
+ * Feed decoded QUIC packets; obfuscation belongs to the listener. */
+typedef struct mq_server_tls mq_server_tls;
+struct mq_server_addr {uint8_t ip[16];uint16_t port;uint8_t family;uint32_t scope;};
+mq_server_tls *mq_server_tls_new(const char *cert,const char *key);
+void mq_server_tls_free(mq_server_tls *);
+mq_engine *mq_server_accept(mq_server_tls *,const struct mq_server_addr *local,
+    const struct mq_server_addr *peer,const uint8_t *initial,size_t len,size_t memory_budget);
+int mq_server_matches(mq_engine *,const uint8_t *packet,size_t len);
+int mq_server_input(mq_engine *,const struct mq_server_addr *peer,const uint8_t *,size_t);
+int mq_server_tick(mq_engine *);
+int mq_server_packet(mq_engine *,uint8_t *,size_t);
+/* Auth decision is supplied by the existing panel user registry; no default
+ * credentials. Password is cleared when the owner sends its decision. */
+int mq_server_auth_request(mq_engine *,char *,size_t);
+int mq_server_auth_reply(mq_engine *,int allow,int udp,uint64_t tx_bps,uint64_t rx_bps,int ignore_client);
+int64_t mq_server_next_stream(mq_engine *);
+int mq_server_tcp_request(mq_engine *,int64_t,struct hy2_tcp_request_stream *,struct hy2_tcp_req *);
 mq_engine *mq_new(int fd, const char *ca, const char *host, const char *alpn, int cc);
 mq_engine *mq_new_with_salamander(int fd,const char *ca,const char *host,const char *alpn,int cc,const char *password);
 mq_engine *mq_new_with_obfs(int fd,const char *ca,const char *host,const char *alpn,int cc,const char *password,int gecko,unsigned minp,unsigned maxp);
