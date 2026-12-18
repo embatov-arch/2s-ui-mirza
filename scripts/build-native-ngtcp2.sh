@@ -24,6 +24,7 @@ fetch_pin https://github.com/ngtcp2/nghttp3.git dc83309ca5fd2beb91cc5c030a2d3052
 git -C "$W/src/nghttp3" submodule update --init --depth 1 lib/sfparse
 test -f "$W/src/nghttp3/lib/sfparse/sfparse.c"
 common=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBUILD_TESTING=OFF)
+python3 "$repo/scripts/boringssl-private-allocator.py" "$W/src/boringssl/crypto/mem.cc"
 cmake -S "$W/src/boringssl" -B "$W/build/boringssl" -G Ninja "${common[@]}" -DBUILD_SHARED_LIBS=OFF
 cmake --build "$W/build/boringssl" --target ssl crypto --parallel "$(nproc)"
 ssl=$(find "$W/build/boringssl" -name libssl.a -type f -print -quit)
