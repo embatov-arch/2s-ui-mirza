@@ -28,6 +28,7 @@ const (
 
 // Conn is single-owner. Calls must not run concurrently.
 type Conn struct {
+    ticket *TUICResumption
 	engine *C.mq_engine
 	file   *os.File
 	previous *os.File
@@ -148,6 +149,7 @@ func (c *Conn) AckBytes() uint64            { return uint64(C.mq_ack_bytes(c.eng
 func (c *Conn) RXDrops() uint64             { return uint64(C.mq_rx_drops(c.engine)) }
 func (c *Conn) Close() {
 	if c.engine != nil {
+		if c.ticket!=nil {c.ticket.save(c)}
 		C.mq_free(c.engine)
 		c.engine = nil
 		c.file.Close()

@@ -40,9 +40,6 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if options.UDPRelayMode != "" && options.UDPRelayMode != "native" && options.UDPRelayMode != "quic" {
 		return nil, errors.New("mirzaquic: unknown UDP relay mode")
 	}
-	if options.ZeroRTTHandshake {
-		return nil, errors.New("mirzaquic: 0-RTT not implemented")
-	}
 	if options.UDPOverStream && options.UDPRelayMode != "" {
 		return nil, errors.New("udp_over_stream conflicts with udp_relay_mode")
 	}
@@ -86,6 +83,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, e
 	}
 	client := newMirzaClient(ctx, d, options.ServerOptions.Build(), ca, host, alpn, cc, [16]byte(user), options.Password, time.Duration(options.Heartbeat))
+	if options.ZeroRTTHandshake {client.ticket=new(mq.TUICResumption)}
 	client.insecure = t.Insecure
 	client.streamRelay = options.UDPRelayMode == "quic"
 	logger.Info("mirzaquic native TUIC outbound enabled (ngtcp2)")

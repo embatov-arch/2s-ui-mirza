@@ -76,6 +76,8 @@ struct mq_engine {
     ngtcp2_cid server_initial_dcid;
     mq_server_slot *server_slot;
     int tuic,insecure,connect_udp;
+    SSL_SESSION *ticket;
+    int early_auth,early_received;
     int h3_bound,h3_mode,h3_settings_seen,h3_peer_connect,h3_peer_datagram,h3_capsule;
     uint8_t masque_request[64];size_t masque_request_len;int masque_request_read;
     int h3_cc_seen,h3_cc_auto,h3_cc_applied,h3_brutal_debug;
@@ -204,6 +206,7 @@ static int mq_recv_stream(ngtcp2_conn *conn,uint32_t flags,int64_t id,
     uint64_t offset,const uint8_t *data,size_t len,void *user_data,void *stream_user_data) {
     (void)conn;mq_engine *p=user_data;mq_stream *s=stream_user_data;
     if(p->tuic && (id&3)==(p->server?2:3)){
+        if(flags&NGTCP2_STREAM_DATA_FLAG_0RTT)p->early_received=1;
         if(!s)s=mq_server_stream(p,id);
         if(!s || offset+len>65804)return NGTCP2_ERR_CALLBACK_FAILURE;
         return mq_store_rx(p,s,offset,data,len,!!(flags&NGTCP2_STREAM_DATA_FLAG_FIN));
@@ -306,6 +309,15 @@ static int mq_recv_datagram(ngtcp2_conn *conn,uint32_t flags,const uint8_t *data
     mq_datagram *d=len<=MQ_PACKET?dgram_new(p):NULL;
     if(!d){p->rx_drops++;return 0;}
     memcpy(d->data,data,len);d->len=len;dgram_push(&p->rx_dhead,&p->rx_dtail,d);return 0;
+}
+
+static int mq_new_ticket(SSL *ssl,SSL_SESSION *ticket){
+    ngtcp2_crypto_conn_ref *ref=SSL_get_app_data(ssl);
+    mq_engine *p=ref->user_data;
+    if(!SSL_SESSION_early_data_capable(ticket))return 0;
+    SSL_SESSION_free(p->ticket);
+    p->ticket=ticket;
+    return 1;
 }
 
 static int mq_load_trust(SSL_CTX *ctx, const char *path) {
@@ -444,7 +456,7 @@ int mq_export(mq_engine *p,const uint8_t *label,size_t label_len,const uint8_t *
     return SSL_export_keying_material(p->ssl,out,out_len,(const char *)label,label_len,context,context_len,1)==1 ? 0 : -1;
 }
 int64_t mq_open(mq_engine *p,int uni) {
-    if(mq_ready(p)!=1)return -1;
+    if(!p->early_auth&&mq_ready(p)!=1)return -1;
     /* Stream count is negotiated by QUIC. No fixed 128-element table. */
     if(p->tx_mem>p->tx_limit || p->tx_limit-p->tx_mem<sizeof(mq_stream))return -1;
     mq_stream *s=calloc(1,sizeof(*s));if(!s)return -1;
@@ -738,7 +750,7 @@ static ngtcp2_ssize write_dgram(mq_engine *p,ngtcp2_conn *conn,ngtcp2_path *path
 static ngtcp2_ssize write_one(ngtcp2_conn *conn,ngtcp2_path *path,
     ngtcp2_pkt_info *pi,uint8_t *dest,size_t cap,ngtcp2_tstamp now,void *user_data){
     mq_engine *p=user_data;ngtcp2_ssize n=0,consumed=-1;
-    if(mq_ready(p)==1){
+    if(mq_ready(p)==1||p->early_auth){
         int tried=0;
         if(p->prefer_dgram && p->tx_dhead){tried=1;p->prefer_dgram=0;
             n=write_dgram(p,conn,path,pi,dest,cap,now);if(n)return n;}
@@ -961,6 +973,7 @@ void mq_free(mq_engine *p) {
     if(p->h3)nghttp3_conn_del(p->h3);
     while(p->streams){mq_stream *s=p->streams;p->streams=s->next;stream_free(p,s);}
     while(p->d_slabs){mq_dslab *slab=p->d_slabs;p->d_slabs=slab->next;free(slab);}
+    if(p->ticket)SSL_SESSION_free(p->ticket);
     if(p->ssl)SSL_free(p->ssl);if(p->ctx)SSL_CTX_free(p->ctx);
     free(p->gecko_frames);hy2_gecko_free(&p->gk);
     OPENSSL_cleanse(&p->server_auth,sizeof(p->server_auth));OPENSSL_cleanse(&p->gk,sizeof(p->gk));OPENSSL_cleanse(&p->sm,sizeof(p->sm));free(p);

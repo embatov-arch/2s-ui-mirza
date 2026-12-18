@@ -120,6 +120,7 @@ func(h *Inbound) Start(stage adapter.StartStage,scope *adapter.Scope)error{
  if e!=nil{return e}
  if h.tuic!=nil{
   if e=n.ConfigureTUIC(h.tuic.alpn,h.tuic.cc);e!=nil{n.Close();return e}
+  if h.tuic.early{if e=n.EnableTUICEarlyData();e!=nil{n.Close();return e}}
  }
  if o:=h.options.Obfs;o!=nil{
   if e=n.ConfigureObfs(o.Password,o.Type=="gecko",o.GeckoOptions.MinPacketSize,o.GeckoOptions.MaxPacketSize);e!=nil{n.Close();return e}

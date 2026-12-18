@@ -9,9 +9,10 @@ import (
 	"context"
 	"errors"
 	"os"
+	"sync"
 )
 
-func DialProxy(ctx context.Context, file *os.File, ca, host, alpn string, cc CongestionControl, password string, gecko bool, minp, maxp int, hy2, insecure, browser bool) (*EventConn, error) {
+func DialProxy(ctx context.Context, file *os.File, ca, host, alpn string, cc CongestionControl, password string, gecko bool, minp, maxp int, hy2, insecure, browser bool, ticket *TUICResumption, uuid [16]byte) (*EventConn, error) {
 	mode := 4
 	if hy2 {
 		mode = 1
@@ -19,6 +20,19 @@ func DialProxy(ctx context.Context, file *os.File, ca, host, alpn string, cc Con
 	raw, err := newFileTLS(file, ca, host, alpn, cc, password, gecko, minp, maxp, mode, insecure, browser)
 	if err != nil {
 		return nil, err
+	}
+	if !hy2 && ticket != nil {
+		raw.ticket = ticket
+		ticket.mu.Lock()
+		b := ticket.data
+		ticket.data = nil
+		ticket.mu.Unlock()
+		rv := C.mq_tuic_resume(raw.engine, ptr(b), C.size_t(len(b)), ptr(uuid[:]))
+		clear(b)
+		if rv < 0 {
+			raw.Close()
+			return nil, errors.New("TUIC ticket restoration failed")
+		}
 	}
 	return dialEventRaw(ctx, raw)
 }
@@ -91,4 +105,49 @@ func (s ServerSession) TUICHeartbeat() error {
 		return errors.New("TUIC heartbeat failed")
 	}
 	return nil
+}
+
+// TUICResumption belongs to a single configured outbound. It must not be
+// shared across users, servers, trust stores or ALPN configurations.
+type TUICResumption struct {
+	mu   sync.Mutex
+	data []byte
+}
+
+func (t *TUICResumption) save(c *Conn) {
+	b := make([]byte, 65536)
+	n := int(C.mq_tuic_ticket(c.engine, ptr(b), C.size_t(len(b))))
+	if n == 0 {
+		return
+	}
+	t.mu.Lock()
+	clear(t.data)
+	t.data = b[:n]
+	t.mu.Unlock()
+}
+func (l *ServerListener) EnableTUICEarlyData() error {
+	if C.mq_tuic_early_server(l.raw) != 0 {
+		return errors.New("TUIC early data initialization failed")
+	}
+	return nil
+}
+func (s ServerSession) ReceivedEarlyData() bool { return C.mq_tuic_accepted(s.raw) == 1 }
+
+// TUICAuthStream returns the byte offset already sent in early data.
+func (c *EventConn) TUICAuthStream(ctx context.Context) (int64, int, error) {
+	c.mu.Lock()
+	if e := c.stateLocked(ctx); e != nil {
+		c.mu.Unlock()
+		return 0, 0, e
+	}
+	rv := C.mq_tuic_accepted(c.raw.engine)
+	c.mu.Unlock()
+	if rv < 0 {
+		return 0, 0, errors.New("TUIC early data negotiation failed")
+	}
+	if rv == 1 {
+		return 2, 18, nil
+	}
+	id, e := c.Open(ctx, true)
+	return id, 0, e
 }

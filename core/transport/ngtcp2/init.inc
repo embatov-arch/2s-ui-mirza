@@ -7,6 +7,10 @@
     if (ngtcp2_crypto_boringssl_configure_client_context(ctx) != 0)
         goto done;
 
+    if(http3==4){
+        SSL_CTX_set_session_cache_mode(ctx,SSL_SESS_CACHE_CLIENT|SSL_SESS_CACHE_NO_INTERNAL_STORE);
+        SSL_CTX_sess_set_new_cb(ctx,mq_new_ticket);
+    }
     SSL_CTX_set_verify(ctx, insecure ? SSL_VERIFY_NONE : SSL_VERIFY_PEER, NULL);
     if(browser){
         SSL_CTX_set_grease_enabled(ctx,1);

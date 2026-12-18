@@ -29,6 +29,7 @@ type mirzaClient struct {
 	heartbeat                time.Duration
 	hysteria2, udpDisabled, streamRelay bool
  insecure,browser bool
+ ticket *mq.TUICResumption
 	salamander string
 	gecko bool
 	geckoMin,geckoMax int
@@ -102,7 +103,7 @@ func (c *mirzaClient) openSession(ctx context.Context) (*mirzaSession, error) {
 	if e != nil {
 		return nil, e
 	}
-	conn,e:=mq.DialProxy(ctx,file,c.ca,c.host,c.alpn,c.cc,c.salamander,c.gecko,c.geckoMin,c.geckoMax,c.hysteria2,c.insecure,c.browser)
+	conn,e:=mq.DialProxy(ctx,file,c.ca,c.host,c.alpn,c.cc,c.salamander,c.gecko,c.geckoMin,c.geckoMax,c.hysteria2,c.insecure,c.browser,c.ticket,c.uuid)
 	if e != nil {
 		return nil, e
 	}
@@ -125,11 +126,11 @@ func (c *mirzaClient) openSession(ctx context.Context) (*mirzaSession, error) {
 		if e = conn.Export(ctx, c.uuid[:], []byte(c.password), auth[18:]); e != nil {
 			return nil, e
 		}
-		id, e := conn.Open(ctx, true)
+		id, offset, e := conn.TUICAuthStream(ctx)
 		if e != nil {
 			return nil, e
 		}
-		if _, e = conn.Write(ctx, id, auth[:]); e != nil {
+		if _, e = conn.Write(ctx, id, auth[offset:]); e != nil {
 			return nil, e
 		}
 		if e = conn.CloseWrite(ctx, id); e != nil {

@@ -115,3 +115,60 @@ func TestNativeTUICInterop(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeTUICEarlyData(t *testing.T) {
+	cert, key := writeTestCert(t)
+	id := uuid.Must(uuid.NewV4()).String()
+	tcp := echoServer(t)
+	port := freeUDPPort(t)
+	buildServer := func() map[string]any {
+		return map[string]any{
+			"log": map[string]any{"disabled": true},
+			"inbounds": []any{map[string]any{"type": "tuic", "tag": "server", "listen": "127.0.0.1", "listen_port": port, "zero_rtt_handshake": true,
+				"users": []any{map[string]any{"name": "alice", "uuid": id, "password": "test"}},
+				"tls":   map[string]any{"enabled": true, "certificate_path": cert, "key_path": key}}},
+			"outbounds": []any{map[string]any{"type": "direct", "tag": "direct"}}}
+	}
+	server := startTestCore(t, buildServer)
+	client := startTestCore(t, func() map[string]any {
+		return map[string]any{
+			"log": map[string]any{"disabled": true},
+			"outbounds": []any{map[string]any{"type": "tuic", "tag": "client", "server": "127.0.0.1", "server_port": port,
+				"uuid": id, "password": "test", "zero_rtt_handshake": true,
+				"tls": map[string]any{"enabled": true, "server_name": "t.example.com", "certificate_path": cert}}}}
+	})
+	out, _ := client.GetInstance().Outbound().Outbound("client")
+	in, _ := server.GetInstance().Inbound().Get("server")
+	stats := in.(interface{ EarlyDataSessions() uint64 })
+	for i, expected := range []uint64{0, 1, 0, 1} {
+		// Rotating the listener ticket keys forces 0-RTT rejection. The same
+		// client must retry authentication on stream 2 and cache the fresh ticket.
+		if i == 2 {
+			if err := server.Stop(); err != nil {
+				t.Fatal(err)
+			}
+			server = startTestCore(t, buildServer)
+			in, _ = server.GetInstance().Inbound().Get("server")
+			stats = in.(interface{ EarlyDataSessions() uint64 })
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		conn, err := out.DialContext(ctx, "tcp", tcp)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.SetDeadline(time.Now().Add(4 * time.Second))
+		if _, err = conn.Write([]byte("ping")); err != nil {
+			t.Fatal(err)
+		}
+		var b [4]byte
+		if _, err = io.ReadFull(conn, b[:]); err != nil || string(b[:]) != "ping" {
+			t.Fatalf("round %d: %s %v", i, b, err)
+		}
+		conn.Close()
+		out.(interface{ CloseIdleConnections() }).CloseIdleConnections()
+		if count := stats.EarlyDataSessions(); count != expected {
+			t.Fatalf("round %d: %d authenticated sessions carried 0-RTT", i, count)
+		}
+	}
+}

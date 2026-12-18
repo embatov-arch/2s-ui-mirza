@@ -25,6 +25,8 @@ import (
 // Hysteria2. Its authentication and packet format are independent of HTTP/3.
 type TUICInbound struct{ *Inbound }
 type tuicConfig struct {
+	early                  bool
+	earlyCount             uint64
 	users                  map[[16]byte]option.TUICUser
 	authTimeout, heartbeat time.Duration
 	alpn                   string
@@ -44,10 +46,7 @@ func NewTUICInbound(ctx context.Context, router adapter.Router, logger log.Conte
 	if err := mq.ValidateOptions(&option.OutboundTLSOptions{}, o.QUICOptions); err != nil {
 		return nil, err
 	}
-	if o.ZeroRTTHandshake {
-		return nil, errors.New("TUIC early data requires session resumption support")
-	}
-	cfg := &tuicConfig{alpn: "h3", authTimeout: time.Duration(o.AuthTimeout), heartbeat: time.Duration(o.Heartbeat)}
+	cfg := &tuicConfig{early: o.ZeroRTTHandshake, alpn: "h3", authTimeout: time.Duration(o.AuthTimeout), heartbeat: time.Duration(o.Heartbeat)}
 	if len(o.TLS.ALPN) > 1 {
 		return nil, errors.New("native TUIC supports a single ALPN")
 	}
@@ -145,6 +144,9 @@ func (h *Inbound) visitTUIC(s *nativeSession, now time.Time) (bool, error) {
 			}
 			s.user = u.Name
 			s.authorized = true
+			if s.handle.ReceivedEarlyData() {
+				cfg.earlyCount++
+			}
 			s.deadline = now.Add(cfg.heartbeat)
 			continue
 		}
@@ -267,4 +269,11 @@ func (p *nativePacketConn) sendTUIC(seq uint16, dst M.Socksaddr, data []byte) (b
 		return false, err
 	}
 	return p.s.handle.SendTUIC(uint16(p.id), seq, address.Bytes(), data, p.stream)
+}
+
+// EarlyDataSessions counts authenticated sessions with received 0-RTT stream bytes.
+func (h *TUICInbound) EarlyDataSessions() uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.tuic.earlyCount
 }

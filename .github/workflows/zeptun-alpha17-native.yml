@@ -159,7 +159,7 @@ jobs:
           export LD_LIBRARY_PATH="$RUNNER_TEMP/zeptun/zig-out/lib:${LD_LIBRARY_PATH:-}"
           tags=with_ngtcp2,with_zeptun,with_zeptun_native,with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_usbip
           go test -mod=mod -tags "$tags" -ldflags=-checklinkname=0 -c -o "$RUNNER_TEMP/zeptun-e2e" ./core
-          "$RUNNER_TEMP/zeptun-e2e" -test.run "^(TestNativeTUICInterop|TestRemovingAQUICInboundTellsItsClients|TestObfuscatedQUICInboundsAnswerTheirClients)$" -test.v
+          "$RUNNER_TEMP/zeptun-e2e" -test.run "^(TestNativeTUICInterop|TestNativeTUICEarlyData|TestRemovingAQUICInboundTellsItsClients|TestObfuscatedQUICInboundsAnswerTheirClients)$" -test.v
           go list -mod=mod -tags "$tags" -deps -f '{{.ImportPath}} {{join .Imports " "}}' ./core > "$RUNNER_TEMP/native-all-deps"
           if grep -E '^github.com/sagernet/sing-box/protocol/tun ' "$RUNNER_TEMP/native-all-deps"; then
             echo "Legacy TUN inbound package still reachable" >&2

@@ -5,7 +5,7 @@
  * peer paths. Static TLS files; live certificate reload and panel routing
  * remain adapter responsibilities. */
 #define MQ_SERVER_CID_LEN 12
-struct mq_server_tls {SSL_CTX *ctx; int tuic,cc; uint8_t alpn[256];};
+struct mq_server_tls {SSL_CTX *ctx; int tuic,cc,early; uint8_t alpn[256];};
 
 static int mq_server_alpn(SSL *ssl,const unsigned char **out,unsigned char *outlen,
                            const unsigned char *in,unsigned int len,void *arg){
@@ -83,6 +83,22 @@ mq_engine *mq_server_accept(mq_server_tls *tls,const struct mq_server_addr *loca
     params.initial_max_stream_data_bidi_local=65536;params.initial_max_stream_data_bidi_remote=65536;
     params.initial_max_stream_data_uni=p->tuic?65804:65536;params.initial_max_data=1048576;
     params.max_datagram_frame_size=MQ_PACKET;params.max_idle_timeout=30*NGTCP2_SECONDS;
+    if(tls->early){
+        /* Bind tickets to the stream limits used for early admission. */
+        ngtcp2_transport_params tp;
+        ngtcp2_transport_params_default(&tp);
+        tp.initial_max_streams_bidi=params.initial_max_streams_bidi;
+        tp.initial_max_streams_uni=params.initial_max_streams_uni;
+        tp.initial_max_stream_data_bidi_local=params.initial_max_stream_data_bidi_local;
+        tp.initial_max_stream_data_bidi_remote=params.initial_max_stream_data_bidi_remote;
+        tp.initial_max_stream_data_uni=params.initial_max_stream_data_uni;
+        tp.initial_max_data=params.initial_max_data;
+        tp.max_datagram_frame_size=params.max_datagram_frame_size;
+        uint8_t context[256];
+        ngtcp2_ssize n=ngtcp2_transport_params_encode(context,sizeof(context),&tp);
+        if(n<=0||!SSL_set_quic_early_data_context(p->ssl,context,(size_t)n))goto fail;
+        SSL_set_early_data_enabled(p->ssl,1);
+    }
     ngtcp2_cid scid={0};scid.datalen=MQ_SERVER_CID_LEN;
     if(RAND_bytes(scid.data,scid.datalen)!=1)goto fail;
     if(ngtcp2_conn_server_new(&p->conn,&hd.scid,&scid,&p->path,hd.version,&cb,&settings,&params,NULL,p)!=0)goto fail;
