@@ -60,7 +60,7 @@ func testNativeHysteria2Server(t *testing.T,mode string){
  const clientRX=uint64(30000000)
 
  key,err:=ecdsa.GenerateKey(elliptic.P256(),rand.Reader);if err!=nil{t.Fatal(err)}
- cert:=&x509.Certificate{SerialNumber:big.NewInt(1),DNSNames:[]string{"native.test"},NotBefore:time.Now().Add(-time.Hour),NotAfter:time.Now().Add(time.Hour),KeyUsage:x509.KeyUsageDigitalSignature|x509.KeyUsageCertSign,ExtKeyUsage:[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},IsCA:true,BasicConstraintsValid:true}
+ cert:=&x509.Certificate{SerialNumber:big.NewInt(1),DNSNames:[]string{"native.test"},IPAddresses:[]net.IP{net.IPv4(127,0,0,1)},NotBefore:time.Now().Add(-time.Hour),NotAfter:time.Now().Add(time.Hour),KeyUsage:x509.KeyUsageDigitalSignature|x509.KeyUsageCertSign,ExtKeyUsage:[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},IsCA:true,BasicConstraintsValid:true}
  der,err:=x509.CreateCertificate(rand.Reader,cert,cert,&key.PublicKey,key);if err!=nil{t.Fatal(err)}
  keyDER,err:=x509.MarshalPKCS8PrivateKey(key);if err!=nil{t.Fatal(err)}
  certPath,keyPath:=filepath.Join(t.TempDir(),"cert.pem"),filepath.Join(t.TempDir(),"key.pem")
@@ -128,7 +128,8 @@ func testNativeHysteria2Server(t *testing.T,mode string){
  dial:=func(password string)(*EventConn,error){
   udp,e:=net.DialUDP("udp4",nil,socket.LocalAddr().(*net.UDPAddr));if e!=nil{return nil,e}
   file,e:=ConnectedUDPFile(udp);_ = udp.Close();if e!=nil{return nil,e}
-  c,e:=DialEventFileWithMode(ctx,file,certPath,"native.test","h3",BBR,obfs,gecko,512,1200,true)
+  serverName:="native.test";if gecko{serverName="127.0.0.1"}
+  c,e:=DialEventFileWithMode(ctx,file,certPath,serverName,"h3",BBR,obfs,gecko,512,1200,true)
   if e!=nil{return nil,e}
   var tx,rx uint64;if brutal{tx=serverRX*2;rx=clientRX}
   ok,e:=c.AuthenticateHysteria2(ctx,password,tx,rx,false)

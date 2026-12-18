@@ -3,17 +3,17 @@
 package transport
 
 import (
- "encoding/json"
- "errors"
- "fmt"
- "io"
- "net"
- "os"
- "runtime"
- "syscall"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"runtime"
+	"syscall"
 
- "github.com/sagernet/sing-box/option"
- "golang.org/x/sys/unix"
+	"github.com/sagernet/sing-box/option"
+	"golang.org/x/sys/unix"
 )
 
 // Shared UDP descriptor and TLS options for all native QUIC clients.
@@ -78,7 +78,7 @@ func DefaultCA() string {
 	return "/etc/ssl/certs/ca-certificates.crt"
 }
 
-func ValidateOptions(t *option.OutboundTLSOptions,q option.QUICOptions) error {
+func ValidateOptions(t *option.OutboundTLSOptions, q option.QUICOptions) error {
 	raw, e := json.Marshal(t)
 	if e != nil {
 		return e
@@ -109,33 +109,20 @@ func ValidateOptions(t *option.OutboundTLSOptions,q option.QUICOptions) error {
 		}
 		return fmt.Errorf("mirzaquic: TLS option %s not yet supported in this integration build", key)
 	}
-	// Do not silently discard configured QUIC overrides. Defaults use the
-	// validated adaptive engine, not a second set of wrapper windows.
-	raw, e = json.Marshal(q)
-	if e != nil {
-		return e
+	_, err := ProxyOptions(q)
+	return err
+}
+
+type Options struct {
+	idle, keep, stream, connection, streams uint64
+	packet                                  uint16
+	fixed                                   bool
+}
+
+func ProxyOptions(q option.QUICOptions) (Options, error) {
+	if q.IdleTimeout < 0 || q.KeepAlivePeriod < 0 || q.MaxConcurrentStreams < 0 ||
+		(q.InitialPacketSize != 0 && (q.InitialPacketSize < 1200 || q.InitialPacketSize > 1452)) {
+		return Options{}, errors.New("invalid native QUIC timeout, stream count or packet size")
 	}
-	fields = map[string]json.RawMessage{}
-	if e = json.Unmarshal(raw, &fields); e != nil {
-		return e
-	}
-	var defaultQUIC map[string]json.RawMessage
-	defaultRaw, e = json.Marshal(option.QUICOptions{})
-	if e != nil {
-		return e
-	}
-	if e = json.Unmarshal(defaultRaw, &defaultQUIC); e != nil {
-		return e
-	}
-	for k, v := range fields {
-		if string(v) == string(defaultQUIC[k]) {
-			continue
-		}
-		switch string(v) {
-		case "false", "null", "\"\"", "0", "[]", "{}":
-			continue
-		}
-		return fmt.Errorf("mirzaquic: QUIC override %s not wired in this integration build", k)
-	}
-	return nil
+	return Options{uint64(q.IdleTimeout), uint64(q.KeepAlivePeriod), q.StreamReceiveWindow.Value(), q.ConnectionReceiveWindow.Value(), uint64(q.MaxConcurrentStreams), uint16(q.InitialPacketSize), q.DisablePathMTUDiscovery}, nil
 }

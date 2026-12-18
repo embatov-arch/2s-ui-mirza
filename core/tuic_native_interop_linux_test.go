@@ -28,6 +28,7 @@ func TestNativeTUICInterop(t *testing.T) {
 		return map[string]any{
 			"log": map[string]any{"disabled": true},
 			"inbounds": []any{map[string]any{"type": "tuic", "tag": "tuic-in", "listen": "127.0.0.1", "listen_port": port,
+				"idle_timeout": "30s", "max_concurrent_streams": 32, "initial_packet_size": 1280, "disable_path_mtu_discovery": true,
 				"users": []any{map[string]any{"name": "alice", "uuid": id.String(), "password": "test"}},
 				"tls":   map[string]any{"enabled": true, "certificate_path": cert, "key_path": key, "alpn": []string{"h3"}}}},
 			"outbounds": []any{map[string]any{"type": "direct", "tag": "direct"}}}

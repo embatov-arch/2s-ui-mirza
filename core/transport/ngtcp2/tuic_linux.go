@@ -12,12 +12,12 @@ import (
 	"sync"
 )
 
-func DialProxy(ctx context.Context, file *os.File, ca, host, alpn string, cc CongestionControl, password string, gecko bool, minp, maxp int, hy2, insecure, browser bool, ticket *TUICResumption, uuid [16]byte) (*EventConn, error) {
+func DialProxy(ctx context.Context, file *os.File, ca, host, alpn string, cc CongestionControl, password string, gecko bool, minp, maxp int, hy2, insecure, browser bool, ticket *TUICResumption, uuid [16]byte, opts Options) (*EventConn, error) {
 	mode := 4
 	if hy2 {
 		mode = 1
 	}
-	raw, err := newFileTLS(file, ca, host, alpn, cc, password, gecko, minp, maxp, mode, insecure, browser)
+	raw, err := newFileTLS(file, ca, host, alpn, cc, password, gecko, minp, maxp, mode, insecure, browser, opts)
 	if err != nil {
 		return nil, err
 	}

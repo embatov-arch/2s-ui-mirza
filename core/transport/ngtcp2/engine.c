@@ -6,6 +6,7 @@
 #include "base.inc"
 #include <strings.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <netinet/udp.h>
 #include <sys/uio.h>
 #ifndef UDP_SEGMENT
@@ -74,6 +75,7 @@ struct mq_engine {
     int h3_status,h3_udp,h3_done;
     int server,server_auth_pending,server_method,server_path,server_authority,server_bad;
     int server_auth_seen,server_rx_seen;
+    uint16_t probes[2];
     uint64_t server_client_rx,server_max_streams,server_brutal_rate;
     char server_auth[1025];
     ngtcp2_cid server_initial_dcid;
@@ -349,9 +351,33 @@ static int mq_load_trust(SSL_CTX *ctx, const char *path) {
 }
 
 mq_engine *mq_new_with_mode(int fd, const char *ca_file, const char *hostname, const char *alpn, int cc,const char *password,int gecko,unsigned minp,unsigned maxp,int http3) {
-    return mq_new_tls(fd,ca_file,hostname,alpn,cc,password,gecko,minp,maxp,http3,0,0);
+    return mq_new_tls(fd,ca_file,hostname,alpn,cc,password,gecko,minp,maxp,http3,0,0,(mq_options){0});
 }
-mq_engine *mq_new_tls(int fd, const char *ca_file, const char *hostname, const char *alpn, int cc,const char *password,int gecko,unsigned minp,unsigned maxp,int http3,int insecure,int browser) {
+static int mq_apply_options(mq_engine *p, ngtcp2_settings *s,
+                            ngtcp2_transport_params *t, const mq_options *o) {
+    if(o->idle)t->max_idle_timeout=o->idle;
+    if(o->connection>p->rx_credit || o->stream>p->rx_credit)return -1;
+    if(o->connection)t->initial_max_data=o->connection;
+    if(o->stream){
+        t->initial_max_stream_data_bidi_local=o->stream;
+        t->initial_max_stream_data_bidi_remote=o->stream;
+    }
+    if(o->packet>s->max_tx_udp_payload_size)return -1;
+    s->no_pmtud=o->fixed;
+    if(o->packet && o->fixed){
+        s->max_tx_udp_payload_size=o->packet;
+        s->no_tx_udp_payload_size_shaping=1;
+    }else if(o->packet>1200){
+        /* Start discovery at the requested size, then probe up to the
+           engine limit. ngtcp2 copies this array during construction. */
+        p->probes[0]=o->packet;
+        p->probes[1]=s->max_tx_udp_payload_size;
+        s->pmtud_probes=p->probes;
+        s->pmtud_probeslen=1+(p->probes[0]<p->probes[1]);
+    }
+    return 0;
+}
+mq_engine *mq_new_tls(int fd, const char *ca_file, const char *hostname, const char *alpn, int cc,const char *password,int gecko,unsigned minp,unsigned maxp,int http3,int insecure,int browser,mq_options opts) {
     mq_engine *p=calloc(1,sizeof(*p));
     if (!p) return NULL;
     SSL_CTX *ctx=NULL; SSL *ssl=NULL;

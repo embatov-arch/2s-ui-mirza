@@ -301,3 +301,9 @@ int mq_server_listener_wait(mq_server_listener *l,int *want_write){
     }
     return timeout;
 }
+
+int mq_configure(mq_server_listener *l,mq_options opts){
+    if(!l||l->count||opts.connection>l->budget/16*3||opts.stream>l->budget/16*3)return -1;
+    l->tls->opts=opts;
+    return 0;
+}

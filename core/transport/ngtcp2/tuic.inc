@@ -27,7 +27,13 @@ int mq_tuic_receive(mq_engine *p,uint8_t *data,size_t cap){
     mq_stream *next=NULL;
     for(mq_stream *s=p->streams;s;s=s->next){
         if((s->id&3)!=(p->server?2:3)||!s->closed||!s->read_fin||!s->rx_len)continue;
-        if(p->server&&!p->h3_done&&s->id!=2&&s->rx_len!=50)continue;
+        /* UDP commands may complete before AUTH, including 50-byte packets. */
+        if(p->server&&!p->h3_done){
+            if(s->rx_len!=50)continue;
+            mq_chunk *b=s->rx_head;
+            if(b->data[b->pos]!=5)continue;
+            if((b->pos+1<b->len?b->data[b->pos+1]:b->next->data[b->next->pos])!=0)continue;
+        }
         if(!next||s->id<next->id)next=s;
     }
     if(!next)return 0;

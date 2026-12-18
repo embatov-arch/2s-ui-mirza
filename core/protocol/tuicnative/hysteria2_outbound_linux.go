@@ -5,7 +5,6 @@ package tuicnative
 import (
     "context"
     "errors"
-    "net"
     "os"
     "slices"
     "strings"
@@ -61,7 +60,7 @@ func NewHysteria2Outbound(ctx context.Context,router adapter.Router,logger log.C
     if len(t.ALPN)>0&&(len(t.ALPN)!=1||t.ALPN[0]!="h3"){return nil,errors.New("native Hysteria2 requires h3 ALPN")}
     host:=t.ServerName
     if host==""{host=options.Server}
-    if host==""||net.ParseIP(host)!=nil{return nil,errors.New("native Hysteria2 requires verified DNS server_name")}
+    if host==""{return nil,errors.New("native Hysteria2 requires a server address")}
     ca:=t.CertificatePath
     if ca==""{ca=mirzaDefaultCA()}
     if _,err:=os.Stat(ca);err!=nil{return nil,err}
@@ -69,6 +68,7 @@ func NewHysteria2Outbound(ctx context.Context,router adapter.Router,logger log.C
     if err!=nil{return nil,err}
     network:=options.Network.Build()
     client:=newMirzaClient(ctx,d,options.ServerOptions.Build(),ca,host,"h3",mq.BBR,[16]byte{},options.Password,0)
+    client.quicOptions, _ = mq.ProxyOptions(options.QUICOptions) // validated above
     client.hysteria2=true
     client.insecure=t.Insecure
     client.browser=!options.DisableChromeParrot

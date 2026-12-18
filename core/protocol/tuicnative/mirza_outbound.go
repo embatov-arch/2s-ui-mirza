@@ -64,8 +64,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if host == "" {
 		host = options.Server
 	}
-	if net.ParseIP(host) != nil || host == "" {
-		return nil, errors.New("mirzaquic: use a verified DNS server_name in this build")
+	if host == "" {
+		return nil, errors.New("mirzaquic: missing server address")
 	}
 	ca := t.CertificatePath
 	if ca == "" {
@@ -83,6 +83,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, e
 	}
 	client := newMirzaClient(ctx, d, options.ServerOptions.Build(), ca, host, alpn, cc, [16]byte(user), options.Password, time.Duration(options.Heartbeat))
+    client.quicOptions, _ = mq.ProxyOptions(options.QUICOptions) // validated above
 	if options.ZeroRTTHandshake {client.ticket=new(mq.TUICResumption)}
 	client.insecure = t.Insecure
 	client.streamRelay = options.UDPRelayMode == "quic"

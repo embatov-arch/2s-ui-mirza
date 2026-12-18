@@ -59,9 +59,12 @@
     SSL_set_quic_use_legacy_codepoint(ssl, 0);
     SSL_set_hostflags(ssl, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
 
-    if (SSL_set1_host(ssl, hostname) != 1 ||
-        SSL_set_tlsext_host_name(ssl, hostname) != 1)
+    unsigned char ip[16];
+    if (inet_pton(AF_INET, hostname, ip)==1 || inet_pton(AF_INET6, hostname, ip)==1) {
+        if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), hostname)!=1)goto done;
+    } else if (SSL_set1_host(ssl, hostname)!=1 || SSL_set_tlsext_host_name(ssl, hostname)!=1) {
         goto done;
+    }
 
 
 
@@ -118,6 +121,7 @@
     params.max_datagram_frame_size = 1452;
     params.max_idle_timeout = 30 * NGTCP2_SECONDS;
 
+    if(mq_apply_options(p,&settings,&params,&opts))goto done;
     ngtcp2_cid scid = {0};
     ngtcp2_cid dcid = {0};
 
@@ -138,4 +142,4 @@
         goto done;
 
     ngtcp2_conn_set_tls_native_handle(p->conn, ssl);
-    ngtcp2_conn_set_keep_alive_timeout(p->conn, 0);
+    ngtcp2_conn_set_keep_alive_timeout(p->conn, opts.keep);

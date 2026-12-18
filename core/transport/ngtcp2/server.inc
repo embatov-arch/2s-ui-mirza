@@ -5,7 +5,7 @@
  * peer paths. Static TLS files; live certificate reload and panel routing
  * remain adapter responsibilities. */
 #define MQ_SERVER_CID_LEN 12
-struct mq_server_tls {SSL_CTX *ctx; int tuic,cc,early,http3; uint8_t alpn[256];};
+struct mq_server_tls {mq_options opts; SSL_CTX *ctx; int tuic,cc,early,http3; uint8_t alpn[256];};
 
 static int mq_server_alpn(SSL *ssl,const unsigned char **out,unsigned char *outlen,
                            const unsigned char *in,unsigned int len,void *arg){
@@ -49,7 +49,7 @@ mq_engine *mq_server_accept(mq_server_tls *tls,const struct mq_server_addr *loca
     ngtcp2_pkt_hd hd;
     if(ngtcp2_accept(&hd,initial,len)!=0||hd.type!=NGTCP2_PKT_INITIAL||hd.version!=NGTCP2_PROTO_VER_V1)return NULL;
     mq_engine *p=calloc(1,sizeof(*p));if(!p)return NULL;
-    p->server=1;p->fd=p->prev_fd=-1;p->h3_mode=1;p->server_max_streams=256;
+    p->server=1;p->fd=p->prev_fd=-1;p->h3_mode=1;p->server_max_streams=tls->opts.streams?tls->opts.streams:256;
     p->server_initial_dcid=hd.dcid;
     memcpy(p->alpn,tls->alpn,sizeof(p->alpn));p->tuic=tls->tuic;
     if(p->tuic)p->h3_mode=0;
@@ -84,6 +84,7 @@ mq_engine *mq_server_accept(mq_server_tls *tls,const struct mq_server_addr *loca
     params.initial_max_stream_data_bidi_local=65536;params.initial_max_stream_data_bidi_remote=65536;
     params.initial_max_stream_data_uni=p->tuic?65804:65536;params.initial_max_data=1048576;
     params.max_datagram_frame_size=MQ_PACKET;params.max_idle_timeout=30*NGTCP2_SECONDS;
+    if(mq_apply_options(p,&settings,&params,&tls->opts))goto fail;
     if(tls->early){
         /* Bind tickets to the stream limits used for early admission. */
         ngtcp2_transport_params tp;
@@ -103,6 +104,7 @@ mq_engine *mq_server_accept(mq_server_tls *tls,const struct mq_server_addr *loca
     ngtcp2_cid scid={0};scid.datalen=MQ_SERVER_CID_LEN;
     if(RAND_bytes(scid.data,scid.datalen)!=1)goto fail;
     if(ngtcp2_conn_server_new(&p->conn,&hd.scid,&scid,&p->path,hd.version,&cb,&settings,&params,NULL,p)!=0)goto fail;
+    ngtcp2_conn_set_keep_alive_timeout(p->conn,tls->opts.keep);
     ngtcp2_conn_set_tls_native_handle(p->conn,p->ssl);
     if((!p->tuic&&mq_h3_prepare(p)!=0)||mq_server_input(p,peer,initial,len)<0)goto fail;
     return p;

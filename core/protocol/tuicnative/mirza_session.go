@@ -28,6 +28,7 @@ type mirzaClient struct {
 	uuid                     [16]byte
 	heartbeat                time.Duration
 	hysteria2, udpDisabled, streamRelay bool
+ quicOptions mq.Options
  insecure,browser bool
  ticket *mq.TUICResumption
 	salamander string
@@ -103,7 +104,7 @@ func (c *mirzaClient) openSession(ctx context.Context) (*mirzaSession, error) {
 	if e != nil {
 		return nil, e
 	}
-	conn,e:=mq.DialProxy(ctx,file,c.ca,c.host,c.alpn,c.cc,c.salamander,c.gecko,c.geckoMin,c.geckoMax,c.hysteria2,c.insecure,c.browser,c.ticket,c.uuid)
+	conn,e:=mq.DialProxy(ctx,file,c.ca,c.host,c.alpn,c.cc,c.salamander,c.gecko,c.geckoMin,c.geckoMax,c.hysteria2,c.insecure,c.browser,c.ticket,c.uuid,c.quicOptions)
 	if e != nil {
 		return nil, e
 	}

@@ -9,6 +9,13 @@ typedef struct mq_engine mq_engine;
  * Feed decoded QUIC packets; obfuscation belongs to the listener. */
 typedef struct mq_server_tls mq_server_tls;
 typedef struct mq_server_listener mq_server_listener;
+typedef struct {
+    uint64_t idle, keep, stream, connection, streams;
+    uint16_t packet;
+    int fixed;
+} mq_options;
+int mq_configure(mq_server_listener *, mq_options);
+
 typedef struct mq_server_slot mq_server_slot;
 /* Borrow fd; caller owns its lifetime. Session pointers are valid only until
  * next Step, and all calls are serialized by the listener's owner. */
@@ -44,7 +51,7 @@ mq_engine *mq_new(int fd, const char *ca, const char *host, const char *alpn, in
 mq_engine *mq_new_with_salamander(int fd,const char *ca,const char *host,const char *alpn,int cc,const char *password);
 mq_engine *mq_new_with_obfs(int fd,const char *ca,const char *host,const char *alpn,int cc,const char *password,int gecko,unsigned minp,unsigned maxp);
 mq_engine *mq_new_with_mode(int fd,const char *ca,const char *host,const char *alpn,int cc,const char *password,int gecko,unsigned minp,unsigned maxp,int http3);
-mq_engine *mq_new_tls(int fd,const char *ca,const char *host,const char *alpn,int cc,const char *password,int gecko,unsigned minp,unsigned maxp,int http3,int insecure,int browser);
+mq_engine *mq_new_tls(int fd,const char *ca,const char *host,const char *alpn,int cc,const char *password,int gecko,unsigned minp,unsigned maxp,int http3,int insecure,int browser,mq_options opts);
 void mq_free(mq_engine *p);
 int mq_ready(mq_engine *p);
 int mq_rotate_socket(mq_engine *p,int fd);

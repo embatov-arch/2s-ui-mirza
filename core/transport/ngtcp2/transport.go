@@ -61,9 +61,9 @@ func NewFileWithMode(file *os.File,ca,host,alpn string,cc CongestionControl,pass
     return newFileWithH3Mode(file,ca,host,alpn,cc,password,gecko,minp,maxp,mode)
 }
 func newFileWithH3Mode(file *os.File,ca,host,alpn string,cc CongestionControl,password string,gecko bool,minp,maxp,h3Mode int)(*Conn,error){
-    return newFileTLS(file,ca,host,alpn,cc,password,gecko,minp,maxp,h3Mode,false,false)
+    return newFileTLS(file,ca,host,alpn,cc,password,gecko,minp,maxp,h3Mode,false,false,Options{})
 }
-func newFileTLS(file *os.File,ca,host,alpn string,cc CongestionControl,password string,gecko bool,minp,maxp,h3Mode int,insecure,browser bool)(*Conn,error){
+func newFileTLS(file *os.File,ca,host,alpn string,cc CongestionControl,password string,gecko bool,minp,maxp,h3Mode int,insecure,browser bool,opts Options)(*Conn,error){
     var skip,profile C.int
     if insecure {skip=1}
     if browser {profile=1}
@@ -78,7 +78,7 @@ func newFileTLS(file *os.File,ca,host,alpn string,cc CongestionControl,password 
     if gecko {mode=1}
     if minp<0||maxp<0||minp>2048||maxp>2048 {file.Close();return nil,errors.New("invalid Gecko packet size")}
 	h3:=C.int(h3Mode)
-	engine := C.mq_new_tls(C.int(file.Fd()), a, h, l, C.int(cc),p,mode,C.uint(minp),C.uint(maxp),h3,skip,profile)
+	engine := C.mq_new_tls(C.int(file.Fd()), a, h, l, C.int(cc),p,mode,C.uint(minp),C.uint(maxp),h3,skip,profile,opts.native())
 	if engine == nil {
 		file.Close()
 		return nil, errors.New("native QUIC init failed")
@@ -158,3 +158,13 @@ func (c *Conn) Close() {
 }
 
 func (c *Conn) MaxPending() uint64 { return uint64(C.mq_max_pending(c.engine)) }
+
+func (o Options) native() C.mq_options {
+ v:=C.mq_options{idle:C.uint64_t(o.idle),keep:C.uint64_t(o.keep),stream:C.uint64_t(o.stream),connection:C.uint64_t(o.connection),streams:C.uint64_t(o.streams),packet:C.uint16_t(o.packet)}
+ if o.fixed {v.fixed=1}
+ return v
+}
+func (l *ServerListener) ConfigureOptions(o Options)error{
+ if C.mq_configure(l.raw,o.native())!=0{return errors.New("invalid listener state or QUIC window exceeds session budget")}
+ return nil
+}

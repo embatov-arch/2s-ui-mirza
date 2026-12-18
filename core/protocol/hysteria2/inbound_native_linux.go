@@ -118,6 +118,8 @@ func(h *Inbound) Start(stage adapter.StartStage,scope *adapter.Scope)error{
  fd,e:=udp.File();if e!=nil{return e}
  n,e:=mq.NewServerListener(fd,h.options.TLS.CertificatePath,h.options.TLS.KeyPath,nativeSessionLimit,nativeSessionBudget)
  if e!=nil{return e}
+ opts,e:=mq.ProxyOptions(h.options.QUICOptions);if e!=nil{n.Close();return e}
+ if e=n.ConfigureOptions(opts);e!=nil{n.Close();return e}
  if h.tuic!=nil{
   if e=n.ConfigureTUIC(h.tuic.alpn,h.tuic.cc);e!=nil{n.Close();return e}
   if h.tuic.early{if e=n.EnableTUICEarlyData();e!=nil{n.Close();return e}}

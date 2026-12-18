@@ -80,6 +80,7 @@ func NewTUICInbound(ctx context.Context, router adapter.Router, logger log.Conte
 		listener: listener.New(listener.Options{Context: ctx, Logger: logger, Listen: o.ListenOptions})}}
 	h.options.ListenOptions = o.ListenOptions
 	h.options.TLS = o.TLS
+	h.options.QUICOptions = o.QUICOptions
 	if o.UDPTimeout != 0 {
 		h.udpTimeout = time.Duration(o.UDPTimeout)
 	}
