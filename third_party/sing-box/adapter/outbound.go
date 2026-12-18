@@ -2,11 +2,11 @@ package adapter
 
 import (
 	"context"
+	"github.com/sagernet/sing-box/common/flow"
 	"net/netip"
 
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing-tun"
 	N "github.com/sagernet/sing/common/network"
 )
 
@@ -33,7 +33,7 @@ type OutboundWithMultiplex interface {
 
 type FlowOutbound interface {
 	Outbound
-	tun.Port
+	flow.Port
 	PreMatchFlow(network string, destination netip.Addr) PreMatchAction
 }
 

@@ -59,7 +59,6 @@
         <AnyTls v-if="inbound.type == inTypes.AnyTls" direction="in" :data="inbound" />
         <Mieru v-if="inbound.type == inTypes.Mieru" direction="in" :data="inbound" />
         <Snell v-if="inbound.type == inTypes.Snell" direction="in" :data="inbound" />
-        <TProxy v-if="inbound.type == inTypes.TProxy" :inbound="inbound" />
         <!-- mieru's transport is its own TCP/UDP string, not the V2Ray transport
              object this form edits; switching that on would overwrite it. -->
         <Transport v-if="Object.hasOwn(inbound, 'transport') && inbound.type != inTypes.Mieru" :data="inbound" />
@@ -169,7 +168,6 @@ import Tun from '@/components/forms/in/Tun.vue'
 import AnyTls from '@/components/forms/in/AnyTls.vue'
 import Mieru from '@/components/forms/in/Mieru.vue'
 import Snell from '@/components/forms/out/protocols/Snell.vue'
-import TProxy from '@/components/forms/in/TProxy.vue'
 import Transport from '@/components/forms/out/Transport.vue'
 import Users from '@/components/forms/in/Users.vue'
 import InTLS from '@/components/forms/in/InTLS.vue'
@@ -213,8 +211,6 @@ const localTypes = [
   InTypes.HTTP,
   InTypes.Direct,
   InTypes.Tun,
-  InTypes.Redirect,
-  InTypes.TProxy,
 ]
 
 const HasInData = [

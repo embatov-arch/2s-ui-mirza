@@ -2,6 +2,7 @@ package masque
 
 import (
 	"context"
+	"github.com/sagernet/sing-box/common/flow"
 	"math"
 	"net"
 	"net/netip"
@@ -242,11 +243,11 @@ func (s *ServerEndpoint) UpstreamPort() any {
 	return s.device
 }
 
-func (s *ServerEndpoint) AttachReturn(returnPath tun.Return) error {
+func (s *ServerEndpoint) AttachReturn(returnPath flow.Return) error {
 	return s.device.AttachReturn(returnPath)
 }
 
-func (s *ServerEndpoint) DetachReturn(returnPath tun.Return) error {
+func (s *ServerEndpoint) DetachReturn(returnPath flow.Return) error {
 	return s.device.DetachReturn(returnPath)
 }
 

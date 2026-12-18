@@ -23,13 +23,13 @@ import (
 	"github.com/shenaba/2s-ui/logger"
 	"github.com/shenaba/2s-ui/util/common"
 
+	"crypto/ecdh"
 	"github.com/sagernet/sing-box/common/tls"
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/host"
 	"github.com/shirou/gopsutil/v4/mem"
 	"github.com/shirou/gopsutil/v4/net"
-	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
 type ServerService struct{}
@@ -269,8 +269,6 @@ func (s *ServerService) GenKeypair(keyType string, options string) ([]string, er
 		return s.generateTLSClientKeyPair(options)
 	case "reality":
 		return s.generateRealityKeyPair()
-	case "wireguard":
-		return s.generateWireGuardKey(options)
 	case "":
 		return nil, common.NewErrorf("no keypair type given")
 	}
@@ -280,7 +278,7 @@ func (s *ServerService) GenKeypair(keyType string, options string) ([]string, er
 // generateECHKeyPair refuses a public name that is not a domain rather than
 // generating a config no client would use: Go's TLS client (pickECHConfig)
 // skips any ECH config whose public_name fails this same check, and the drawers
-// used to send the literal string '' when the server name was empty.
+// used to send the literal string ” when the server name was empty.
 func (s *ServerService) generateECHKeyPair(serverName string) ([]string, error) {
 	// A pasted name often carries a stray space, which no domain contains.
 	serverName = strings.TrimSpace(serverName)
@@ -378,32 +376,16 @@ func (s *ServerService) generateTLSClientKeyPair(commonName string) ([]string, e
 	return append(strings.Split(string(keyPem), "\n"), strings.Split(string(certificatePem), "\n")...), nil
 }
 
-
 func (s *ServerService) generateRealityKeyPair() ([]string, error) {
-	privateKey, err := wgtypes.GeneratePrivateKey()
+	privateKey, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, common.NewErrorf("failed to generate Reality keypair: %v", err)
 	}
-	publicKey := privateKey.PublicKey()
-	return []string{"PrivateKey: " + base64.RawURLEncoding.EncodeToString(privateKey[:]), "PublicKey: " + base64.RawURLEncoding.EncodeToString(publicKey[:])}, nil
-}
 
-// generateWireGuardKey derives the public key of pk, or makes a new pair when pk
-// is empty. A pk that does not parse is an error rather than the zero key's
-// public half, which the endpoint drawer would have saved as the public key.
-func (s *ServerService) generateWireGuardKey(pk string) ([]string, error) {
-	if len(pk) > 0 {
-		key, err := wgtypes.ParseKey(pk)
-		if err != nil {
-			return nil, common.NewErrorf("failed to parse wireguard key: %v", err)
-		}
-		return []string{key.PublicKey().String()}, nil
-	}
-	wgKeys, err := wgtypes.GeneratePrivateKey()
-	if err != nil {
-		return nil, common.NewErrorf("failed to generate wireguard keypair: %v", err)
-	}
-	return []string{"PrivateKey: " + wgKeys.String(), "PublicKey: " + wgKeys.PublicKey().String()}, nil
+	return []string{
+		"PrivateKey: " + base64.RawURLEncoding.EncodeToString(privateKey.Bytes()),
+		"PublicKey: " + base64.RawURLEncoding.EncodeToString(privateKey.PublicKey().Bytes()),
+	}, nil
 }
 
 func (s *ServerService) GetDatabaseInfo() map[string]int64 {

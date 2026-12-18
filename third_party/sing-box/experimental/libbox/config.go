@@ -3,6 +3,7 @@ package libbox
 import (
 	"bytes"
 	"context"
+	"github.com/sagernet/sing-box/common/netmonitor"
 	"net/netip"
 	"os"
 	"reflect"
@@ -16,7 +17,6 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/schema"
-	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
@@ -90,10 +90,6 @@ func (s *platformInterfaceStub) UsePlatformInterface() bool {
 	return false
 }
 
-func (s *platformInterfaceStub) OpenInterface(options *tun.Options, platformOptions option.TunPlatformOptions) (tun.Tun, error) {
-	return nil, os.ErrInvalid
-}
-
 func (s *platformInterfaceStub) ProcessPlatformOptions(options option.TunPlatformOptions) error {
 	return nil
 }
@@ -102,7 +98,7 @@ func (s *platformInterfaceStub) UsePlatformDefaultInterfaceMonitor() bool {
 	return true
 }
 
-func (s *platformInterfaceStub) CreateDefaultInterfaceMonitor(logger logger.Logger) tun.DefaultInterfaceMonitor {
+func (s *platformInterfaceStub) CreateDefaultInterfaceMonitor(logger logger.Logger) netmonitor.DefaultInterfaceMonitor {
 	return (*interfaceMonitorStub)(nil)
 }
 
@@ -205,14 +201,6 @@ func (s *platformInterfaceStub) CreateBridge(options adapter.BridgeOptions) (ada
 	return nil, os.ErrInvalid
 }
 
-func (s *platformInterfaceStub) UsePlatformAutoRedirect() bool {
-	return false
-}
-
-func (s *platformInterfaceStub) CreateAutoRedirect(options adapter.AutoRedirectOptions) (adapter.AutoRedirectSession, error) {
-	return nil, os.ErrInvalid
-}
-
 func (s *platformInterfaceStub) LookupUser(username string) (*adapter.PlatformUser, error) {
 	return nil, os.ErrInvalid
 }
@@ -247,11 +235,11 @@ func (s *interfaceMonitorStub) AndroidVPNEnabled() bool {
 	return false
 }
 
-func (s *interfaceMonitorStub) RegisterCallback(callback tun.DefaultInterfaceUpdateCallback) *list.Element[tun.DefaultInterfaceUpdateCallback] {
+func (s *interfaceMonitorStub) RegisterCallback(callback netmonitor.DefaultInterfaceUpdateCallback) *list.Element[netmonitor.DefaultInterfaceUpdateCallback] {
 	return nil
 }
 
-func (s *interfaceMonitorStub) UnregisterCallback(element *list.Element[tun.DefaultInterfaceUpdateCallback]) {
+func (s *interfaceMonitorStub) UnregisterCallback(element *list.Element[netmonitor.DefaultInterfaceUpdateCallback]) {
 }
 
 func (s *interfaceMonitorStub) RegisterMyInterface(interfaceName string) {

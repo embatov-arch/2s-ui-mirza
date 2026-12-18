@@ -19,11 +19,9 @@ require (
 	github.com/pires/go-proxyproto v0.16.0
 	github.com/refraction-networking/utls v1.8.2
 	github.com/robfig/cron/v3 v3.0.1
-	github.com/sagernet/quic-go v0.66.0-sing-box-mod.1.0.20261130042949-65dfae751cb1
 	github.com/sagernet/sing v0.9.7-0.20261206004715-de294b3b5cc2
 	github.com/sagernet/sing-box v1.15.0-alpha.17
 	github.com/sagernet/sing-mux v0.3.10-0.20261130041448-9cdc0254e52b
-	github.com/sagernet/sing-quic v0.7.2-0.20261203141856-2c66a5f5ee95
 	github.com/sagernet/sing-tun v0.9.7-0.20261206005929-95b95fdbf4fc
 	github.com/sagernet/sing-vmess v0.2.9-0.20261130040717-f97239c0f17e
 	github.com/shirou/gopsutil/v4 v4.26.11
@@ -135,8 +133,6 @@ require (
 	github.com/pion/transport/v5 v5.0.0 // indirect
 	github.com/pkg/sftp v1.13.10 // indirect
 	github.com/power-devops/perfstat v0.0.0-20260916203055-22a1a467d9f0 // indirect
-	github.com/quic-go/qpack v0.6.0 // indirect
-	github.com/quic-go/quic-go v0.60.0 // indirect
 	github.com/safchain/ethtool v0.7.0 // indirect
 	github.com/sagernet/bbolt v0.0.0-20261124060517-2ab7bd6d2bff // indirect
 	github.com/sagernet/cors v1.2.1 // indirect
@@ -225,8 +221,3 @@ replace github.com/sagernet/sing-box => ./third_party/sing-box
 replace github.com/sagernet/sing => github.com/sagernet/sing v0.9.7-0.20261206004715-de294b3b5cc2
 
 replace github.com/sagernet/sing-tun => github.com/sagernet/sing-tun v0.9.7-0.20261206005929-95b95fdbf4fc
-
-// Temporary exact alpha.17 pins for remaining legacy consumers only.
-replace github.com/sagernet/sing-quic => github.com/sagernet/sing-quic v0.7.2-0.20261203141856-2c66a5f5ee95
-
-replace github.com/sagernet/quic-go => github.com/sagernet/quic-go v0.66.0-sing-box-mod.1.0.20261130042949-65dfae751cb1

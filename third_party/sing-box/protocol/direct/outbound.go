@@ -2,6 +2,7 @@ package direct
 
 import (
 	"context"
+	"github.com/sagernet/sing-box/common/flow"
 	"net"
 	"net/netip"
 	"reflect"
@@ -11,11 +12,10 @@ import (
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/iponly"
+	"github.com/sagernet/sing-box/common/packet/ping"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing-tun"
-	"github.com/sagernet/sing-tun/ping"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -228,11 +228,11 @@ func (h *Outbound) PortMTU() uint32 {
 	return h.icmpPort.PortMTU()
 }
 
-func (h *Outbound) AttachReturn(returnPath tun.Return) error {
+func (h *Outbound) AttachReturn(returnPath flow.Return) error {
 	return h.icmpPort.AttachReturn(returnPath)
 }
 
-func (h *Outbound) DetachReturn(returnPath tun.Return) error {
+func (h *Outbound) DetachReturn(returnPath flow.Return) error {
 	return h.icmpPort.DetachReturn(returnPath)
 }
 

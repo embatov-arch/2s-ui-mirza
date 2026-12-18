@@ -5,14 +5,13 @@ import (
 	"net/netip"
 
 	"github.com/sagernet/sing-box/option"
-	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 )
 
 const (
-	DNSModeDisabled = tun.DNSModeDisabled
-	DNSModeNative   = tun.DNSModeNative
-	DNSModeHijack   = tun.DNSModeHijack
+	DNSModeDisabled = "disabled"
+	DNSModeNative   = "native"
+	DNSModeHijack   = "hijack"
 )
 
 type TunOptions interface {
@@ -82,7 +81,7 @@ func mapRoutePrefix(prefixes []netip.Prefix) RoutePrefixIterator {
 var _ TunOptions = (*tunOptions)(nil)
 
 type tunOptions struct {
-	*tun.Options
+	*nativeVPNOptions
 	routeRanges []netip.Prefix
 	option.TunPlatformOptions
 }
@@ -96,11 +95,11 @@ func (o *tunOptions) GetInet6Address() RoutePrefixIterator {
 }
 
 func (o *tunOptions) GetDNSMode() *StringBox {
-	return wrapString(o.Options.DNSModeOrDefault())
+	return wrapString(o.nativeVPNOptions.DNSModeOrDefault())
 }
 
 func (o *tunOptions) GetDNSServerAddress() (StringIterator, error) {
-	dnsServers, err := o.Options.DNSServerAddress()
+	dnsServers, err := o.nativeVPNOptions.DNSServerAddress()
 	if err != nil {
 		return nil, err
 	}

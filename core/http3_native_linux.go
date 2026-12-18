@@ -123,3 +123,7 @@ func newNativeHTTP3Client(
 
 	return &nativeHTTP3Client{client}, nil
 }
+
+func init() {
+	H.RegisterNativeHTTP3(newNativeHTTP3Client)
+}

@@ -4,26 +4,17 @@ package httpclient
 
 import (
 	"context"
-	stdTLS "crypto/tls"
 	"errors"
 	"io"
 	"net/http"
 	"sync"
 	"time"
 
-	"github.com/sagernet/quic-go"
-	"github.com/sagernet/quic-go/http3"
 	"github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/option"
-	qtls "github.com/sagernet/sing-quic"
 	E "github.com/sagernet/sing/common/exceptions"
-	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
-
-type http3Transport struct {
-	h3Transport *http3.Transport
-}
 
 type http3BrokenEntry struct {
 	until   time.Time
@@ -31,60 +22,12 @@ type http3BrokenEntry struct {
 }
 
 type http3FallbackTransport struct {
-	native        NativeHTTP3Transport
-	h3Transport   *http3.Transport
+	native NativeHTTP3Transport
+
 	h2Fallback    innerTransport
 	fallbackDelay time.Duration
 	brokenAccess  sync.Mutex
 	broken        map[string]http3BrokenEntry
-}
-
-func newHTTP3RoundTripper(
-	rawDialer N.Dialer,
-	baseTLSConfig tls.Config,
-	options option.QUICOptions,
-) *http3.Transport {
-	var handshakeTimeout time.Duration
-	if baseTLSConfig != nil {
-		handshakeTimeout = baseTLSConfig.HandshakeTimeout()
-	}
-	quicConfig := NewQUICConfig(options)
-	if handshakeTimeout > 0 {
-		quicConfig.HandshakeIdleTimeout = handshakeTimeout
-	}
-	h3Transport := &http3.Transport{
-		TLSClientConfig: &stdTLS.Config{},
-		QUICConfig:      quicConfig,
-		Dial: func(ctx context.Context, addr string, tlsConfig *stdTLS.Config, quicConfig *quic.Config) (*quic.Conn, error) {
-			if handshakeTimeout > 0 && quicConfig.HandshakeIdleTimeout == 0 {
-				quicConfig = quicConfig.Clone()
-				quicConfig.HandshakeIdleTimeout = handshakeTimeout
-			}
-			destination := M.ParseSocksaddr(addr)
-			conn, err := rawDialer.DialContext(ctx, N.NetworkUDP, destination)
-			if err != nil {
-				return nil, err
-			}
-			var quicConn *quic.Conn
-			if baseTLSConfig != nil {
-				quicConn, err = qtls.DialEarly(ctx, conn, prepareTLSConfig(baseTLSConfig, destination, []string{http3.NextProtoH3}), quicConfig, nil)
-			} else {
-				tlsConfig = tlsConfig.Clone()
-				tlsConfig.NextProtos = []string{http3.NextProtoH3}
-				quicConn, err = quic.DialEarlyConn(ctx, conn, tlsConfig, quicConfig)
-			}
-			if err != nil {
-				conn.Close()
-				return nil, err
-			}
-			go func() {
-				<-quicConn.Context().Done()
-				conn.Close()
-			}()
-			return quicConn, nil
-		},
-	}
-	return h3Transport
 }
 
 func newHTTP3Transport(
@@ -92,13 +35,7 @@ func newHTTP3Transport(
 	baseTLSConfig tls.Config,
 	options option.QUICOptions,
 ) (innerTransport, error) {
-	if nativeHTTP3Factory != nil {
-		return NewNativeHTTP3(rawDialer, baseTLSConfig, options)
-	}
-
-	return &http3Transport{
-		h3Transport: newHTTP3RoundTripper(rawDialer, baseTLSConfig, options),
-	}, nil
+	return NewNativeHTTP3(rawDialer, baseTLSConfig, options)
 }
 
 func newHTTP3FallbackTransport(
@@ -108,52 +45,16 @@ func newHTTP3FallbackTransport(
 	options option.QUICOptions,
 	fallbackDelay time.Duration,
 ) (innerTransport, error) {
-	if nativeHTTP3Factory != nil {
-		native, err := NewNativeHTTP3(
-			rawDialer, baseTLSConfig, options,
-		)
-		if err != nil {
-			return nil, err
-		}
-		return &http3FallbackTransport{
-			native:        native,
-			h2Fallback:    h2Fallback,
-			fallbackDelay: fallbackDelay,
-			broken:        make(map[string]http3BrokenEntry),
-		}, nil
+	native, err := NewNativeHTTP3(rawDialer, baseTLSConfig, options)
+	if err != nil {
+		return nil, err
 	}
-
 	return &http3FallbackTransport{
-		h3Transport:   newHTTP3RoundTripper(rawDialer, baseTLSConfig, options),
+		native:        native,
 		h2Fallback:    h2Fallback,
 		fallbackDelay: fallbackDelay,
 		broken:        make(map[string]http3BrokenEntry),
 	}, nil
-}
-
-func (t *http3Transport) RoundTrip(request *http.Request) (*http.Response, error) {
-	return roundTripHTTP3(t.h3Transport, request)
-}
-
-func roundTripHTTP3(transport *http3.Transport, request *http.Request) (*http.Response, error) {
-	response, err := transport.RoundTrip(request)
-	if !errors.Is(err, http3.ErrNoMoreStreams) || !requestReplayable(request) {
-		return response, err
-	}
-	request, err = cloneRequestForRetry(request)
-	if err != nil {
-		return nil, err
-	}
-	return transport.RoundTrip(request)
-}
-
-func (t *http3Transport) CloseIdleConnections() {
-	t.h3Transport.CloseIdleConnections()
-}
-
-func (t *http3Transport) Close() error {
-	t.CloseIdleConnections()
-	return t.h3Transport.Close()
 }
 
 func (t *http3FallbackTransport) RoundTrip(request *http.Request) (*http.Response, error) {
@@ -174,7 +75,7 @@ func (t *http3FallbackTransport) roundTripHTTP3(request *http.Request) (*http.Re
 			t.clearH3Broken(authority)
 			return response, nil
 		}
-		if !errors.Is(err, http3.ErrNoMoreStreams) {
+		if !errors.Is(err, ErrNativeH3NoMoreStreams) {
 			t.markH3Broken(authority)
 		}
 		return nil, err
@@ -184,7 +85,7 @@ func (t *http3FallbackTransport) roundTripHTTP3(request *http.Request) (*http.Re
 		t.clearH3Broken(authority)
 		return response, nil
 	}
-	if !errors.Is(err, http3.ErrNoCachedConn) && !errors.Is(err, http3.ErrNoMoreStreams) {
+	if !errors.Is(err, ErrNativeH3NoCachedConn) && !errors.Is(err, ErrNativeH3NoMoreStreams) {
 		t.markH3Broken(authority)
 		request, err = cloneRequestForRetry(request)
 		if err != nil {
@@ -263,7 +164,7 @@ func (t *http3FallbackTransport) roundTripHTTP3Race(request *http.Request, autho
 				return raceResult.response, nil
 			}
 			if raceResult.h3 {
-				if !errors.Is(raceResult.err, http3.ErrNoMoreStreams) {
+				if !errors.Is(raceResult.err, ErrNativeH3NoMoreStreams) {
 					t.markH3Broken(authority)
 				}
 				h3Err = raceResult.err
@@ -314,20 +215,13 @@ func (t *http3FallbackTransport) h2FallbackRoundTrip(request *http.Request) (*ht
 }
 
 func (t *http3FallbackTransport) CloseIdleConnections() {
-	if t.native != nil {
-		t.native.CloseIdleConnections()
-	} else {
-		t.h3Transport.CloseIdleConnections()
-	}
+	t.native.CloseIdleConnections()
 	t.h2Fallback.CloseIdleConnections()
 }
 
 func (t *http3FallbackTransport) Close() error {
 	t.CloseIdleConnections()
-	if t.native != nil {
-		return t.native.Close()
-	}
-	return t.h3Transport.Close()
+	return E.Errors(t.native.Close(), t.h2Fallback.Close())
 }
 
 func (t *http3FallbackTransport) h3Broken(authority string) bool {
@@ -375,61 +269,23 @@ func (t *http3FallbackTransport) markH3Broken(authority string) {
 	t.broken[authority] = entry
 }
 
-func NewQUICConfig(options option.QUICOptions) *quic.Config {
-	quicConfig := &quic.Config{
-		InitialStreamReceiveWindow:     options.StreamReceiveWindow.Value(),
-		MaxStreamReceiveWindow:         options.StreamReceiveWindow.Value(),
-		InitialConnectionReceiveWindow: options.ConnectionReceiveWindow.Value(),
-		MaxConnectionReceiveWindow:     options.ConnectionReceiveWindow.Value(),
-		KeepAlivePeriod:                time.Duration(options.KeepAlivePeriod),
-		MaxIdleTimeout:                 time.Duration(options.IdleTimeout),
-		DisablePathMTUDiscovery:        options.DisablePathMTUDiscovery,
-	}
-	if options.InitialPacketSize > 0 {
-		quicConfig.InitialPacketSize = uint16(options.InitialPacketSize)
-	}
-	if options.MaxConcurrentStreams > 0 {
-		quicConfig.MaxIncomingStreams = int64(options.MaxConcurrentStreams)
-	}
-	return quicConfig
-}
-
 func (t *http3FallbackTransport) roundTripNative(
 	request *http.Request,
 ) (*http.Response, error) {
-	if t.native != nil {
-		response, err := t.native.RoundTrip(request)
-		if errors.Is(err, ErrNativeH3NoMoreStreams) {
-			err = http3.ErrNoMoreStreams
-		}
-		return response, err
-	}
-	return t.h3Transport.RoundTrip(request)
+	return t.native.RoundTrip(request)
 }
 
 func (t *http3FallbackTransport) roundTripCachedNative(
 	request *http.Request,
 ) (*http.Response, error) {
-	if t.native != nil {
-		response, err := t.native.RoundTripCached(request)
-		switch {
-		case errors.Is(err, ErrNativeH3NoCachedConn):
-			err = http3.ErrNoCachedConn
-		case errors.Is(err, ErrNativeH3NoMoreStreams):
-			err = http3.ErrNoMoreStreams
-		}
-		return response, err
-	}
-	return t.h3Transport.RoundTripOpt(
-		request, http3.RoundTripOpt{OnlyCachedConn: true},
-	)
+	return t.native.RoundTripCached(request)
 }
 
 func (t *http3FallbackTransport) roundTripNativeRetry(
 	request *http.Request,
 ) (*http.Response, error) {
 	response, err := t.roundTripNative(request)
-	if !errors.Is(err, http3.ErrNoMoreStreams) ||
+	if !errors.Is(err, ErrNativeH3NoMoreStreams) ||
 		!requestReplayable(request) {
 		return response, err
 	}

@@ -2,10 +2,10 @@ package adapter
 
 import (
 	"context"
+	"github.com/sagernet/sing-box/common/netmonitor"
 	"net/netip"
 
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/logger"
 )
 
@@ -16,11 +16,10 @@ type PlatformInterface interface {
 	AutoDetectInterfaceControl(fd int) error
 
 	UsePlatformInterface() bool
-	OpenInterface(options *tun.Options, platformOptions option.TunPlatformOptions) (tun.Tun, error)
 	ProcessPlatformOptions(options option.TunPlatformOptions) error
 
 	UsePlatformDefaultInterfaceMonitor() bool
-	CreateDefaultInterfaceMonitor(logger logger.Logger) tun.DefaultInterfaceMonitor
+	CreateDefaultInterfaceMonitor(logger logger.Logger) netmonitor.DefaultInterfaceMonitor
 
 	UsePlatformNetworkInterfaces() bool
 	NetworkInterfaces() ([]NetworkInterface, error)
@@ -57,18 +56,6 @@ type PlatformInterface interface {
 
 	UsePlatformBridge() bool
 	CreateBridge(options BridgeOptions) (BridgeSession, error)
-
-	UsePlatformAutoRedirect() bool
-	CreateAutoRedirect(options AutoRedirectOptions) (AutoRedirectSession, error)
-}
-
-type AutoRedirectOptions struct {
-	TunOptions                     *tun.Options
-	TableName                      string
-	RedirectPort                   uint16
-	RedirectListenerFileDescriptor func() (int, error)
-	RouteAddressSetFileDescriptor  func() (int, error)
-	Handler                        tun.AutoRedirectHandler
 }
 
 type AutoRedirectSession interface {

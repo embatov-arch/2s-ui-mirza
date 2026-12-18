@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/sagernet/sing-box/common/flow"
 	"io"
 	"net"
 	"net/netip"
@@ -16,7 +17,6 @@ import (
 
 	"github.com/gofrs/uuid/v5"
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
@@ -652,7 +652,7 @@ func (w *wrappedConn) Upstream() any {
 	return w.Conn
 }
 
-var traceUDPTracker=os.Getenv("MIRZA_UDP_TRACE")=="1"
+var traceUDPTracker = os.Getenv("MIRZA_UDP_TRACE") == "1"
 
 type wrappedPacketConn struct {
 	network.PacketConn
@@ -668,9 +668,11 @@ func (w *wrappedPacketConn) doUntrack() {
 }
 
 func (w *wrappedPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
-	capacity:=buffer.FreeLen()
+	capacity := buffer.FreeLen()
 	dest, err := w.PacketConn.ReadPacket(buffer)
-	if traceUDPTracker {fmt.Fprintf(os.Stderr,"UDP_TRACE tracker.read role=%s upstream=%T len=%d cap=%d err=%v\n",os.Getenv("MIRZA_ZEPTUN_ROLE"),w.PacketConn,buffer.Len(),capacity,err)}
+	if traceUDPTracker {
+		fmt.Fprintf(os.Stderr, "UDP_TRACE tracker.read role=%s upstream=%T len=%d cap=%d err=%v\n", os.Getenv("MIRZA_ZEPTUN_ROLE"), w.PacketConn, buffer.Len(), capacity, err)
+	}
 	if err == nil {
 		w.info.up.Add(int64(buffer.Len()))
 		w.tracker.touch(w.info)
@@ -691,11 +693,11 @@ func (w *wrappedPacketConn) CreateReadWaiter() (network.PacketReadWaiter, bool) 
 	if !ok {
 		return nil, false
 	}
-	return &trackedPacketReadWaiter{owner:w, waiter:waiter, counts:counts}, true
+	return &trackedPacketReadWaiter{owner: w, waiter: waiter, counts: counts}, true
 }
 
 type trackedPacketReadWaiter struct {
-	owner *wrappedPacketConn
+	owner  *wrappedPacketConn
 	waiter network.PacketReadWaiter
 	counts []network.CountFunc
 }
@@ -709,13 +711,19 @@ func (w *trackedPacketReadWaiter) WaitReadPacket() (*buf.Buffer, M.Socksaddr, er
 	if err == nil {
 		n := int64(b.Len())
 		if n > 0 {
-			for _, count := range w.counts { count(n) }
+			for _, count := range w.counts {
+				count(n)
+			}
 		}
 		w.owner.info.up.Add(n)
 		w.owner.tracker.touch(w.owner.info)
-		if traceUDPTracker {fmt.Fprintf(os.Stderr,"UDP_TRACE tracker.waitread role=%s len=%d\n",os.Getenv("MIRZA_ZEPTUN_ROLE"),n)}
+		if traceUDPTracker {
+			fmt.Fprintf(os.Stderr, "UDP_TRACE tracker.waitread role=%s len=%d\n", os.Getenv("MIRZA_ZEPTUN_ROLE"), n)
+		}
 	}
-	if shouldUntrackIOErr(err) { w.owner.doUntrack() }
+	if shouldUntrackIOErr(err) {
+		w.owner.doUntrack()
+	}
 	return b, dst, err
 }
 
@@ -724,7 +732,9 @@ var _ network.PacketReadWaitCreator = (*wrappedPacketConn)(nil)
 func (w *wrappedPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
 	// Measured before the write: a successful WritePacket releases the buffer.
 	n := buffer.Len()
-	if traceUDPTracker {fmt.Fprintf(os.Stderr,"UDP_TRACE tracker.write role=%s upstream=%T len=%d\n",os.Getenv("MIRZA_ZEPTUN_ROLE"),w.PacketConn,n)}
+	if traceUDPTracker {
+		fmt.Fprintf(os.Stderr, "UDP_TRACE tracker.write role=%s upstream=%T len=%d\n", os.Getenv("MIRZA_ZEPTUN_ROLE"), w.PacketConn, n)
+	}
 	err := w.PacketConn.WritePacket(buffer, destination)
 	if err == nil {
 		w.info.down.Add(int64(n))
@@ -748,6 +758,6 @@ func (w *wrappedPacketConn) Upstream() any {
 // RoutedFlow is sing-box 1.14's hook for tracking a TUN flow. The panel tracks
 // connections, not flows -- nil opts this tracker out without affecting the
 // connection tracking above.
-func (t *ConnTracker) RoutedFlow(ctx context.Context, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) tun.FlowTracker {
+func (t *ConnTracker) RoutedFlow(ctx context.Context, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) flow.FlowTracker {
 	return nil
 }

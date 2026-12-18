@@ -2,12 +2,12 @@ package process
 
 import (
 	"context"
+	"github.com/sagernet/sing-box/common/apppackage"
 	"net/netip"
 	"os/user"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
-	"github.com/sagernet/sing-tun"
 	E "github.com/sagernet/sing/common/exceptions"
 	F "github.com/sagernet/sing/common/format"
 )
@@ -22,7 +22,7 @@ var ErrNotFound = E.New("process not found")
 
 type Config struct {
 	Logger         log.ContextLogger
-	PackageManager tun.PackageManager
+	PackageManager apppackage.PackageManager
 }
 
 func FindProcessInfo(searcher Searcher, ctx context.Context, network string, source netip.AddrPort, destination netip.AddrPort) (*adapter.ConnectionOwner, error) {

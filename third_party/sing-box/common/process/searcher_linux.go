@@ -5,6 +5,7 @@ package process
 import (
 	"context"
 	"errors"
+	"github.com/sagernet/sing-box/common/apppackage"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -17,7 +18,6 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
-	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/contrab/freelru"
@@ -34,7 +34,7 @@ var _ Searcher = (*linuxSearcher)(nil)
 
 type linuxSearcher struct {
 	logger           log.ContextLogger
-	packageManager   tun.PackageManager
+	packageManager   apppackage.PackageManager
 	diagConns        [4]*socketDiagConn
 	processPathCache *freelru.Cache[uint32, *uidProcessPaths]
 }

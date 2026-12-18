@@ -176,7 +176,9 @@ static int mq_h3_prepare(mq_engine *p) {
     /* Steer deliberately omits H3_DATAGRAM for Hysteria2. Otherwise
      * quic-go HTTP/3 and Hysteria2 compete for raw QUIC datagrams.
      * MASQUE, in contrast, requires HTTP Datagram negotiation. */
-    settings.h3_datagram=(p->h3_mode==2);
+    settings.h3_datagram=(p->h3_mode==2||p->h3_mode==6);
+    if(p->server&&p->h3_mode==6)
+        settings.enable_connect_protocol=1;
     settings.max_field_section_size=65536;
     p->h3_auth_id=-1;p->h3_udp=-1;
     if(p->server){

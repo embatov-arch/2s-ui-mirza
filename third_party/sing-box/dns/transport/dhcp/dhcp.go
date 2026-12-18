@@ -3,6 +3,7 @@ package dhcp
 import (
 	"context"
 	"errors"
+	"github.com/sagernet/sing-box/common/netmonitor"
 	"io"
 	"net"
 	"net/netip"
@@ -20,7 +21,6 @@ import (
 	"github.com/sagernet/sing-box/dns/transport"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/control"
@@ -434,7 +434,7 @@ func (t *Transport) notifyBindInterfaceUpdate(ctx context.Context, interfaces []
 		bindInterface = &interfaces[bindInterfaceIndex]
 	}
 	t.updateAccess.Lock()
-	changed := tun.InterfaceChanged(t.bindInterface.Load(), bindInterface)
+	changed := netmonitor.InterfaceChanged(t.bindInterface.Load(), bindInterface)
 	if changed {
 		t.bindInterface.Store(bindInterface)
 	}

@@ -2,6 +2,7 @@ package device
 
 import (
 	"context"
+	"github.com/sagernet/sing-box/common/flow"
 	"net/netip"
 	"sync/atomic"
 	"time"
@@ -26,8 +27,8 @@ type Device interface {
 	SetPacketWriter(writer PacketWriter)
 	PortAddresses() (netip.Addr, netip.Addr)
 	PortMTU() uint32
-	AttachReturn(returnPath tun.Return) error
-	DetachReturn(returnPath tun.Return) error
+	AttachReturn(returnPath flow.Return) error
+	DetachReturn(returnPath flow.Return) error
 	UpstreamPort() any
 	FrontHeadroom() int
 	NewOutboundQueue(handler func(packetBuffers []*buf.Buffer)) *tun.OutboundQueue
@@ -45,7 +46,7 @@ type Options struct {
 	UDPFiltering        tun.NATFiltering
 	UDPNATMax           uint32
 	InterfaceFinder     control.InterfaceFinder
-	MemoryPressure      func() tun.MemoryPressure
+	MemoryPressure      func() flow.MemoryPressure
 	Name                string
 	NamePrefix          string
 	MTU                 uint32
@@ -139,7 +140,7 @@ func (d *baseDevice) processInboundBuffers(packetBuffers []*buf.Buffer, writeBuf
 	return writeBuffers(unconsumedBuffers)
 }
 
-func (d *baseDevice) AttachReturn(returnPath tun.Return) error {
+func (d *baseDevice) AttachReturn(returnPath flow.Return) error {
 	newState := &returnPathState{
 		returnPath: returnPath,
 		headroom:   returnPath.ReturnHeadroom(),
@@ -158,7 +159,7 @@ func (d *baseDevice) AttachReturn(returnPath tun.Return) error {
 	}
 }
 
-func (d *baseDevice) DetachReturn(returnPath tun.Return) error {
+func (d *baseDevice) DetachReturn(returnPath flow.Return) error {
 	currentState := d.returnState.Load()
 	if currentState != nil && currentState.returnPath == returnPath {
 		d.returnState.CompareAndSwap(currentState, nil)
@@ -175,7 +176,7 @@ func (d *baseDevice) FrontHeadroom() int {
 }
 
 type returnPathState struct {
-	returnPath tun.Return
+	returnPath flow.Return
 	headroom   int
 }
 

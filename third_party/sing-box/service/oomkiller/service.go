@@ -2,6 +2,7 @@ package oomkiller
 
 import (
 	"context"
+	"github.com/sagernet/sing-box/common/flow"
 	"sync/atomic"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -9,7 +10,6 @@ import (
 	boxConstant "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing-tun"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/service"
 )
@@ -49,7 +49,7 @@ func NewService(ctx context.Context, logger log.ContextLogger, tag string, optio
 	return s, nil
 }
 
-func MemoryPressure(ctx context.Context) func() tun.MemoryPressure {
+func MemoryPressure(ctx context.Context) func() flow.MemoryPressure {
 	oomKiller := service.FromContext[*Service](ctx)
 	if oomKiller == nil {
 		return nil
@@ -57,8 +57,8 @@ func MemoryPressure(ctx context.Context) func() tun.MemoryPressure {
 	return oomKiller.MemoryPressure
 }
 
-func (s *Service) MemoryPressure() tun.MemoryPressure {
-	return tun.MemoryPressure(s.pressure.Load())
+func (s *Service) MemoryPressure() flow.MemoryPressure {
+	return flow.MemoryPressure(s.pressure.Load())
 }
 
 func (s *Service) startTimer() error {
@@ -76,7 +76,7 @@ func (s *Service) startTimer() error {
 
 func (s *Service) stopTimer() {
 	state := s.adaptiveTimer.stop()
-	s.pressure.Store(uint32(tun.MemoryPressureNone))
+	s.pressure.Store(uint32(flow.MemoryPressureNone))
 	if s.recorder != nil {
 		s.recorder.instanceStopped(state)
 	}

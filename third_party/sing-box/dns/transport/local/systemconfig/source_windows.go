@@ -2,6 +2,7 @@ package systemconfig
 
 import (
 	"context"
+	"github.com/sagernet/sing-box/common/netmonitor"
 	"net/netip"
 	"os"
 	"slices"
@@ -12,7 +13,6 @@ import (
 	"unsafe"
 
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/control"
 	M "github.com/sagernet/sing/common/metadata"
@@ -23,9 +23,9 @@ import (
 )
 
 type Source struct {
-	interfaceMonitor tun.DefaultInterfaceMonitor
+	interfaceMonitor netmonitor.DefaultInterfaceMonitor
 	access           sync.Mutex
-	updateCallback   *list.Element[tun.DefaultInterfaceUpdateCallback]
+	updateCallback   *list.Element[netmonitor.DefaultInterfaceUpdateCallback]
 	stale            bool
 	lastChecked      time.Time
 	config           *Config

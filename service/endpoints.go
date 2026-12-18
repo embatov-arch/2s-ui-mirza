@@ -5,16 +5,13 @@ import (
 	"os"
 
 	"github.com/shenaba/2s-ui/database"
-	"github.com/shenaba/2s-ui/database/jsonsql"
 	"github.com/shenaba/2s-ui/database/model"
 	"github.com/shenaba/2s-ui/util/common"
 
 	"gorm.io/gorm"
 )
 
-type EndpointService struct {
-	WarpService
-}
+type EndpointService struct{}
 
 func (o *EndpointService) GetAll() (*[]map[string]interface{}, error) {
 	db := database.GetDB()
@@ -73,6 +70,9 @@ func (s *EndpointService) Save(tx *gorm.DB, act string, data json.RawMessage) (r
 		if err != nil {
 			return false, err
 		}
+		if endpoint.Type == "warp" || endpoint.Type == "wireguard" {
+			return false, common.NewErrorf("removed endpoint type: %s", endpoint.Type)
+		}
 		if endpoint.TlsId > 0 {
 			err = tx.Model(model.Tls{}).Where("id = ?", endpoint.TlsId).Find(&endpoint.Tls).Error
 			if err != nil {
@@ -80,8 +80,6 @@ func (s *EndpointService) Save(tx *gorm.DB, act string, data json.RawMessage) (r
 			}
 		}
 
-		// Before the WARP calls below: registering one creates a device with
-		// Cloudflare, which a refusal here would leave behind.
 		err = tagFreeAcross(tx, model.Endpoint{}, "endpoint", endpoint.Tag, endpoint.Id)
 		if err != nil {
 			return false, err
@@ -95,25 +93,6 @@ func (s *EndpointService) Save(tx *gorm.DB, act string, data json.RawMessage) (r
 			}
 			if len(oldTags) > 0 && oldTags[0] != endpoint.Tag {
 				if err = refuseRuleNamedTag(tx, "endpoint", oldTags[0]); err != nil {
-					return false, err
-				}
-			}
-		}
-
-		if endpoint.Type == "warp" {
-			if act == "new" {
-				err = s.WarpService.RegisterWarp(&endpoint)
-				if err != nil {
-					return false, err
-				}
-			} else {
-				var old_license string
-				err = tx.Model(model.Endpoint{}).Select(jsonsql.Extract("ext", "$.license_key")).Where("id = ?", endpoint.Id).Find(&old_license).Error
-				if err != nil {
-					return false, err
-				}
-				err = s.WarpService.SetWarpLicense(old_license, &endpoint)
-				if err != nil {
 					return false, err
 				}
 			}

@@ -1,11 +1,11 @@
 package rule
 
 import (
+	"github.com/sagernet/sing-box/common/netmonitor"
 	"net/netip"
 	"strings"
 
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/json/badoption"
 )
@@ -13,7 +13,7 @@ import (
 var _ RuleItem = (*DefaultInterfaceAddressItem)(nil)
 
 type DefaultInterfaceAddressItem struct {
-	interfaceMonitor   tun.DefaultInterfaceMonitor
+	interfaceMonitor   netmonitor.DefaultInterfaceMonitor
 	interfaceAddresses []netip.Prefix
 }
 

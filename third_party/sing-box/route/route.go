@@ -3,6 +3,7 @@ package route
 import (
 	"context"
 	"errors"
+	"github.com/sagernet/sing-box/common/flow"
 	"io"
 	"net"
 	"net/netip"
@@ -17,7 +18,6 @@ import (
 	"github.com/sagernet/sing-box/log"
 	R "github.com/sagernet/sing-box/route/rule"
 	"github.com/sagernet/sing-mux"
-	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing-vmess"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
@@ -529,9 +529,9 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
 	}
 	metadata.OutboundChain = chain
 	metadataCopy := *metadata
-	result.NewTracker = func() tun.FlowTracker {
+	result.NewTracker = func() flow.FlowTracker {
 		r.logger.InfoContext(ctx, "pre-match: forward ", metadataCopy.Network, " connection from ", metadataCopy.Source, " to ", metadataCopy.Destination, " via outbound/", outbound.Type(), "[", outbound.Tag(), "]")
-		flowTrackers := make([]tun.FlowTracker, 0, len(r.trackers)+2)
+		flowTrackers := make([]flow.FlowTracker, 0, len(r.trackers)+2)
 		flowTrackers = append(flowTrackers, adapter.NewFlowLogger(ctx, r.logger))
 		flowInterrupter := newFlowInterrupter(chain)
 		if flowInterrupter != nil {

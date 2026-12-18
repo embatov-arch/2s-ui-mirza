@@ -1,24 +1,24 @@
 package route
 
 import (
+	"github.com/sagernet/sing-box/common/flow"
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 )
 
 var (
-	_ tun.FlowTracker = (*flowInterrupter)(nil)
-	_ tun.FlowTracker = (*multiFlowTracker)(nil)
+	_ flow.FlowTracker = (*flowInterrupter)(nil)
+	_ flow.FlowTracker = (*multiFlowTracker)(nil)
 )
 
 type multiFlowTracker struct {
 	access   sync.Mutex
-	trackers []tun.FlowTracker
+	trackers []flow.FlowTracker
 }
 
-func (t *multiFlowTracker) AttachFlow(handle tun.FlowHandle) {
+func (t *multiFlowTracker) AttachFlow(handle flow.FlowHandle) {
 	t.access.Lock()
 	defer t.access.Unlock()
 	for _, tracker := range t.trackers {
@@ -44,7 +44,7 @@ func (t *multiFlowTracker) FlowEstablished() {
 	}
 }
 
-func (t *multiFlowTracker) CloseFlow(reason tun.FlowCloseReason) {
+func (t *multiFlowTracker) CloseFlow(reason flow.FlowCloseReason) {
 	t.access.Lock()
 	defer t.access.Unlock()
 	for _, tracker := range t.trackers {
@@ -70,7 +70,7 @@ func newFlowInterrupter(chain []adapter.Outbound) *flowInterrupter {
 }
 
 type flowCloser struct {
-	tun.FlowHandle
+	flow.FlowHandle
 }
 
 func (c flowCloser) Close() error {
@@ -78,7 +78,7 @@ func (c flowCloser) Close() error {
 	return nil
 }
 
-func (t *flowInterrupter) AttachFlow(handle tun.FlowHandle) {
+func (t *flowInterrupter) AttachFlow(handle flow.FlowHandle) {
 	if t.closed {
 		return
 	}
@@ -97,7 +97,7 @@ func (t *flowInterrupter) CountReverse(n int) {
 func (t *flowInterrupter) FlowEstablished() {
 }
 
-func (t *flowInterrupter) CloseFlow(reason tun.FlowCloseReason) {
+func (t *flowInterrupter) CloseFlow(reason flow.FlowCloseReason) {
 	t.closed = true
 	for _, remove := range t.removers {
 		remove()

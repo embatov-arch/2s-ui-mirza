@@ -1,4 +1,3 @@
-//go:build !linux && !android && !darwin && !ios
 
 package libbox
 

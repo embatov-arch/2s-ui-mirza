@@ -51,12 +51,7 @@ func (o *Endpoint) UnmarshalJSON(data []byte) error {
 func (o Endpoint) MarshalJSON() ([]byte, error) {
 	// Combine fixed fields and dynamic fields into one map
 	combined := make(map[string]interface{})
-	switch o.Type {
-	case "warp":
-		combined["type"] = "wireguard"
-	default:
-		combined["type"] = o.Type
-	}
+	combined["type"] = o.Type
 	combined["tag"] = o.Tag
 
 	if o.Options != nil {

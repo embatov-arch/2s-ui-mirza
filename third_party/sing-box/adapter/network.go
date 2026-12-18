@@ -3,13 +3,15 @@ package adapter
 import (
 	"context"
 	"encoding/hex"
+	"github.com/sagernet/sing-box/common/apppackage"
+	"github.com/sagernet/sing-box/common/flow"
+	"github.com/sagernet/sing-box/common/netmonitor"
 	"net"
 	"net/netip"
 	"strings"
 	"time"
 
 	C "github.com/sagernet/sing-box/constant"
-	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/control"
 )
 
@@ -30,11 +32,11 @@ type NetworkManager interface {
 	AutoRedirectOutputMarkFunc() control.Func
 	RegisterBridgeInterface(interfaceName string)
 	BridgeInterfaces() []string
-	RegisterHostPort(port tun.RoutedPort)
-	HostPort() tun.RoutedPort
-	NetworkMonitor() tun.NetworkUpdateMonitor
-	InterfaceMonitor() tun.DefaultInterfaceMonitor
-	PackageManager() tun.PackageManager
+	RegisterHostPort(port flow.RoutedPort)
+	HostPort() flow.RoutedPort
+	NetworkMonitor() netmonitor.NetworkUpdateMonitor
+	InterfaceMonitor() netmonitor.DefaultInterfaceMonitor
+	PackageManager() apppackage.PackageManager
 	NeedWIFIState() bool
 	WIFIState() WIFIState
 	UpdateWIFIState(ctx context.Context)

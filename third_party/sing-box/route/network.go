@@ -3,6 +3,9 @@ package route
 import (
 	"context"
 	"errors"
+	"github.com/sagernet/sing-box/common/apppackage"
+	"github.com/sagernet/sing-box/common/flow"
+	"github.com/sagernet/sing-box/common/netmonitor"
 	"net"
 	"net/netip"
 	"os"
@@ -17,7 +20,6 @@ import (
 	"github.com/sagernet/sing-box/common/taskmonitor"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -42,12 +44,12 @@ type NetworkManager struct {
 	autoDetectInterface     bool
 	defaultOptions          adapter.NetworkOptions
 	autoRedirectOutputMark  uint32
-	hostPort                common.TypedValue[tun.RoutedPort]
+	hostPort                common.TypedValue[flow.RoutedPort]
 	bridgeInterfaceAccess   sync.Mutex
 	bridgeInterfaces        []string
-	networkMonitor          tun.NetworkUpdateMonitor
-	interfaceMonitor        tun.DefaultInterfaceMonitor
-	packageManager          tun.PackageManager
+	networkMonitor          netmonitor.NetworkUpdateMonitor
+	interfaceMonitor        netmonitor.DefaultInterfaceMonitor
+	packageManager          apppackage.PackageManager
 	powerListener           winpowrprof.EventListener
 	pauseManager            pause.Manager
 	platformInterface       adapter.PlatformInterface
@@ -124,14 +126,14 @@ func NewNetworkManager(ctx context.Context, logger logger.ContextLogger, options
 	usePlatformDefaultInterfaceMonitor := nm.platformInterface != nil && nm.platformInterface.UsePlatformDefaultInterfaceMonitor()
 	enforceInterfaceMonitor := options.AutoDetectInterface
 	if !usePlatformDefaultInterfaceMonitor {
-		networkMonitor, err := tun.NewNetworkUpdateMonitor(logger)
+		networkMonitor, err := newNetworkMonitor(logger)
 		if !((err != nil && !enforceInterfaceMonitor) || errors.Is(err, os.ErrInvalid)) {
 			if err != nil {
 				return nil, E.Cause(err, "create network monitor")
 			}
 			nm.networkMonitor = networkMonitor
 			networkMonitor.RegisterCallback(nm.postUpdateNetworkEnvironment)
-			interfaceMonitor, err := tun.NewDefaultInterfaceMonitor(nm.networkMonitor, logger, tun.DefaultInterfaceMonitorOptions{
+			interfaceMonitor, err := newDefaultInterfaceMonitor(nm.networkMonitor, logger, netmonitor.DefaultInterfaceMonitorOptions{
 				InterfaceFinder:       nm.interfaceFinder,
 				OverrideAndroidVPN:    options.OverrideAndroidVPN,
 				UnderNetworkExtension: nm.platformInterface != nil && nm.platformInterface.UnderNetworkExtension(),
@@ -198,7 +200,7 @@ func (r *NetworkManager) Start(stage adapter.StartStage, scope *adapter.Scope) e
 	case adapter.StartStateStart:
 		if C.IsAndroid && r.platformInterface == nil {
 			monitor.Start("initialize package manager")
-			packageManager, err := tun.NewPackageManager(tun.PackageManagerOptions{
+			packageManager, err := apppackage.NewPackageManager(apppackage.PackageManagerOptions{
 				Callback: r,
 				Logger:   r.logger,
 			})
@@ -379,7 +381,7 @@ func (r *NetworkManager) AutoDetectInterfaceFunc() control.Func {
 			}
 			defaultInterface := r.interfaceMonitor.DefaultInterface()
 			if defaultInterface == nil {
-				return "", -1, tun.ErrNoRoute
+				return "", -1, netmonitor.ErrNoRoute
 			}
 			return defaultInterface.Name, defaultInterface.Index, nil
 		})
@@ -413,14 +415,14 @@ func (r *NetworkManager) AutoRedirectOutputMark() uint32 {
 	return r.autoRedirectOutputMark
 }
 
-func (r *NetworkManager) RegisterHostPort(port tun.RoutedPort) {
+func (r *NetworkManager) RegisterHostPort(port flow.RoutedPort) {
 	if r.hostPort.Load() != nil {
 		return
 	}
 	r.hostPort.Store(port)
 }
 
-func (r *NetworkManager) HostPort() tun.RoutedPort {
+func (r *NetworkManager) HostPort() flow.RoutedPort {
 	return r.hostPort.Load()
 }
 
@@ -447,15 +449,15 @@ func (r *NetworkManager) AutoRedirectOutputMarkFunc() control.Func {
 	}
 }
 
-func (r *NetworkManager) NetworkMonitor() tun.NetworkUpdateMonitor {
+func (r *NetworkManager) NetworkMonitor() netmonitor.NetworkUpdateMonitor {
 	return r.networkMonitor
 }
 
-func (r *NetworkManager) InterfaceMonitor() tun.DefaultInterfaceMonitor {
+func (r *NetworkManager) InterfaceMonitor() netmonitor.DefaultInterfaceMonitor {
 	return r.interfaceMonitor
 }
 
-func (r *NetworkManager) PackageManager() tun.PackageManager {
+func (r *NetworkManager) PackageManager() apppackage.PackageManager {
 	return r.packageManager
 }
 
@@ -571,7 +573,7 @@ func (r *NetworkManager) notifyBindInterfaceUpdate(interfaces []control.Interfac
 	}
 	r.interfaceUpdateAccess.Lock()
 	defer r.interfaceUpdateAccess.Unlock()
-	if !tun.InterfaceChanged(r.bindInterface.Load(), bindInterface) {
+	if !netmonitor.InterfaceChanged(r.bindInterface.Load(), bindInterface) {
 		return
 	}
 	r.bindInterface.Store(bindInterface)

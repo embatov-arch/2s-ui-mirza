@@ -14,3 +14,7 @@ patch="$repo/third_party/zeptun/0003-native-stream.patch"
 git -C "$src" apply --check "$patch"
 git -C "$src" apply "$patch"
 echo "Applied TCP stream and UDP transport APIs. Validate: zig build test-ffi"
+
+patch="$repo/third_party/zeptun/0004-network-monitor.patch"
+git -C "$src" apply --check "$patch"
+git -C "$src" apply "$patch"

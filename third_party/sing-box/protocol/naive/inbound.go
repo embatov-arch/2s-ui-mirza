@@ -3,6 +3,7 @@ package naive
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -131,6 +132,9 @@ func (n *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	}
 
 	if common.Contains(n.network, N.NetworkUDP) {
+		if ConfigureHTTP3ListenerFunc == nil {
+			return fmt.Errorf("Naive QUIC has been removed")
+		}
 		http3Server, err := ConfigureHTTP3ListenerFunc(n.ctx, n.logger, n.listener, n, n.tlsConfig, n.options)
 		if err == nil {
 			scope.Add(http3Server.Close)

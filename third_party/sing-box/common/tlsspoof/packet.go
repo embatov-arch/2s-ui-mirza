@@ -6,8 +6,8 @@ import (
 	"encoding/binary"
 	"net/netip"
 
-	"github.com/sagernet/sing-tun/gtcpip/checksum"
-	"github.com/sagernet/sing-tun/gtcpip/header"
+	"github.com/sagernet/sing-box/common/packet/gtcpip/checksum"
+	"github.com/sagernet/sing-box/common/packet/gtcpip/header"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 

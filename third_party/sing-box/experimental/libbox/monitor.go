@@ -1,8 +1,8 @@
 package libbox
 
 import (
+	"github.com/sagernet/sing-box/common/netmonitor"
 	"github.com/sagernet/sing-box/service/powerreport"
-	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -10,14 +10,14 @@ import (
 )
 
 var (
-	_ tun.DefaultInterfaceMonitor = (*platformDefaultInterfaceMonitor)(nil)
-	_ InterfaceUpdateListener     = (*platformDefaultInterfaceMonitor)(nil)
+	_ netmonitor.DefaultInterfaceMonitor = (*platformDefaultInterfaceMonitor)(nil)
+	_ InterfaceUpdateListener            = (*platformDefaultInterfaceMonitor)(nil)
 )
 
 type platformDefaultInterfaceMonitor struct {
 	*platformInterfaceWrapper
 	logger                      logger.Logger
-	callbacks                   list.List[tun.DefaultInterfaceUpdateCallback]
+	callbacks                   list.List[netmonitor.DefaultInterfaceUpdateCallback]
 	myInterfaces                []string
 	defaultInterfaceInitialized bool
 	lastNetworkPath             string
@@ -45,13 +45,13 @@ func (m *platformDefaultInterfaceMonitor) AndroidVPNEnabled() bool {
 	return false
 }
 
-func (m *platformDefaultInterfaceMonitor) RegisterCallback(callback tun.DefaultInterfaceUpdateCallback) *list.Element[tun.DefaultInterfaceUpdateCallback] {
+func (m *platformDefaultInterfaceMonitor) RegisterCallback(callback netmonitor.DefaultInterfaceUpdateCallback) *list.Element[netmonitor.DefaultInterfaceUpdateCallback] {
 	m.defaultInterfaceAccess.Lock()
 	defer m.defaultInterfaceAccess.Unlock()
 	return m.callbacks.PushBack(callback)
 }
 
-func (m *platformDefaultInterfaceMonitor) UnregisterCallback(element *list.Element[tun.DefaultInterfaceUpdateCallback]) {
+func (m *platformDefaultInterfaceMonitor) UnregisterCallback(element *list.Element[netmonitor.DefaultInterfaceUpdateCallback]) {
 	m.defaultInterfaceAccess.Lock()
 	defer m.defaultInterfaceAccess.Unlock()
 	m.callbacks.Remove(element)

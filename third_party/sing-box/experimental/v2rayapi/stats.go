@@ -2,6 +2,7 @@ package v2rayapi
 
 import (
 	"context"
+	"github.com/sagernet/sing-box/common/flow"
 	"net"
 	"regexp"
 	"runtime"
@@ -12,7 +13,6 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
 	N "github.com/sagernet/sing/common/network"
@@ -119,7 +119,7 @@ func (s *StatsService) RoutedPacketConnection(ctx context.Context, conn N.Packet
 	return bufio.NewInt64CounterPacketConn(conn, readCounter, nil, writeCounter, nil)
 }
 
-func (s *StatsService) RoutedFlow(ctx context.Context, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) tun.FlowTracker {
+func (s *StatsService) RoutedFlow(ctx context.Context, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) flow.FlowTracker {
 	inbound := metadata.Inbound
 	user := metadata.User
 	outbound := matchOutbound.Tag()
@@ -148,14 +148,14 @@ func (s *StatsService) RoutedFlow(ctx context.Context, metadata adapter.InboundC
 	return &statsFlowTracker{uplinkCounter: uplinkCounter, downlinkCounter: downlinkCounter}
 }
 
-var _ tun.FlowTracker = (*statsFlowTracker)(nil)
+var _ flow.FlowTracker = (*statsFlowTracker)(nil)
 
 type statsFlowTracker struct {
 	uplinkCounter   []*atomic.Int64
 	downlinkCounter []*atomic.Int64
 }
 
-func (t *statsFlowTracker) AttachFlow(handle tun.FlowHandle) {
+func (t *statsFlowTracker) AttachFlow(handle flow.FlowHandle) {
 }
 
 func (t *statsFlowTracker) CountForward(n int) {
@@ -173,7 +173,7 @@ func (t *statsFlowTracker) CountReverse(n int) {
 func (t *statsFlowTracker) FlowEstablished() {
 }
 
-func (t *statsFlowTracker) CloseFlow(reason tun.FlowCloseReason) {
+func (t *statsFlowTracker) CloseFlow(reason flow.FlowCloseReason) {
 }
 
 func (s *StatsService) GetStats(ctx context.Context, request *GetStatsRequest) (*GetStatsResponse, error) {

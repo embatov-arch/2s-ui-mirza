@@ -2,6 +2,7 @@ package oomkiller
 
 import (
 	"context"
+	"github.com/sagernet/sing-box/common/flow"
 	"runtime"
 	runtimeDebug "runtime/debug"
 	"runtime/metrics"
@@ -12,7 +13,6 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/byteformats"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/memory"
@@ -357,7 +357,7 @@ func (t *adaptiveTimer) releaseMemory() {
 	if t.cacheFile != nil {
 		t.cacheFile.Flush()
 	}
-	t.pressure.Store(uint32(tun.MemoryPressureCritical))
+	t.pressure.Store(uint32(flow.MemoryPressureCritical))
 	badCleanup()
 	runtimeDebug.FreeOSMemory()
 	t.access.Lock()
@@ -365,14 +365,14 @@ func (t *adaptiveTimer) releaseMemory() {
 	t.access.Unlock()
 }
 
-func (s pressureState) memoryPressure() tun.MemoryPressure {
+func (s pressureState) memoryPressure() flow.MemoryPressure {
 	switch s {
 	case pressureStateArmed:
-		return tun.MemoryPressureWarning
+		return flow.MemoryPressureWarning
 	case pressureStateTriggered:
-		return tun.MemoryPressureCritical
+		return flow.MemoryPressureCritical
 	default:
-		return tun.MemoryPressureNone
+		return flow.MemoryPressureNone
 	}
 }
 

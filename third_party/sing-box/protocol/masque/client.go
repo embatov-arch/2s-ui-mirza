@@ -2,6 +2,7 @@ package masque
 
 import (
 	"context"
+	"github.com/sagernet/sing-box/common/flow"
 	"math"
 	"net"
 	"net/netip"
@@ -15,6 +16,7 @@ import (
 	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/iponly"
+	"github.com/sagernet/sing-box/common/packet/gtcpip/header"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -23,7 +25,6 @@ import (
 	"github.com/sagernet/sing-box/transport/http"
 	"github.com/sagernet/sing-box/transport/masque"
 	"github.com/sagernet/sing-tun"
-	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
@@ -266,11 +267,11 @@ func (c *ClientEndpoint) UpstreamPort() any {
 	return c.device
 }
 
-func (c *ClientEndpoint) AttachReturn(returnPath tun.Return) error {
+func (c *ClientEndpoint) AttachReturn(returnPath flow.Return) error {
 	return c.device.AttachReturn(returnPath)
 }
 
-func (c *ClientEndpoint) DetachReturn(returnPath tun.Return) error {
+func (c *ClientEndpoint) DetachReturn(returnPath flow.Return) error {
 	return c.device.DetachReturn(returnPath)
 }
 

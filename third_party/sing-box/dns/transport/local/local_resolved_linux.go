@@ -3,6 +3,7 @@ package local
 import (
 	"context"
 	"errors"
+	"github.com/sagernet/sing-box/common/netmonitor"
 	"net/netip"
 	"os"
 	"slices"
@@ -17,7 +18,6 @@ import (
 	"github.com/sagernet/sing-box/dns"
 	dnsTransport "github.com/sagernet/sing-box/dns/transport"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -36,10 +36,10 @@ type DBusResolvedResolver struct {
 	logger            logger.ContextLogger
 	networkManager    adapter.NetworkManager
 	interfaceFinder   control.InterfaceFinder
-	interfaceMonitor  tun.DefaultInterfaceMonitor
-	interfaceCallback *list.Element[tun.DefaultInterfaceUpdateCallback]
-	networkMonitor    tun.NetworkUpdateMonitor
-	networkCallback   *list.Element[tun.NetworkUpdateCallback]
+	interfaceMonitor  netmonitor.DefaultInterfaceMonitor
+	interfaceCallback *list.Element[netmonitor.DefaultInterfaceUpdateCallback]
+	networkMonitor    netmonitor.NetworkUpdateMonitor
+	networkCallback   *list.Element[netmonitor.NetworkUpdateCallback]
 	systemBus         *dbus.Conn
 	savedServerSet    atomic.Pointer[resolvedServerSet]
 	updateAccess      sync.Mutex

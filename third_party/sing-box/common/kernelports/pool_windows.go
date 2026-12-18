@@ -2,12 +2,12 @@ package kernelports
 
 import (
 	"encoding/binary"
+	"github.com/sagernet/sing-box/common/flow"
 	"net/netip"
 	"sync"
 	"sync/atomic"
 
-	"github.com/sagernet/sing-tun"
-	"github.com/sagernet/sing-tun/gtcpip/header"
+	"github.com/sagernet/sing-box/common/packet/gtcpip/header"
 	E "github.com/sagernet/sing/common/exceptions"
 
 	"golang.org/x/sys/windows"
@@ -25,8 +25,8 @@ const (
 const sioAcquirePortReservation uint32 = 0x80000000 | 0x18000000 | 100
 
 type Pool struct {
-	tcp atomic.Pointer[[]tun.SelectorRange]
-	udp atomic.Pointer[[]tun.SelectorRange]
+	tcp atomic.Pointer[[]flow.SelectorRange]
+	udp atomic.Pointer[[]flow.SelectorRange]
 
 	access sync.Mutex
 	blocks map[uint8][]windows.Handle
@@ -50,7 +50,7 @@ func New() (*Pool, error) {
 // ports inside it (observed on Windows 11; the documentation does not say).
 // Repeated wildcard requests from one process return distinct,
 // non-contiguous blocks. Closing the socket releases the reservation.
-func (p *Pool) Acquire(protocol uint8) (tun.SelectorRange, error) {
+func (p *Pool) Acquire(protocol uint8) (flow.SelectorRange, error) {
 	socketType, socketProtocol := windows.SOCK_STREAM, windows.IPPROTO_TCP
 	if protocol == uint8(header.UDPProtocolNumber) {
 		socketType, socketProtocol = windows.SOCK_DGRAM, windows.IPPROTO_UDP
@@ -60,11 +60,11 @@ func (p *Pool) Acquire(protocol uint8) (tun.SelectorRange, error) {
 	p.access.Lock()
 	defer p.access.Unlock()
 	if len(p.blocks[protocol]) >= maxBlocks {
-		return tun.SelectorRange{}, ErrExhausted
+		return flow.SelectorRange{}, ErrExhausted
 	}
 	socket, err := windows.Socket(windows.AF_INET, socketType, socketProtocol)
 	if err != nil {
-		return tun.SelectorRange{}, E.Cause(err, "create reservation socket")
+		return flow.SelectorRange{}, E.Cause(err, "create reservation socket")
 	}
 	// INET_PORT_RANGE { USHORT StartPort; USHORT NumberOfPorts; }.
 	// StartPort 0 requests a runtime (wildcard) reservation.
@@ -81,7 +81,7 @@ func (p *Pool) Acquire(protocol uint8) (tun.SelectorRange, error) {
 		&in[0], uint32(len(in)), &out[0], uint32(len(out)), &returned, nil, 0)
 	if err != nil {
 		windows.Closesocket(socket)
-		return tun.SelectorRange{}, E.Cause(err, "acquire port reservation")
+		return flow.SelectorRange{}, E.Cause(err, "acquire port reservation")
 	}
 	// StartPort is returned in network byte order (as documented for
 	// INET_PORT_RANGE); NumberOfPorts is a plain host-order count.
@@ -89,12 +89,12 @@ func (p *Pool) Acquire(protocol uint8) (tun.SelectorRange, error) {
 	reservedCount := binary.LittleEndian.Uint16(out[2:4])
 	if startPort == 0 || reservedCount < blockSize {
 		windows.Closesocket(socket)
-		return tun.SelectorRange{}, E.New("acquire port reservation: stack returned ", reservedCount, " of ", blockSize, " ports")
+		return flow.SelectorRange{}, E.New("acquire port reservation: stack returned ", reservedCount, " of ", blockSize, " ports")
 	}
 	p.blocks[protocol] = append(p.blocks[protocol], socket)
-	block := tun.SelectorRange{Start: startPort, Count: blockSize}
+	block := flow.SelectorRange{Start: startPort, Count: blockSize}
 	ranges := p.ranges(protocol)
-	var updated []tun.SelectorRange
+	var updated []flow.SelectorRange
 	current := ranges.Load()
 	if current != nil {
 		updated = append(updated, *current...)

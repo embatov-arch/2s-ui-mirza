@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"github.com/sagernet/sing-box/common/netmonitor"
 	"net"
 	"net/netip"
 	"runtime"
@@ -16,7 +17,6 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/service/powerreport"
-	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -54,42 +54,60 @@ func (w *platformInterfaceWrapper) UsePlatformInterface() bool {
 	return true
 }
 
-func (w *platformInterfaceWrapper) OpenInterface(options *tun.Options, platformOptions option.TunPlatformOptions) (tun.Tun, error) {
-	if len(options.IncludeUID) > 0 || len(options.ExcludeUID) > 0 {
-		return nil, E.New("platform: unsupported uid options")
+// OpenNativeTunFD supplies the Android VpnService descriptor without tun.New.
+// The returned duplicate is owned by the native engine's host adapter.
+func (w *platformInterfaceWrapper) OpenNativeTunFD(o option.TunInboundOptions) (int, error) {
+	if runtime.GOOS != "android" {
+		return -1, E.New("native TUN FD: Android only")
 	}
-	if len(options.IncludeAndroidUser) > 0 {
-		return nil, E.New("platform: unsupported android_user option")
+	if w.networkManager == nil || w.networkManager.InterfaceMonitor() == nil {
+		return -1, E.New("native TUN FD: missing network monitor")
+	}
+	if len(o.IncludeUID)+len(o.ExcludeUID)+len(o.IncludeUIDRange)+len(o.ExcludeUIDRange)+len(o.IncludeAndroidUser) != 0 {
+		return -1, E.New("native TUN FD: unsupported UID options")
+	}
+	prefix4 := func(p netip.Prefix) bool { return p.Addr().Is4() }
+	prefix6 := func(p netip.Prefix) bool { return p.Addr().Is6() }
+	options := &nativeVPNOptions{
+		Name: o.InterfaceName, MTU: o.MTU, AutoRoute: o.AutoRoute,
+		StrictRoute: o.StrictRoute, DNSMode: o.DNSMode, DNSAddress: o.DNSAddress,
+		Inet4Address:             common.Filter(o.Address, prefix4),
+		Inet6Address:             common.Filter(o.Address, prefix6),
+		Inet4RouteAddress:        common.Filter(o.RouteAddress, prefix4),
+		Inet6RouteAddress:        common.Filter(o.RouteAddress, prefix6),
+		Inet4RouteExcludeAddress: common.Filter(o.RouteExcludeAddress, prefix4),
+		Inet6RouteExcludeAddress: common.Filter(o.RouteExcludeAddress, prefix6),
+		IncludePackage:           o.IncludePackage, ExcludePackage: o.ExcludePackage,
+		InterfaceMonitor: w.networkManager.InterfaceMonitor(),
 	}
 	routeRanges, err := options.BuildAutoRouteRanges(true)
 	if err != nil {
-		return nil, err
+		return -1, err
 	}
-	tunFd, err := w.iif.OpenTun(&tunOptions{options, routeRanges, platformOptions})
+	tunFd, err := w.iif.OpenTun(&tunOptions{options, routeRanges, common.PtrValueOrDefault(o.Platform)})
 	if err != nil {
-		return nil, err
+		return -1, err
 	}
 	options.Name, err = getTunnelName(tunFd)
 	if err != nil {
-		return nil, E.Cause(err, "query tun name")
+		return -1, E.Cause(err, "query native tun name")
 	}
-	options.InterfaceMonitor.RegisterMyInterface(options.Name)
 	dupFd, err := dup(int(tunFd))
 	if err != nil {
-		return nil, E.Cause(err, "dup tun file descriptor")
+		return -1, E.Cause(err, "dup native tun descriptor")
 	}
-	options.FileDescriptor = dupFd
+	options.InterfaceMonitor.RegisterMyInterface(options.Name)
 	w.myTunName = options.Name
 	w.myTunAddress = myTunAddress(options)
 	w.iif.RegisterMyInterface(options.Name)
-	return tun.New(*options)
+	return dupFd, nil
 }
 
 func (w *platformInterfaceWrapper) ProcessPlatformOptions(options option.TunPlatformOptions) error {
 	return nil
 }
 
-func myTunAddress(options *tun.Options) []netip.Addr {
+func myTunAddress(options *nativeVPNOptions) []netip.Addr {
 	addresses := make([]netip.Addr, 0, len(options.Inet4Address)+len(options.Inet6Address))
 	for _, prefix := range options.Inet4Address {
 		addresses = append(addresses, prefix.Addr())
@@ -108,7 +126,7 @@ func (w *platformInterfaceWrapper) UsePlatformDefaultInterfaceMonitor() bool {
 	return true
 }
 
-func (w *platformInterfaceWrapper) CreateDefaultInterfaceMonitor(logger logger.Logger) tun.DefaultInterfaceMonitor {
+func (w *platformInterfaceWrapper) CreateDefaultInterfaceMonitor(logger logger.Logger) netmonitor.DefaultInterfaceMonitor {
 	return &platformDefaultInterfaceMonitor{
 		platformInterfaceWrapper: w,
 		logger:                   logger,
@@ -323,10 +341,6 @@ func (w *bridgeSessionWrapper) SetEgress(interfaceName string) error {
 
 func (w *bridgeSessionWrapper) Close() error {
 	return w.session.Close()
-}
-
-func (w *platformInterfaceWrapper) UsePlatformAutoRedirect() bool {
-	return w.iif.UsePlatformAutoRedirect()
 }
 
 func (w *platformInterfaceWrapper) LookupUser(username string) (*adapter.PlatformUser, error) {

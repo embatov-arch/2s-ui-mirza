@@ -23,8 +23,6 @@ export const InTypes = {
   AnyTls: 'anytls',
   Mieru: 'mieru',
   Tun: 'tun',
-  Redirect: 'redirect',
-  TProxy: 'tproxy',
 }
 
 type InType = typeof InTypes[keyof typeof InTypes]
@@ -249,12 +247,8 @@ export interface Snell extends InboundBasics {
   obfs_mode?: 'none' | 'http' | 'tls'
   mode?: 'default' | 'unshaped' | 'unsafe-raw'
 }
-export interface Redirect extends InboundBasics {}
 // Only tproxy carries these: RedirectInboundOptions is ListenOptions and
 // nothing else.
-export interface TProxy extends InboundBasics, UdpNatFields {
-  network?: "udp" | "tcp"
-}
 
 // Create interfaces dynamically based on InTypes keys
 type InterfaceMap = {
@@ -274,8 +268,6 @@ type InterfaceMap = {
   anytls: AnyTls
   mieru: Mieru
   tun: Tun
-  redirect: Redirect
-  tproxy: TProxy
 }
 
 // Create union type from InterfaceMap
@@ -301,8 +293,6 @@ const defaultValues: Record<InType, Inbound> = {
   anytls: <AnyTls>{ type: InTypes.AnyTls, tls_id: 0 },
   mieru: <Mieru>{ type: InTypes.Mieru, transport: "TCP" },
   tun: <Tun>{ type: InTypes.Tun, mtu: 9000, stack: 'system', udp_timeout: '5m', auto_route: false },
-  redirect: <Redirect>{ type: InTypes.Redirect },
-  tproxy: <TProxy>{ type: InTypes.TProxy },
 }
 
 // Secrets sing-box requires on the inbound itself (as opposed to per-client

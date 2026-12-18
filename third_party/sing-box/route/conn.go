@@ -21,7 +21,6 @@ import (
 	"github.com/sagernet/sing-box/common/tlsspoof"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
-	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
@@ -584,7 +583,4 @@ func (c *trackedPacketConn) WriterReplaceable() bool {
 	return true
 }
 
-var (
-	_ tun.SpliceSocket = (*trackedConn)(nil)
-	_ tun.SpliceSocket = (*trackedPacketConn)(nil)
-)
+var ()

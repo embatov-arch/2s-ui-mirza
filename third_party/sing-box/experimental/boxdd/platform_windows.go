@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"github.com/sagernet/sing-box/common/netmonitor"
 	"io"
 	"net/netip"
 	"os"
@@ -18,7 +19,6 @@ import (
 	"github.com/sagernet/sing-box/common/settings"
 	"github.com/sagernet/sing-box/daemon"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing-tun"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -69,10 +69,6 @@ func (p *windowsPlatformInterface) UsePlatformInterface() bool {
 	return false
 }
 
-func (p *windowsPlatformInterface) OpenInterface(options *tun.Options, platformOptions option.TunPlatformOptions) (tun.Tun, error) {
-	return nil, os.ErrInvalid
-}
-
 func (p *windowsPlatformInterface) ProcessPlatformOptions(options option.TunPlatformOptions) error {
 	if options.HTTPProxy == nil || !options.HTTPProxy.Enabled {
 		return nil
@@ -108,7 +104,7 @@ func (p *windowsPlatformInterface) UsePlatformDefaultInterfaceMonitor() bool {
 	return false
 }
 
-func (p *windowsPlatformInterface) CreateDefaultInterfaceMonitor(logger logger.Logger) tun.DefaultInterfaceMonitor {
+func (p *windowsPlatformInterface) CreateDefaultInterfaceMonitor(logger logger.Logger) netmonitor.DefaultInterfaceMonitor {
 	return nil
 }
 
@@ -238,14 +234,6 @@ func (p *windowsPlatformInterface) UsePlatformBridge() bool {
 }
 
 func (p *windowsPlatformInterface) CreateBridge(options adapter.BridgeOptions) (adapter.BridgeSession, error) {
-	return nil, os.ErrInvalid
-}
-
-func (p *windowsPlatformInterface) UsePlatformAutoRedirect() bool {
-	return false
-}
-
-func (p *windowsPlatformInterface) CreateAutoRedirect(options adapter.AutoRedirectOptions) (adapter.AutoRedirectSession, error) {
 	return nil, os.ErrInvalid
 }
 

@@ -2,11 +2,11 @@ package adapter
 
 import (
 	"context"
+	"github.com/sagernet/sing-box/common/flow"
 	"net"
 	"net/netip"
 	"time"
 
-	"github.com/sagernet/sing-tun"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/x/list"
@@ -45,13 +45,13 @@ type PreMatchResult struct {
 	Outbound    Outbound
 	Destination netip.AddrPort
 	UDPTimeout  time.Duration
-	NewTracker  func() tun.FlowTracker
+	NewTracker  func() flow.FlowTracker
 }
 
-func JudgeFlow(router Router, metadata InboundContext, network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+func JudgeFlow(router Router, metadata InboundContext, network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) flow.FlowVerdict {
 	networkName := flowNetworkName(network)
 	if networkName == "" {
-		return tun.FlowVerdict{Action: tun.ActionAccept}
+		return flow.FlowVerdict{Action: flow.ActionAccept}
 	}
 	metadata.Network = networkName
 	metadata.Source = M.SocksaddrFromNetIP(source)
@@ -63,11 +63,11 @@ func JudgeFlow(router Router, metadata InboundContext, network uint8, source net
 	result := router.PreMatch(metadata, firstPacket)
 	switch result.Action {
 	case PreMatchFlow:
-		port, isPort := result.Outbound.(tun.Port)
+		port, isPort := result.Outbound.(flow.Port)
 		if !isPort {
-			return tun.FlowVerdict{Action: tun.ActionAccept}
+			return flow.FlowVerdict{Action: flow.ActionAccept}
 		}
-		verdict := tun.FlowVerdict{Action: tun.ActionFlow, Port: port, UDPTimeout: result.UDPTimeout, NewTracker: result.NewTracker}
+		verdict := flow.FlowVerdict{Action: flow.ActionFlow, Port: port, UDPTimeout: result.UDPTimeout, NewTracker: result.NewTracker}
 		if result.Destination.IsValid() {
 			destinationPort := result.Destination.Port()
 			if networkName == N.NetworkICMP {
@@ -77,26 +77,26 @@ func JudgeFlow(router Router, metadata InboundContext, network uint8, source net
 		}
 		return verdict
 	case PreMatchReject:
-		return tun.FlowVerdict{Action: tun.ActionReject}
+		return flow.FlowVerdict{Action: flow.ActionReject}
 	case PreMatchDrop:
-		return tun.FlowVerdict{Action: tun.ActionDrop}
+		return flow.FlowVerdict{Action: flow.ActionDrop}
 	case PreMatchBypass:
-		port, isPort := result.Outbound.(tun.Port)
+		port, isPort := result.Outbound.(flow.Port)
 		if !isPort {
-			return tun.FlowVerdict{Action: tun.ActionBypass}
+			return flow.FlowVerdict{Action: flow.ActionBypass}
 		}
-		return tun.FlowVerdict{Action: tun.ActionBypass, Port: port, UDPTimeout: result.UDPTimeout, NewTracker: result.NewTracker}
+		return flow.FlowVerdict{Action: flow.ActionBypass, Port: port, UDPTimeout: result.UDPTimeout, NewTracker: result.NewTracker}
 	case PreMatchHijackDNS:
-		return tun.FlowVerdict{Action: tun.ActionHijackDNS}
+		return flow.FlowVerdict{Action: flow.ActionHijackDNS}
 	default:
-		return tun.FlowVerdict{Action: tun.ActionAccept}
+		return flow.FlowVerdict{Action: flow.ActionAccept}
 	}
 }
 
 type ConnectionTracker interface {
 	RoutedConnection(ctx context.Context, conn net.Conn, metadata InboundContext, matchedRule Rule, matchOutbound Outbound) net.Conn
 	RoutedPacketConnection(ctx context.Context, conn N.PacketConn, metadata InboundContext, matchedRule Rule, matchOutbound Outbound) N.PacketConn
-	RoutedFlow(ctx context.Context, metadata InboundContext, matchedRule Rule, matchOutbound Outbound) tun.FlowTracker
+	RoutedFlow(ctx context.Context, metadata InboundContext, matchedRule Rule, matchOutbound Outbound) flow.FlowTracker
 }
 
 // Deprecated: Use ConnectionRouterEx instead.

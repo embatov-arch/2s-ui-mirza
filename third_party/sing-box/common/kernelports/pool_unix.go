@@ -4,12 +4,12 @@ package kernelports
 
 import (
 	"errors"
+	"github.com/sagernet/sing-box/common/flow"
 	"net/netip"
 	"sync/atomic"
 	"syscall"
 
-	"github.com/sagernet/sing-tun"
-	"github.com/sagernet/sing-tun/gtcpip/header"
+	"github.com/sagernet/sing-box/common/packet/gtcpip/header"
 
 	"golang.org/x/sys/unix"
 )
@@ -17,33 +17,33 @@ import (
 const lowestSelector = 1024
 
 type Pool struct {
-	tcp atomic.Pointer[[]tun.SelectorRange]
-	udp atomic.Pointer[[]tun.SelectorRange]
+	tcp atomic.Pointer[[]flow.SelectorRange]
+	udp atomic.Pointer[[]flow.SelectorRange]
 }
 
 func New() (*Pool, error) {
 	first, last := ephemeralRange()
-	below := tun.SelectorRange{Start: lowestSelector}
+	below := flow.SelectorRange{Start: lowestSelector}
 	if first > lowestSelector {
 		below.Count = first - lowestSelector
 	}
-	above := tun.SelectorRange{Start: last + 1, Count: 65535 - last}
+	above := flow.SelectorRange{Start: last + 1, Count: 65535 - last}
 	selected := below
 	if above.Count > below.Count {
 		selected = above
 	}
 	if selected.Count == 0 {
-		selected = tun.SelectorRange{Start: 49152, Count: 65535 - 49152 + 1}
+		selected = flow.SelectorRange{Start: 49152, Count: 65535 - 49152 + 1}
 	}
-	ranges := []tun.SelectorRange{selected}
+	ranges := []flow.SelectorRange{selected}
 	pool := &Pool{}
 	pool.tcp.Store(&ranges)
 	pool.udp.Store(&ranges)
 	return pool, nil
 }
 
-func (p *Pool) Acquire(protocol uint8) (tun.SelectorRange, error) {
-	return tun.SelectorRange{}, ErrExhausted
+func (p *Pool) Acquire(protocol uint8) (flow.SelectorRange, error) {
+	return flow.SelectorRange{}, ErrExhausted
 }
 
 func (p *Pool) ReserveSelector(protocol uint8, address netip.AddrPort) bool {

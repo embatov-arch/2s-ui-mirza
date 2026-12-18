@@ -2,12 +2,12 @@ package settings
 
 import (
 	"context"
+	"github.com/sagernet/sing-box/common/netmonitor"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
@@ -18,9 +18,9 @@ import (
 
 type DarwinSystemProxy struct {
 	ctx           context.Context
-	monitor       tun.DefaultInterfaceMonitor
+	monitor       netmonitor.DefaultInterfaceMonitor
 	interfaceName string
-	element       *list.Element[tun.DefaultInterfaceUpdateCallback]
+	element       *list.Element[netmonitor.DefaultInterfaceUpdateCallback]
 	serverAddr    M.Socksaddr
 	supportSOCKS  bool
 	access        sync.Mutex

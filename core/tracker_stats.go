@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"github.com/sagernet/sing-box/common/flow"
 	"net"
 	"strings"
 	"sync"
@@ -10,7 +11,6 @@ import (
 	"github.com/shenaba/2s-ui/database/model"
 
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/atomic"
 	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
@@ -386,6 +386,6 @@ func (c *StatsTracker) SampleUsers(now time.Time, minWindow time.Duration) (move
 
 // RoutedFlow is sing-box 1.14's hook for tracking a TUN flow. Counters here are
 // per inbound/outbound tag, which a flow does not add to; see ConnTracker.
-func (c *StatsTracker) RoutedFlow(ctx context.Context, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) tun.FlowTracker {
+func (c *StatsTracker) RoutedFlow(ctx context.Context, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) flow.FlowTracker {
 	return nil
 }

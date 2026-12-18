@@ -2,6 +2,7 @@ package local
 
 import (
 	"context"
+	"github.com/sagernet/sing-box/common/netmonitor"
 	"net/netip"
 	"strconv"
 	"sync"
@@ -14,7 +15,6 @@ import (
 	"github.com/sagernet/sing-box/dns/transport/mdns"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -43,7 +43,7 @@ type Transport struct {
 	preferredResolver *PreferredDomainResolver
 	dialer            N.Dialer
 	preferGo          bool
-	interfaceMonitor  tun.DefaultInterfaceMonitor
+	interfaceMonitor  netmonitor.DefaultInterfaceMonitor
 	resolved          ResolvedResolver
 	mdnsTransport     adapter.DNSTransport
 	mdnsScope         *adapter.Scope
