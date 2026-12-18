@@ -318,54 +318,13 @@ func (p *mirzaPacketConn) WriteTo(data []byte, addr net.Addr) (int, error) {
 		return 0, errors.New("invalid UDP address")
 	}
 	if p.s.owner.hysteria2 {return p.writeHY2(ctx,data,dst)}
-	var first, empty bytes.Buffer
+	var first bytes.Buffer
 	if e := addressSerializer.WriteAddrPort(&first, dst); e != nil {
 		return 0, e
 	}
-	if e := addressSerializer.WriteAddrPort(&empty, M.Socksaddr{}); e != nil {
-		return 0, e
-	}
-	max := p.s.conn.MaxDatagramSize()
-	chunk := max - 10 - first.Len()
-	if v := max - 10 - empty.Len(); v < chunk {
-		chunk = v
-	}
-	if chunk <= 0 {
-		return 0, errors.New("QUIC peer/path has no DATAGRAM capacity")
-	}
-	total := (len(data) + chunk - 1) / chunk
-	if total == 0 {
-		total = 1
-	}
-	if total > 255 {
-		return 0, errors.New("TUIC fragment count exceeds wire limit")
-	}
 	p.seq++
-	seq := p.seq
-	off := 0
-	for i := 0; i < total; i++ {
-		n := len(data) - off
-		if n > chunk {
-			n = chunk
-		}
-		ab := first.Bytes()
-		if i > 0 {
-			ab = empty.Bytes()
-		}
-		b := make([]byte, 10+len(ab)+n)
-		b[0] = 5
-		b[1] = 2
-		binary.BigEndian.PutUint16(b[2:4], uint16(p.id))
-		binary.BigEndian.PutUint16(b[4:6], seq)
-		b[6] = byte(total)
-		b[7] = byte(i)
-		binary.BigEndian.PutUint16(b[8:10], uint16(n))
-		copy(b[10:], ab)
-		copy(b[10+len(ab):], data[off:off+n])
-		if e := p.s.conn.SendDatagram(ctx, b); e != nil {
-			return 0, mirzaOperationError(ctx, e)
-		}
-		off += n
+	if err := p.s.conn.SendTUICDatagram(ctx, uint16(p.id), p.seq, first.Bytes(), data); err != nil {
+		return 0, mirzaOperationError(ctx, err)
 	}
 	return len(data), nil
 }

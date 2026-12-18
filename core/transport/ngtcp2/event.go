@@ -443,3 +443,26 @@ func (c *EventConn) AuthenticateHysteria2(ctx context.Context,password string,tx
         if err:=c.waitLocked(ctx);err!=nil{return false,err}
     }
 }
+
+// SendTUICDatagram queues one complete TUIC v5 packet with a serialized destination.
+func (c *EventConn) SendTUICDatagram(ctx context.Context, sid, seq uint16, addr, data []byte) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for {
+		if err := c.stateLocked(ctx); err != nil {
+			return err
+		}
+		switch C.mq_tuic_send(c.raw.engine, C.uint16_t(sid), C.uint16_t(seq), ptr(addr), C.size_t(len(addr)), ptr(data), C.size_t(len(data))) {
+		case 1:
+			c.signalLocked()
+			return nil
+		case 0:
+			c.signalLocked()
+		default:
+			return errors.New("TUIC DATAGRAM cannot be framed for current path")
+		}
+		if err := c.waitLocked(ctx); err != nil {
+			return err
+		}
+	}
+}

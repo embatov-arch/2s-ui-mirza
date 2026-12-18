@@ -511,6 +511,48 @@ int mq_send_datagram(mq_engine *p,const uint8_t *data,size_t len){
     mq_datagram *d=dgram_new(p);if(!d)return 0;
     memcpy(d->data,data,len);d->len=len;dgram_push(&p->tx_dhead,&p->tx_dtail,d);return 1;
 }
+int mq_tuic_send(mq_engine *p, uint16_t sid, uint16_t seq, const uint8_t *addr, size_t alen, const uint8_t *data, size_t len) {
+    if (!p || !addr || !alen || alen > 259 || (!data && len) || len > UINT16_MAX)
+        return -1;
+    size_t max = mq_max_datagram(p);
+    if (max <= 10 + alen || max > MQ_PACKET) return -1;
+
+    // TUIC v5 carries the destination only on fragment zero.
+    size_t first = max - 10 - alen, rest = max - 11;
+    size_t count = 1 + (len > first ? (len - first + rest - 1) / rest : 0);
+    if (count > UINT8_MAX) return -1;
+
+    mq_datagram *head = NULL, *tail = NULL;
+    size_t off = 0;
+    for (size_t i = 0; i < count; ++i) {
+        mq_datagram *d = dgram_new(p);
+        if (!d) {
+            // A retry must never append a second copy of a partial packet.
+            while ((d = dgram_pop(&head, &tail))) dgram_recycle(p, d);
+            return 0;
+        }
+        size_t cap = i ? rest : first;
+        size_t n = len - off < cap ? len - off : cap;
+        uint8_t *b = d->data;
+        b[0] = 5; b[1] = 2;
+        b[2] = sid >> 8; b[3] = sid;
+        b[4] = seq >> 8; b[5] = seq;
+        b[6] = count; b[7] = i;
+        b[8] = n >> 8; b[9] = n;
+        if (i) b[10] = 0xff;
+        else memcpy(b + 10, addr, alen);
+        size_t header = max - cap;
+        if (n) memcpy(b + header, data + off, n);
+        d->len = header + n;
+        off += n;
+        dgram_push(&head, &tail, d);
+    }
+    if (p->tx_dtail) p->tx_dtail->next = head;
+    else p->tx_dhead = head;
+    p->tx_dtail = tail;
+    return 1;
+}
+
 /* Construct the protocol header directly in the existing native slab.
  * Admission is atomic for all fragments of an original datagram. On
  * resource pressure roll back and let the existing EventConn wait.
