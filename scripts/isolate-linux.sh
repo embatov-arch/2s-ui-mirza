@@ -32,7 +32,7 @@ done
 
 llvm-nm --format=posix \
     --extern-only --defined-only "${OBJECTS[@]}" |
-    awk '$1 ~ /^(mq_|xqc_)/ {print $1}' |
+    awk '$1 ~ /^(mq_|xqc_|hy2_|tuic_)/ {print $1}' |
     LC_ALL=C sort -u > "$D/exports.txt"
 
 test -s "$D/exports.txt"
