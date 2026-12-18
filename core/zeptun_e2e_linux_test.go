@@ -40,6 +40,9 @@ func TestZeptunNetworkServer(t *testing.T){
  }
  b,e:=json.Marshal(config);if e!=nil{t.Fatal(e)}
  c:=NewCore();if e=c.Start(b);e!=nil{t.Fatal(e)};defer c.Stop()
+ inbound,ok:=c.GetInstance().Inbound().Get("hy-server");if !ok{t.Fatal("missing Hysteria2 inbound")}
+ native,ok:=inbound.(interface{NativeServerActive()bool});if !ok||!native.NativeServerActive(){t.Fatalf("native Hysteria2 listener inactive: %T",inbound)}
+ fmt.Fprintln(os.Stderr,"NATIVE_HY2_ACTIVE=1")
  if e=os.WriteFile(filepath.Join(dir,"ready"),[]byte("ready"),0600);e!=nil{t.Fatal(e)}
  // The driver ends the isolated server after the client exits.
  time.Sleep(90*time.Second)

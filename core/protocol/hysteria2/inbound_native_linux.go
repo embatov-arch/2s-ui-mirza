@@ -269,3 +269,6 @@ func(h *Inbound) visitLocked(s *nativeSession,now time.Time)(bool,error){
  }
  return dirty,nil
 }
+
+// NativeServerActive reports the actual initialized native listener.
+func(h *Inbound) NativeServerActive()bool{h.mu.Lock();defer h.mu.Unlock();return h.native!=nil&&!h.stopping}

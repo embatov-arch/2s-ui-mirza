@@ -32,7 +32,7 @@ for i in $(seq 1 100);do
  sleep .1
 done
 if [ ! -f "$D/ready" ];then cat "$D/server.log";exit 1;fi
-if ! grep -Fq "native Hysteria2 inbound enabled (ngtcp2/nghttp3)" "$D/server.log";then cat "$D/server.log";echo "Native Hysteria2 server not registered" >&2;exit 1;fi
+if ! grep -Fq "NATIVE_HY2_ACTIVE=1" "$D/server.log";then cat "$D/server.log";echo "Native Hysteria2 server not registered" >&2;exit 1;fi
 if ! ip netns exec "$A" env MIRZA_UDP_TRACE=1 MIRZA_ZEPTUN_ROLE=client MIRZA_ZEPTUN_TEST_DIR="$D" "$BIN" -test.run '^TestZeptunNetworkClient$/^hy2$' -test.v -test.timeout=60s;then
  cat "$D/server.log";exit 1
 fi
