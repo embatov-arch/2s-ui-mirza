@@ -1,4 +1,4 @@
-name: Zeptun standalone Linux AVX2
+name: Zeptun TCP UDP R1
 on:
   push:
     branches: [integrate/zeptun-alpha17-native]
@@ -20,14 +20,136 @@ jobs:
         with:
           version: '0.17.1'
       - run: |
+          cat > "$RUNNER_TEMP/r1.patch" <<'PATCH'
+          --- a/src/stack/tcp.zig
+          +++ b/src/stack/tcp.zig
+          @@ -791,10 +791,24 @@
+                       w.transmitParts(hdr[0 .. ip_hlen + tcp_hlen], vh, parts);
+                   }
+           
+          -        fn gather(c: *const Conn, seq: u32, len: u32, parts: *[max_parts]device.PayloadRef) struct { n: usize, len: u32 } {
+          +        // Valid only during a single output() call, never across ACKs.
+          +        const TxCursor = struct {
+          +            next_seq: u32 = 0,
+          +            node: ?*pool.Buffer = null,
+          +            offset: u32 = 0,
+          +        };
+          +
+          +        fn gather(c: *const Conn, seq: u32, len: u32, cursor: ?*TxCursor, parts: *[max_parts]device.PayloadRef) struct { n: usize, len: u32 } {
+                       var rel: u32 = seq -% c.snd_una;
+                       var b = c.tx.head;
+                       var start: u32 = c.tx_head_off;
+          +            if (cursor) |it| {
+          +                if (it.node != null and it.next_seq == seq) {
+          +                    b = it.node;
+          +                    start = it.offset;
+          +                    rel = 0;
+          +                }
+          +            }
+                       while (b) |buf| {
+                           const avail = buf.len - start;
+                           if (rel < avail) break;
+          @@ -811,6 +825,15 @@
+                           parts[n] = .{ .buf = buf, .off = buf.off + pos, .len = take };
+                           n += 1;
+                           remaining -= take;
+          +                if (remaining == 0) {
+          +                    if (cursor) |it| {
+          +                        const end_off = pos + take;
+          +                        it.next_seq = seq +% len;
+          +                        it.node = if (end_off == buf.len) buf.next else buf;
+          +                        it.offset = if (end_off == buf.len) 0 else end_off;
+          +                    }
+          +                    break;
+          +                }
+                           b = buf.next;
+                           pos = 0;
+                       }
+          @@ -851,7 +874,7 @@
+                               for (c.sacks[0..c.sack_count]) |blk| {
+                                   if (seqGt(blk.left, c.snd_una) and seqLt(blk.left, c.snd_una +% len)) len = blk.left -% c.snd_una;
+                               }
+          -                    const g = gather(c, c.snd_una, len, &parts);
+          +                    const g = gather(c, c.snd_una, len, null, &parts);
+                               if (g.len > 0) {
+                                   var flags: u8 = ACK;
+                                   if (c.fin_sent and g.len == c.tx_bytes and seqLe(c.snd_max, c.snd_una +% g.len +% 1)) flags |= FIN;
+          @@ -864,6 +887,8 @@
+                           }
+                           c.rtt_timing = false;
+                       }
+          +            var cursor: TxCursor = .{};
+          +            const segment_limit = if (gso_ok) gsoLimit(c) else c.mss;
+                       var budget: u32 = if (gso_ok) 32 else 256;
+                       while (budget > 0) : (budget -= 1) {
+                           const data_off = c.dataOffset();
+          @@ -879,9 +904,9 @@
+                                   break;
+                               }
+                               var len = @min(unsent, can_send);
+          -                    len = @min(len, if (gso_ok) gsoLimit(c) else c.mss);
+          +                    len = @min(len, segment_limit);
+                               if (len < c.mss and unsent > len and fl > 0) break;
+          -                    const g = gather(c, c.snd_nxt, len, &parts);
+          +                    const g = gather(c, c.snd_nxt, len, &cursor, &parts);
+                               if (g.len == 0) break;
+                               var flags: u8 = ACK;
+                               const last = g.len == unsent;
+          @@ -1225,7 +1250,7 @@
+                   fn ccOnAck(t: *Self, w: *W, c: *Conn, acked: u32) void {
+                       if (acked == 0) return;
+                       t.setSndCap(c, @min(c.cwnd, c.snd_wnd) *| 2);
+          -            const cap = t.tx_buffer * 2 + 64 * @as(u32, c.mss);
+          +            const cap = t.tx_buffer *| 2 +| 64 * @as(u32, c.mss);
+                       if (c.cwnd < c.ssthresh) {
+                           c.cwnd = @min(c.cwnd +| acked, @min(c.ssthresh +| c.mss, cap));
+                           return;
+          --- a/src/stack/udp.zig
+          +++ b/src/stack/udp.zig
+          @@ -227,7 +227,16 @@
+                           var pos: u32 = 0;
+                           while (pos < b.len) {
+                               const n = @min(@as(u32, seg), b.len - pos);
+          -                    const nb = w.pool.get() orelse break;
+          +                    // The last segment owns the original buffer. emit consumes it.
+          +                    if (pos + n == b.len) {
+          +                        b.trimFront(pos);
+          +                        emit(w, s, src, b, 0);
+          +                        return;
+          +                    }
+          +                    const nb = w.pool.get() orelse {
+          +                        w.counters.add(.udp_dropped, (b.len - pos + seg - 1) / seg);
+          +                        break;
+          +                    };
+                               @memcpy(nb.ptr[nb.headroom()..][0..n], b.ptr[b.off + pos ..][0..n]);
+                               nb.len = n;
+                               emit(w, s, src, nb, 0);
+          --- a/src/device/linux.zig
+          +++ b/src/device/linux.zig
+          @@ -681,7 +681,7 @@
+                               total += p.len;
+                           }
+                           const r = sys.writev(q.fd, iov[0 .. parts.len + 1]);
+          -                if (r < 0) w.counters.inc(.tx_dropped) else {
+          +                if (r < 0 or @as(usize, @intCast(r)) != total) w.counters.inc(.tx_dropped) else {
+                               w.counters.inc(.tx_packets);
+                               w.counters.add(.tx_bytes, total - q.vnet_len);
+                           }
+          PATCH
+          git apply --check "$RUNNER_TEMP/r1.patch"
+          git apply "$RUNNER_TEMP/r1.patch"
+          zig build test --summary all
+          zig build test-ffi
           zig build -Dtarget=x86_64-linux-gnu -Dcpu=x86_64_v3 -Doptimize=fast
           zig-out/bin/zeptun version
           cd zig-out/bin
           sha256sum zeptun > SHA256SUMS
+          cp "$RUNNER_TEMP/r1.patch" .
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: zeptun-ec93fcc-v3
+          name: zeptun-ec93fcc-v3-r1
           path: |
             zig-out/bin/zeptun
             zig-out/bin/SHA256SUMS
+            zig-out/bin/r1.patch
           if-no-files-found: error
