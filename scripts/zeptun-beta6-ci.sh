@@ -53,8 +53,8 @@ echo 'PATCH AND C HEADER CHECKS OK'
 cd "$z"
 zig=$(command -v zig)
 test "$("$zig" version)" = 0.17.1
-"$zig" build test-ffi -j2 -Doptimize=fast
-"$zig" build -j2 -Doptimize=fast
+"$zig" build test-ffi -j2 -Doptimize=fast -Dtarget=x86_64-linux-gnu -Dcpu=x86_64_v3
+"$zig" build -j2 -Doptimize=fast -Dtarget=x86_64-linux-gnu -Dcpu=x86_64_v3
 cp zig-out/lib/libzeptun.a "$g/"
 cd "$s"
 cat > "$g/link_linux.go" <<'GO'
