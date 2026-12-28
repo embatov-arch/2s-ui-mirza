@@ -174,3 +174,27 @@ jobs:
       - name: Actual TUN TCP/UDP through Direct and native Hysteria2
         run: |
           sudo -n env LD_LIBRARY_PATH="$RUNNER_TEMP/zeptun/zig-out/lib" bash scripts/test-zeptun-e2e.sh "$RUNNER_TEMP/zeptun-e2e"
+
+  beta6-zeptun:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: '0.17.1'
+      - name: Build beta.6 with static Zeptun and test router
+        run: bash scripts/zeptun-beta6-ci.sh
+      - name: TCP and UDP through isolated TUN
+        run: sudo -n bash scripts/zeptun-beta6-test.sh "$RUNNER_TEMP/beta6"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sing-box-zeptun-beta6-linux-amd64
+          path: ${{ runner.temp }}/beta6/sing-box-zeptun
+          if-no-files-found: error
