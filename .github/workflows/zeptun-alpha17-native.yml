@@ -1,41 +1,33 @@
-name: Sing-box Beta6 Zeptun
+name: Zeptun standalone Linux AVX2
 on:
   push:
     branches: [integrate/zeptun-alpha17-native]
-    paths:
-      - 'core/transport/zeptun/**'
-      - 'third_party/zeptun/**'
-      - 'scripts/zeptun-beta6-*.sh'
+    paths: ['.github/workflows/zeptun-alpha17-native.yml']
   workflow_dispatch:
-
 permissions:
   contents: read
-
-concurrency:
-  group: zeptun-beta6
-  cancel-in-progress: true
-
 jobs:
-  beta6-zeptun:
+  zeptun:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          repository: Noisemux/zeptun
+          ref: ec93fcce9b5554bfc420f04fb22b5ed57cc1a41c
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version: '1.27.4'
-          cache: false
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
         with:
           version: '0.17.1'
-      - name: Build beta.6 with static Zeptun and test router
-        run: bash scripts/zeptun-beta6-ci.sh
-      - name: TCP and UDP through isolated TUN
-        run: sudo -n bash scripts/zeptun-beta6-test.sh "$RUNNER_TEMP/beta6"
+      - run: |
+          zig build -Dtarget=x86_64-linux-gnu -Dcpu=x86_64_v3 -Doptimize=fast
+          zig-out/bin/zeptun version
+          cd zig-out/bin
+          sha256sum zeptun > SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: sing-box-zeptun-beta6-linux-amd64
-          path: ${{ runner.temp }}/beta6/sing-box-zeptun
+          name: zeptun-ec93fcc-v3
+          path: |
+            zig-out/bin/zeptun
+            zig-out/bin/SHA256SUMS
           if-no-files-found: error
