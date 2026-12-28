@@ -1,0 +1,526 @@
+--- /dev/null
++++ b/src/router_port.zig
+@@ -0,0 +1,110 @@
++const batch = @import("flow_batch.zig");
++const Flow = @import("flow/verdict.zig").Flow;
++const Key = @import("packet/parse.zig").FlowKey;
++const addr = @import("addr.zig");
++
++pub const Callbacks = extern struct {
++    ctx: ?*anyopaque,
++    open: ?*const fn (?*anyopaque, u16, u64, *const Flow, [*]const u8, usize) callconv(.c) u32,
++    send: ?*const fn (?*anyopaque, u16, [*]const batch.Item, usize) callconv(.c) usize,
++    poll: ?*const fn (?*anyopaque, u16, [*]Event, usize) callconv(.c) usize,
++    fill: ?*const fn (?*anyopaque, u16, [*]Slot, usize) callconv(.c) void,
++    end: ?*const fn (?*anyopaque, u16, u64, u64, u64) callconv(.c) void,
++};
++
++pub const Slot = extern struct { id: u64, data: [*]u8, cap: u32, len: i32 = -1, segment: u16 = 0 };
++pub const Event = extern struct { id: u64, flags: u32, reserved: u32 = 0 };
++pub const Stats = struct { id: u64 = 0, up: u64 = 0, down: u64 = 0 };
++pub const Port = struct {
++    cb: Callbacks,
++    worker: u16,
++    seq: u32 = 0,
++    udp: batch.Queue = .{},
++
++    pub fn start(p: *Port, st: *Stats, idx: u32, key: Key, first: []const u8) u32 {
++        if (p.seq == 0xffffffff or idx >= 0x80000000) return 2;
++        p.seq += 1;
++        const id = (@as(u64,p.seq) << 32) | (@as(u64,@intFromBool(key.proto == 17)) << 31) | idx;
++        const f: Flow = .{ .protocol = key.proto, .family = if (key.v6 != 0) 6 else 4,
++            .source = key.src, .destination = key.dst, .source_port = key.src_port, .destination_port = key.dst_port };
++        const v = p.cb.open.?(p.cb.ctx, p.worker, id, &f, first.ptr, first.len);
++        if (v == 0) st.id = id;
++        return v;
++    }
++
++    pub fn finish(p: *Port, st: *Stats) void {
++        if (st.id != 0) p.cb.end.?(p.cb.ctx,p.worker,st.id,st.up,st.down);
++        st.id = 0;
++    }
++
++    pub fn send(p: *Port, items: []const batch.Item) usize {
++        const n = p.cb.send.?(p.cb.ctx,p.worker,items.ptr,items.len);
++        return if (n <= items.len) n else 0;
++    }
++
++    pub fn flush(p: *Port, w: anytype) void {
++        const q = &p.udp;
++        if (q.count == 0) return;
++        const n = p.send(q.items[0..q.count]);
++        for (q.items[0..n]) |it| {
++            const s = w.udp.sessions.value(@intCast(it.id & 0x7fffffff));
++            if (s.external.id == it.id) s.external.up +%= it.len;
++        }
++        // UDP is best-effort. Do not retain a shared buffer after this turn.
++        if (n < q.count) w.counters.add(.udp_dropped, @intCast(q.count - n));
++        q.discard(&w.pool) catch unreachable;
++    }
++
++    pub fn pump(p: *Port, w: anytype) void {
++        p.flush(w);
++        var events: [64]Event = undefined;
++        const count = p.cb.poll.?(p.cb.ctx,p.worker,&events,events.len);
++        if (count > events.len) return;
++        var slots: [64]Slot = undefined;
++        var buffers: [64]*@import("packet/pool.zig").Buffer = undefined;
++        var ids: [64]u64 = undefined;
++        var used: usize = 0;
++        for (events[0..count]) |ev| {
++            if (ev.id == 0) continue;
++            const idx: u32 = @intCast(ev.id & 0x7fffffff);
++            if (ev.id & 0x80000000 == 0) {
++                if (@TypeOf(w.*).has_userspace_tcp) w.tcp.externalEvent(w,p,ev,idx);
++                continue;
++            }
++            const table = &w.udp.sessions;
++            if (idx >= table.fresh or !table.entry(idx).live) continue;
++            const s = table.value(idx);
++            if (s.external.id != ev.id or s.closing) continue;
++            if (ev.flags & 12 != 0) {
++                w.udp.close(w,s);
++                continue;
++            }
++            if (ev.flags & 1 == 0) continue;
++            const b = w.pool.get() orelse continue;
++            slots[used] = .{ .id=ev.id, .data=b.tail().ptr, .cap=@min(b.tailroom(),65507) };
++            buffers[used] = b;
++            ids[used] = ev.id;
++            used += 1;
++        }
++        if (used != 0) p.cb.fill.?(p.cb.ctx,p.worker,&slots,used);
++        for (slots[0..used],0..) |slot,i| {
++            const b = buffers[i];
++            const table = &w.udp.sessions;
++            const idx: u32 = @intCast(ids[i] & 0x7fffffff);
++            const n = slot.len;
++            const seg = slot.segment;
++            if (!table.entry(idx).live or table.value(idx).external.id != ids[i] or slot.id != ids[i] or
++                n < 0 or n > @min(b.tailroom(),65507) or seg > n or (seg != 0 and n > 64 * @as(u32,seg))) {
++                w.pool.put(b);
++                continue;
++            }
++            const s = table.value(idx);
++            b.len = @intCast(n);
++            const k = table.entry(idx).key;
++            const peer: addr.Endpoint = .{ .addr = addr.Address.fromSlice(k.dst[0..if (k.v6 == 0) @as(usize,4) else 16]), .port = k.dst_port };
++            s.external.down +%= b.len;
++            w.udp.deliver(w,&s.handler,peer,b,seg);
++        }
++        if (count == events.len) w.loop.wakeup();
++    }
++};
+--- a/src/root.zig
++++ b/src/root.zig
+@@ -10,6 +10,7 @@
+ pub const engine = @import("engine.zig");
+ pub const errors = @import("errors.zig");
+ pub const log = @import("log.zig");
++pub const router_port = @import("router_port.zig");
+ pub const flow_batch = @import("flow_batch.zig");
+ pub const queue = @import("queue.zig");
+ pub const stats = @import("stats.zig");
+--- a/src/engine.zig
++++ b/src/engine.zig
+@@ -12,6 +12,7 @@
+ const pool = @import("packet/pool.zig");
+ const gso = @import("packet/gso.zig");
+ const timeouts = @import("flow/timeouts.zig");
++const router_port = @import("router_port.zig");
+ const verdict = @import("flow/verdict.zig");
+ const stack = @import("stack/stack.zig");
+ const handler_mod = @import("handler/handler.zig");
+@@ -99,6 +100,7 @@
+         };
+ 
+         id: u16,
++        port: ?router_port.Port,
+         engine: *Engine,
+         cfg: *const config.Config,
+         allocator: std.mem.Allocator,
+@@ -137,6 +139,7 @@
+             const w = try allocator.create(Self);
+             errdefer allocator.destroy(w);
+             w.id = id;
++            w.port = if (engine.router) |cb| .{ .cb = cb, .worker = id } else null;
+             w.engine = engine;
+             w.cfg = cfg;
+             w.allocator = allocator;
+@@ -520,6 +523,8 @@
+         fn flushOutput(w: *Self) void {
+             w.handler.flushUdp(w);
+             if (has_userspace_tcp) w.tcp.flush(w);
++            if (w.engine.isRunning()) { if (w.port) |*port| port.pump(w); }
++            if (has_userspace_tcp and w.port != null) w.tcp.flush(w);
+             if (has_passthrough) {
+                 if (w.passthrough) |*p| p.flush(w);
+             }
+@@ -883,6 +888,7 @@
+     external: ?*device.external.Shared = null,
+     passthrough_shared: ?*device.external.Shared = null,
+     protect: handler_mod.direct.Protect = .{},
++    router: ?router_port.Callbacks = null,
+     judge: verdict.Judge = .{},
+     route_state: route.State = .{},
+     netns: route.netns.Handle = .{},
+--- a/src/stack/tcp.zig
++++ b/src/stack/tcp.zig
+@@ -1,3 +1,4 @@
++const router_port = @import("../router_port.zig");
+ const std = @import("std");
+ const build_options = @import("build_options");
+ const addr = @import("../addr.zig");
+@@ -120,6 +121,7 @@
+         };
+ 
+         pub const Conn = struct {
++            external: router_port.Stats = .{},
+             state: State = .closed,
+             v6: bool = false,
+             ip_hlen: u8 = 20,
+@@ -539,6 +541,21 @@
+             t.setSndCap(c, c.cwnd * 2);
+             w.counters.inc(.tcp_opened);
+             w.counters.inc(.tcp_active);
++            if (comptime @hasDecl(W, "sendControl")) {
++                if (w.port) |*port| {
++                    switch (port.start(&c.external,idx,key,data)) {
++                        0 => {
++                            c.up.connected = true;
++                            c.state = .syn_received;
++                            t.sendSynAck(w,c);
++                            return;
++                        },
++                        1 => bypass = true,
++                        3 => return t.abort(w,c,true),
++                        else => return t.abort(w,c,false),
++                    }
++                }
++            }
+             if (cfg.earlyAccept()) {
+                 c.synack_early = true;
+                 c.state = .syn_received;
+@@ -1636,11 +1653,64 @@
+             c.rcv_cap = cap;
+         }
+ 
++        pub fn externalEvent(t: *Self, w: *W, p: *router_port.Port, ev: router_port.Event, idx: u32) void {
++            if (idx >= t.conns.fresh or !t.conns.entry(idx).live) return;
++            const c = t.conns.value(idx);
++            if (c.external.id != ev.id or c.releasing) return;
++            if (ev.flags & 8 != 0) return t.abort(w,c,true);
++            if (ev.flags & 2 != 0) t.kickWrite(w,c);
++            if (c.up.eof) return;
++            if (ev.flags & 4 != 0) return t.upstreamData(w,c,0);
++            if (ev.flags & 1 == 0 or c.tx_bytes >= c.snd_cap) return;
++            const b = c.up.rx_buf orelse w.pool.get() orelse return;
++            c.up.rx_buf = b;
++            const cap = @min(b.tailroom(), c.snd_cap - c.tx_bytes);
++            var slots = [_]router_port.Slot{.{ .id=ev.id, .data=b.tail().ptr, .cap=cap }};
++            p.cb.fill.?(p.cb.ctx,p.worker,&slots,1);
++            const n = slots[0].len;
++            const seg = slots[0].segment;
++            if (n <= 0 or n > cap or seg != 0) {
++                c.up.rx_buf = null;
++                w.pool.put(b);
++                if (n < -1 or n > cap or seg != 0) t.abort(w,c,true);
++                return;
++            }
++            c.external.down +%= @as(u32,@intCast(n));
++            t.upstreamData(w,c,n);
++        }
++
++        fn externalWrite(t: *Self, w: *W, c: *Conn, p: *router_port.Port) void {
++            if (c.releasing or c.up.shut_wr) return;
++            var items: [rx_ring_capacity]@import("../flow_batch.zig").Item = undefined;
++            var n: usize = 0;
++            while (n < c.rx_count) : (n += 1) {
++                const e = c.rx.?.entries[(c.rx_head+n)%rx_ring_capacity];
++                items[n] = .{ .id=c.external.id, .data=e.buf.ptr+e.off, .len=e.len, .protocol=6, .segment=0, .flags=0 };
++            }
++            if (n != 0) {
++                const sent = p.send(items[0..n]);
++                var bytes: u32 = 0;
++                for (items[0..sent]) |it| bytes += it.len;
++                if (bytes != 0) {
++                    c.external.up +%= bytes;
++                    w.counters.add(.upstream_tx_bytes,bytes);
++                    t.consumeRx(w,c,bytes);
++                }
++            }
++            if (c.rx_count == 0 and c.client_fin) {
++                items[0] = .{ .id=c.external.id, .data="".ptr, .len=0, .protocol=6, .segment=0, .flags=1 };
++                c.up.shut_wr = p.send(items[0..1]) == 1;
++            }
++        }
++
+         fn kickWrite(t: *Self, w: *W, c: *Conn) void {
+             const up = &c.up;
+             if (!up.connected) {
+                 if (up.dial.streaming and !c.releasing) t.streamEarly(&up.dial);
+                 return;
++            }
++            if (comptime @hasDecl(W, "sendControl")) {
++                if (c.external.id != 0) return t.externalWrite(w,c,&w.port.?);
+             }
+             if (c.releasing or c.migrating or up.tx_c.isActive() or up.fd == sys.invalid_fd) return;
+             if (c.rx_count == 0) {
+@@ -1794,6 +1864,9 @@
+ 
+         fn beginRelease(t: *Self, w: *W, c: *Conn) void {
+             if (c.releasing) return;
++            if (comptime @hasDecl(W, "sendControl")) {
++                if (c.external.id != 0) w.port.?.finish(&c.external);
++            }
+             c.releasing = true;
+             c.state = .closed;
+             w.wheel.cancel(&c.rto_timer);
+--- a/src/stack/udp.zig
++++ b/src/stack/udp.zig
+@@ -74,6 +74,7 @@
+ 
+         pub const Session = struct {
+             client: addr.Endpoint = .{},
++            external: @import("../router_port.zig").Stats = .{},
+             peers: ReplyPeers = .{},
+             dns_orig: ?addr.Endpoint = null,
+             closing: bool = false,
+@@ -193,6 +194,20 @@
+                 };
+                 w.counters.inc(.udp_opened);
+                 w.counters.inc(.udp_active);
++                if (w.port) |*port| {
++                    switch (port.start(&s.external,i,key,data)) {
++                        0 => {
++                            w.wheel.schedule(&s.timer, now + u.idle_ms);
++                            break :blk i;
++                        },
++                        1 => bypass = true,
++                        else => |action| {
++                            u.close(w,s);
++                            if (action == 3) icmp.sendUnreachable(w,data,pkt,true);
++                            return;
++                        },
++                    }
++                }
+                 if (!w.handler.udpOpen(w, &s.handler, if (v6) .v6 else .v4, pkt.ip.tos, bypass)) {
+                     s.closing = true;
+                     u.release(w, s);
+@@ -227,6 +242,14 @@
+                 dst = r;
+             }
+             const seg: u16 = if (vh.gsoKind() == gso.VirtioNetHdr.gso_udp_l4) vh.gso_size else 0;
++            if (s.external.id != 0) {
++                const port = &w.port.?;
++                if (port.udp.count == port.udp.items.len) port.flush(w);
++                port.udp.push(s.external.id,17,b,b.off + pkt.payload_off,pkt.payload_len,seg) catch {
++                    w.counters.inc(.udp_dropped);
++                };
++                return;
++            }
+             w.handler.udpSend(w, &s.handler, dst, b, b.off + pkt.payload_off, pkt.payload_len, seg);
+         }
+ 
+@@ -334,6 +357,10 @@
+         pub fn close(u: *Self, w: *W, s: *Session) void {
+             if (s.moved) return u.removeForward(s);
+             if (s.closing) return;
++            if (s.external.id != 0) {
++                w.port.?.flush(w);
++                w.port.?.finish(&s.external);
++            }
+             s.closing = true;
+             w.wheel.cancel(&s.timer);
+             w.handler.udpClose(w, &s.handler);
+@@ -369,7 +396,7 @@
+         }
+ 
+         fn movable(w: *W, s: *const Session) bool {
+-            return !s.closing and !s.moved and w.handler.udpMovable(&s.handler);
++            return s.external.id == 0 and !s.closing and !s.moved and w.handler.udpMovable(&s.handler);
+         }
+ 
+         pub fn migrateOut(u: *Self, w: *W, s: *Session, to: u16) bool {
+--- a/src/ffi/ffi.zig
++++ b/src/ffi/ffi.zig
+@@ -289,6 +289,22 @@
+     return code(.ok);
+ }
+ 
++export fn zeptun_set_router(tun: ?*anyopaque, cb: ?*const zeptun.router_port.Callbacks) callconv(.c) c_int {
++    const h = handleOf(tun) orelse return code(.invalid_argument);
++    if (h.started.load(.acquire)) return code(.already_running);
++    const c = cb orelse return code(.invalid_argument);
++    if (c.open == null or c.send == null or c.poll == null or c.fill == null or c.end == null) return code(.invalid_argument);
++    const cfg = &h.engine.cfg;
++    if (cfg.stack.mode != .userspace or cfg.handler.kind != .direct or cfg.dnsActive() or cfg.route.auto_redirect or cfg.stack.udp_nat != .address_port or cfg.io.elastic != .off) return code(.not_supported);
++    h.engine.router = c.*;
++    return code(.ok);
++}
++
++export fn zeptun_router_wake(tun: ?*anyopaque, worker: u16) callconv(.c) void {
++    const h = handleOf(tun) orelse return;
++    if (h.started.load(.acquire)) h.engine.wakeWorker(worker);
++}
++
+ export fn zeptun_set_flow_callback(tun: ?*anyopaque, cb: ?zeptun.flow.verdict.Fn, ctx: ?*anyopaque) callconv(.c) c_int {
+     const h = handleOf(tun) orelse return code(.invalid_argument);
+     if (h.started.load(.acquire)) return code(.already_running);
+--- a/include/zeptun.h
++++ b/include/zeptun.h
+@@ -102,6 +102,34 @@
+ #define ZEPTUN_FLOW_DIRECT 1u
+ #define ZEPTUN_FLOW_DROP 2u
+ #define ZEPTUN_FLOW_REJECT 3u
++
++/* Opt-in userspace router. Configure direct handler, address_port UDP NAT,
++ * elastic off and no internal DNS or auto_redirect. Callbacks run on workers.
++ * All pointers are borrowed for one call. Do not block or reenter the engine.
++ * Keys are (worker,id). Open receives the first IP packet for classification
++ * only. PROXY selects the host (including DNS), DIRECT uses the native dialer.
++ * send returns an accepted prefix. TCP flag 1 = FIN. Unaccepted UDP is dropped.
++ * poll returns up to capacity events. For TCP retry an incomplete send using
++ * WRITABLE. Keep data pending until fill actually runs. fill sets len in each slot,
++ * -1 for would-block, never more than capacity. Send EOF separately from data.
++ * Wake after queuing work, only between successful start and beginning stop.
++ * end reports payload bytes accepted by each side, not delivery on the wire. */
++#define ZEPTUN_READABLE 1u
++#define ZEPTUN_WRITABLE 2u
++#define ZEPTUN_EOF 4u
++#define ZEPTUN_RESET 8u
++typedef struct { uint64_t id; uint8_t *data; uint32_t cap; int32_t len; uint16_t segment; } ZeptunSlot;
++typedef struct { uint64_t id; uint32_t flags, reserved; } ZeptunEvent;
++typedef struct {
++    void *ctx;
++    uint32_t (*open)(void *, uint16_t, uint64_t, const ZeptunFlow *, const uint8_t *, size_t);
++    size_t (*send)(void *, uint16_t, const ZeptunBatchItem *, size_t);
++    size_t (*poll)(void *, uint16_t, ZeptunEvent *, size_t);
++    void (*fill)(void *, uint16_t, ZeptunSlot *, size_t);
++    void (*end)(void *, uint16_t, uint64_t, uint64_t, uint64_t);
++} ZeptunRouter;
++int zeptun_set_router(Zeptun *, const ZeptunRouter *);
++void zeptun_router_wake(Zeptun *, uint16_t);
+ 
+ typedef uint32_t (*zeptun_flow_cb)(void *ctx, const ZeptunFlow *flow);
+ typedef void (*zeptun_log_cb)(void *ctx, int level, const char *message, size_t len);
+--- a/src/tests/engine_tests.zig
++++ b/src/tests/engine_tests.zig
+@@ -289,3 +289,78 @@
+     try std.testing.expect(baseline != null);
+     try std.testing.expectEqual(baseline.?, counting.count());
+ }
++
++test "router port sends UDP DNS and TCP through borrowed buffers without an upstream socket" {
++    if (!sys.is_linux) return error.SkipZigTest;
++    const port = @import("../router_port.zig");
++    const batch = @import("../flow_batch.zig");
++    const verdict = @import("../flow/verdict.zig");
++    const Echo = struct {
++        id: u64 = 0,
++        data: [256]u8 = undefined,
++        n: u32 = 0,
++        fn open(ctx: ?*anyopaque, _: u16, id: u64, f: *const verdict.Flow, _: [*]const u8, _: usize) callconv(.c) u32 {
++            const x: *@This() = @ptrCast(@alignCast(ctx.?));
++            if (f.destination_port != 53) return 2;
++            x.id = id;
++            return 0;
++        }
++        fn send(ctx: ?*anyopaque, _: u16, items: [*]const batch.Item, count: usize) callconv(.c) usize {
++            const x: *@This() = @ptrCast(@alignCast(ctx.?));
++            const it = items[0];
++            if (count != 1 or it.id != x.id or it.len > x.data.len) return 0;
++            @memcpy(x.data[0..it.len],it.data[0..it.len]);
++            x.n = it.len;
++            return 1;
++        }
++        fn poll(ctx: ?*anyopaque, _: u16, events: [*]port.Event, _: usize) callconv(.c) usize {
++            const x: *@This() = @ptrCast(@alignCast(ctx.?));
++            if (x.n == 0) return 0;
++            events[0] = .{ .id=x.id, .flags=1 };
++            return 1;
++        }
++        fn fill(ctx: ?*anyopaque, _: u16, slots: [*]port.Slot, count: usize) callconv(.c) void {
++            const x: *@This() = @ptrCast(@alignCast(ctx.?));
++            if (count != 1 or slots[0].id != x.id or x.n > slots[0].cap) return;
++            @memcpy(slots[0].data[0..x.n],x.data[0..x.n]);
++            slots[0].len = @intCast(x.n);
++            x.n = 0;
++        }
++        fn end(_: ?*anyopaque, _: u16, _: u64, _: u64, _: u64) callconv(.c) void {}
++    };
++    var cfg = externalConfig();
++    cfg.stack.udp_nat = .address_port;
++    cfg.io.elastic = .off;
++    var x: Echo = .{};
++    var collector: h.Collector = .{};
++    const e = try engine.Engine.create(std.testing.allocator,cfg);
++    defer e.destroy();
++    e.router = .{ .ctx=&x,.open=Echo.open,.send=Echo.send,.poll=Echo.poll,.fill=Echo.fill,.end=Echo.end };
++    e.external.?.setOutput(h.Collector.output,&collector);
++    try e.start();
++    defer e.stop();
++    const client = try addr.Endpoint.parse("10.0.0.2:40001");
++    const server = try addr.Endpoint.parse("192.0.2.1:53");
++    var buf: [256]u8 = undefined;
++    const payload = "port-test";
++    const pkt = h.buildUdp4(&buf,client,server,payload);
++    const pk: external.Packet = .{ .data=pkt.ptr,.len=pkt.len };
++    try std.testing.expectEqual(@as(usize,1),e.external.?.injectBatch(&.{pk}));
++    var out: [2048]u8 = undefined;
++    const reply = collector.next(3000,&out) orelse return error.NoReply;
++    const parsed = try parse.parse(reply);
++    try std.testing.expectEqualStrings(payload,reply[parsed.payload_off..][0..parsed.payload_len]);
++    var cl: PacketTcpClient = .{ .e=e,.collector=&collector,.client=client,.server=server };
++    defer cl.received.deinit(std.testing.allocator);
++    try cl.send(.{ .seq=999,.ack=0,.flags=0x02 });
++    const synack = collector.next(3000,&out) orelse return error.NoSynAck;
++    const sa = (try parse.parse(synack)).l4.tcp;
++    try std.testing.expect(sa.flags.syn and sa.flags.ack);
++    cl.rcv_nxt = sa.seq +% 1;
++    try cl.send(.{ .seq=cl.snd_nxt,.ack=cl.rcv_nxt,.flags=0x10 });
++    try cl.send(.{ .seq=cl.snd_nxt,.ack=cl.rcv_nxt,.flags=0x18,.payload=payload });
++    cl.snd_nxt +%= payload.len;
++    const deadline = sys.monotonicMs()+3000;
++    while (cl.received.items.len < payload.len and sys.monotonicMs() < deadline) _ = try cl.pump(50);
++    try std.testing.expectEqualStrings(payload,cl.received.items);
++}
+--- a/tests/ffi_smoke.c
++++ b/tests/ffi_smoke.c
+@@ -114,7 +114,36 @@
+     return accepted >= 0 ? 0 : 48;
+ }
+ 
++static uint32_t route_open(void *c, uint16_t w, uint64_t id, const ZeptunFlow *f, const uint8_t *ip, size_t n) {
++    (void)c; (void)w;
++    if (id && f->protocol == 6 && n >= 40 && ip[0] >> 4 == 4) atomic_fetch_add(&judged, 1);
++    return ZEPTUN_FLOW_REJECT;
++}
++static size_t route_send(void *c, uint16_t w, const ZeptunBatchItem *i, size_t n) {
++    (void)c; (void)w; (void)i; return n;
++}
++static size_t route_poll(void *c, uint16_t w, ZeptunEvent *e, size_t n) {
++    (void)c; (void)w; (void)e; (void)n; return 0;
++}
++static void route_fill(void *c, uint16_t w, ZeptunSlot *s, size_t n) {
++    (void)c; (void)w; (void)s; (void)n;
++}
++static void route_end(void *c, uint16_t w, uint64_t id, uint64_t a, uint64_t b) {
++    (void)c; (void)w; (void)id; (void)a; (void)b;
++}
++static int check_router(void) {
++    const char json[] = "{\"stack\":{\"mode\":\"userspace\",\"udp_nat\":\"address_port\"},\"io\":{\"elastic\":\"off\"},\"handler\":{\"kind\":\"direct\"}}";
++    Zeptun *z = NULL;
++    if (zeptun_create_from_json(json, sizeof(json)-1, &z)) return 81;
++    ZeptunRouter router = { NULL, route_open, route_send, route_poll, route_fill, route_end };
++    int result = zeptun_set_router(z, &router);
++    zeptun_destroy(z);
++    return result == ZEPTUN_OK ? 0 : 82;
++}
++
+ int main(void) {
++    int port_check = check_router();
++    if (port_check) return port_check;
+     if (zeptun_version() != ((ZEPTUN_VERSION_MAJOR << 16) | (ZEPTUN_VERSION_MINOR << 8) | ZEPTUN_VERSION_PATCH)) return 10;
+     if (strcmp(zeptun_strerror(ZEPTUN_ERR_TIMEOUT), "timeout") != 0) return 11;
+     ZeptunConfig cfg;

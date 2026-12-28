@@ -1,8 +1,8 @@
-name: Zeptun TCP UDP R1
+name: Zeptun router and policy tests
 on:
   push:
     branches: [integrate/zeptun-alpha17-native]
-    paths: ['.github/workflows/zeptun-alpha17-native.yml', 'third_party/zeptun/r1.patch', 'third_party/zeptun/android/**', 'third_party/zeptun/udp.patch', 'third_party/zeptun/flow.patch']
+    paths: ['.github/workflows/zeptun-alpha17-native.yml', 'third_party/zeptun/r1.patch', 'third_party/zeptun/android/**', 'third_party/zeptun/udp.patch', 'third_party/zeptun/flow.patch', 'third_party/zeptun/router.patch', 'third_party/zeptun/policy/**']
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,6 +18,8 @@ jobs:
           cp third_party/zeptun/r1.patch "$RUNNER_TEMP/r1.patch"
           cp third_party/zeptun/udp.patch "$RUNNER_TEMP/udp.patch"
           cp third_party/zeptun/flow.patch "$RUNNER_TEMP/flow.patch"
+          cp third_party/zeptun/router.patch "$RUNNER_TEMP/router.patch"
+          cp -r third_party/zeptun/policy "$RUNNER_TEMP/policy"
           cp -r third_party/zeptun/android "$RUNNER_TEMP/owner"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -32,28 +34,50 @@ jobs:
           git apply "$RUNNER_TEMP/r1.patch"
           git apply "$RUNNER_TEMP/udp.patch"
           git apply "$RUNNER_TEMP/flow.patch"
+          git apply "$RUNNER_TEMP/router.patch"
           git apply "$RUNNER_TEMP/owner/owner.patch"
           jar=$(find "$ANDROID_HOME/platforms" -name android.jar | sort -V | tail -1)
           javac -classpath "$jar" -d "$RUNNER_TEMP/classes" "$RUNNER_TEMP/owner/ZeptunOwner.java"
           javap -s -classpath "$RUNNER_TEMP/classes" dev.zeptun.ZeptunOwner | grep -F '(I[BI[BI)I'
           ndk=$(find "$ANDROID_HOME/ndk" -name aarch64-linux-android29-clang | sort -V | tail -1)
           "$ndk" -Iinclude -c src/jni/zeptun_jni.c -o "$RUNNER_TEMP/owner.o"
+          zig fmt src/router_port.zig src/stack/tcp.zig src/stack/udp.zig src/engine.zig src/ffi/ffi.zig src/tests/engine_tests.zig
           zig build test --summary all
           zig build test-ffi
           zig build -Dtarget=x86_64-linux-gnu -Dcpu=x86_64_v3 -Doptimize=fast
           zig-out/bin/zeptun version
           cd zig-out/bin
           sha256sum zeptun > SHA256SUMS
-          cp "$RUNNER_TEMP/r1.patch" "$RUNNER_TEMP/udp.patch" "$RUNNER_TEMP/flow.patch" .
+          cp "$RUNNER_TEMP/r1.patch" "$RUNNER_TEMP/udp.patch" "$RUNNER_TEMP/flow.patch" "$RUNNER_TEMP/router.patch" .
           cp -r "$RUNNER_TEMP/owner" android
+          cp ../../include/zeptun.h .
+          cp ../lib/libzeptun.a .
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Test rules, MAC and DNS with sing-box beta.6
+        run: |
+          set -euo pipefail
+          s="$RUNNER_TEMP/sing-box"
+          git init -q "$s"
+          git -C "$s" fetch --no-tags --depth=1 https://github.com/SagerNet/sing-box.git ad93cbc1c4088f025dcc57842f66e76cb8c29085
+          git -C "$s" checkout --detach FETCH_HEAD
+          cp -r "$RUNNER_TEMP/policy" "$s/zeptunpolicy"
+          cd "$s"
+          gofmt -w zeptunpolicy/*.go
+          go test -mod=readonly -ldflags=-checklinkname=0 -count=1 ./zeptunpolicy
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: zeptun-ec93fcc-v3-r1
+          name: zeptun-router-linux-amd64-v3
           path: |
             zig-out/bin/zeptun
             zig-out/bin/SHA256SUMS
             zig-out/bin/r1.patch
             zig-out/bin/udp.patch
             zig-out/bin/flow.patch
+            zig-out/bin/router.patch
+            zig-out/bin/libzeptun.a
+            zig-out/bin/zeptun.h
             zig-out/bin/android/
           if-no-files-found: error
