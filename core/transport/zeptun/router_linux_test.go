@@ -43,14 +43,27 @@ func TestRouterProviderTCPUDP(t *testing.T){
  p.CloseStream(token)
  f.Protocol=17
  if p.OpenUDP(token,f,nil,0)!=Proxy||!p.SendUDP(token,[]byte("abcdefgh"),4){t.Fatal("UDP open/send")}
- for _,want:=range []string{"abcd","efgh"}{
-  until=time.Now().Add(time.Second)
-  for{
-   d,ok:=p.ReceiveUDP(0,b);if ok{if string(b[:d.Size])!=want{t.Fatal("UDP segmentation")};break}
-   if time.Now().After(until){t.Fatal("UDP read timeout")}
+ // The worker may consume both replies together or between writes.
+ until = time.Now().Add(time.Second)
+ want := []string{"abcd", "efgh"}
+ for received := 0; received < len(want); {
+  d, ok := p.ReceiveUDP(0, b)
+  if !ok {
+   if time.Now().After(until) { t.Fatal("UDP read timeout", received) }
    time.Sleep(time.Millisecond)
+   continue
+  }
+  if d.Token != token { t.Fatal("unexpected UDP token", d.Token) }
+  switch {
+  case d.Size == 8 && d.SegmentSize == 4 && received == 0 && string(b[:8]) == want[0]+want[1]:
+   received += 2
+  case d.Size == 4 && d.SegmentSize == 0 && string(b[:4]) == want[received]:
+   received++
+  default:
+   t.Fatalf("UDP segmentation: received=%d size=%d segment=%d buffer=%x", received, d.Size, d.SegmentSize, b)
   }
  }
+ if _, ok := p.ReceiveUDP(0, b); ok { t.Fatal("duplicate UDP reply") }
  p.CloseUDP(token)
 }
 func TestNativeTunRejectsUnsupportedRoute(t *testing.T){
