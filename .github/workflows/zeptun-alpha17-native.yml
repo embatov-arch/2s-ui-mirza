@@ -2,7 +2,7 @@ name: Zeptun TCP UDP R1
 on:
   push:
     branches: [integrate/zeptun-alpha17-native]
-    paths: ['.github/workflows/zeptun-alpha17-native.yml', 'third_party/zeptun/r1.patch', 'third_party/zeptun/android/**', 'third_party/zeptun/udp.patch']
+    paths: ['.github/workflows/zeptun-alpha17-native.yml', 'third_party/zeptun/r1.patch', 'third_party/zeptun/android/**', 'third_party/zeptun/udp.patch', 'third_party/zeptun/flow.patch']
   workflow_dispatch:
 permissions:
   contents: read
@@ -17,6 +17,7 @@ jobs:
       - run: |
           cp third_party/zeptun/r1.patch "$RUNNER_TEMP/r1.patch"
           cp third_party/zeptun/udp.patch "$RUNNER_TEMP/udp.patch"
+          cp third_party/zeptun/flow.patch "$RUNNER_TEMP/flow.patch"
           cp -r third_party/zeptun/android "$RUNNER_TEMP/owner"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -30,6 +31,7 @@ jobs:
           git apply --check "$RUNNER_TEMP/r1.patch"
           git apply "$RUNNER_TEMP/r1.patch"
           git apply "$RUNNER_TEMP/udp.patch"
+          git apply "$RUNNER_TEMP/flow.patch"
           git apply "$RUNNER_TEMP/owner/owner.patch"
           jar=$(find "$ANDROID_HOME/platforms" -name android.jar | sort -V | tail -1)
           javac -classpath "$jar" -d "$RUNNER_TEMP/classes" "$RUNNER_TEMP/owner/ZeptunOwner.java"
@@ -42,7 +44,7 @@ jobs:
           zig-out/bin/zeptun version
           cd zig-out/bin
           sha256sum zeptun > SHA256SUMS
-          cp "$RUNNER_TEMP/r1.patch" "$RUNNER_TEMP/udp.patch" .
+          cp "$RUNNER_TEMP/r1.patch" "$RUNNER_TEMP/udp.patch" "$RUNNER_TEMP/flow.patch" .
           cp -r "$RUNNER_TEMP/owner" android
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -52,5 +54,6 @@ jobs:
             zig-out/bin/SHA256SUMS
             zig-out/bin/r1.patch
             zig-out/bin/udp.patch
+            zig-out/bin/flow.patch
             zig-out/bin/android/
           if-no-files-found: error
