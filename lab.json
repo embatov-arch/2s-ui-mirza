@@ -1,0 +1,9 @@
+{
+ "preset":"desktop","log_level":"warn",
+ "tun":{"name":"tun0","mtu":1500,"queues":1,"address":["172.19.0.1/30"],"napi":true,"offload":true,"configure":true},
+ "stack":{"mode":"userspace","udp_nat":"address_port","tcp_tx_buffer":4194304,"icmp":"drop"},
+ "io":{"elastic":"off"},
+ "handler":{"kind":"direct","direct":{"bind_interface":"eth0"}},
+ "route":{"auto_route":false},
+ "dns":{"systemd_resolved":false}
+}
