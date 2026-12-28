@@ -1,0 +1,16 @@
+{
+  "log": {"level":"info"},
+  "dns": {"servers":[{"type":"hosts","tag":"lab-hosts","predefined":{"r1.test":["192.0.2.77"]}}],"final":"lab-hosts"},
+  "outbounds":[
+    {"type":"direct","tag":"native","bind_interface":"eth0"},
+    {"type":"vless","tag":"peer","server":"10.88.0.1","server_port":19190,"uuid":"3898a94b-42ca-4873-8594-6bc3f746943c"}
+  ],
+  "route": {
+    "rules":[
+      {"port":53,"action":"hijack-dns"},
+      {"port":19203,"action":"reject"},
+      {"port":[5202,19202],"action":"route","outbound":"peer"}
+    ],
+    "final":"native"
+  }
+}

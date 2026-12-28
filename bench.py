@@ -24,9 +24,9 @@ def ticks(p):
     return int(fields[11])+int(fields[12])
 def test(p,tag,num,kind,down):
     name=kind+('-DN' if down else '-UP')
-    args=['-R'] if down else []
+    args=['-p','5201' if tag=='direct' else '5202']+(['-R'] if down else [])
     if kind!='TCP':
-        args+=['-u','-b','8G' if kind=='GSRO8' else '1G','-l','1350','--pacing-timer','100']
+        args+=['-u','-b','8G' if kind=='GSRO8' else ('100M' if tag=='vless' else '1G'),'-l','1350','--pacing-timer','100']
         if kind.startswith('GSRO'): args+=['--gsro']
     d='rx' if down else 'tx'
     b=link(d)
@@ -51,19 +51,16 @@ def test(p,tag,num,kind,down):
     print('%s %-9s RX %.3f CPU %.1f metric %.5f TX %.3f'%row,flush=True)
     with open('rows.jsonl','a') as f: print(json.dumps(row),file=f)
     return row
-def summary(rows):
-    print('R1 -> BOX   RX Gbit/s   process CPU%   TCP Retr / UDP loss%')
-    for m in dict.fromkeys(r[1] for r in rows):
-        a,b=[r for r in rows if r[1]==m]
-        if (a[0],b[0])!=('R1','BOX'):raise RuntimeError('missing result')
-        loss=not m.startswith('TCP') and max(a[4],b[4])>0
-        print('%-9s'%m,*[f'{a[k]:.{n}f}->{b[k]:.{n}f}' for k,n in [(2,3),(3,1),(4,5)]],'LOSS' if loss else '')
 def bench():
     created=[]
-    srv=None
+    children=[]
     rows=[]
     for sig in (signal.SIGTERM,signal.SIGHUP):
         signal.signal(sig,lambda *args:sys.exit(130))
+    def spawn(ns,name,*cmd):
+        p=proc(ns,name+'.log',*cmd)
+        children.append((p,name))
+        return p
     try:
         for ns in [C,S]:
             run('ip','netns','add',ns)
@@ -76,33 +73,42 @@ def bench():
             ip(ns,'link','set','eth0','up')
         ip(C,'route','add','default','via',server)
         ip(C,'rule','add','pref','100','uidrange','65534-65534','lookup','200')
-        srv=proc(S,'server.log',I,'-s','-B',server)
-        for j,tag in enumerate(['R1','BOX'],1):
-            log=f'engine-{j}.log'
-            args=['./reference','run','-c','lab.json'] if tag=='R1' else ['./integrated']
-            p=proc(C,log,*args)
-            try:
-                time.sleep(1)
-                if p.poll()!=None or srv.poll()!=None: raise RuntimeError('startup, see '+log+' or server.log')
-                ip(C,'route','replace',server+'/32','dev','tun0','src','172.19.0.1','table','200')
-                for uid,dev in [('65534','tun0'),('0','eth0')]:
-                    if 'dev '+dev not in ip(C,'route','get',server,'uid',uid):
-                        raise RuntimeError('incorrect route')
-                for mode in ('TCP','UDP1','GSRO8'):
-                    for down in (False,True):rows.append(test(p,tag,j,mode,down))
-            finally:
-                rc=stop(p)
-                output=Path(log).read_text(errors='replace')
-                print(output[-1100:],flush=True)
-            if rc:raise RuntimeError(f'{tag} exit {rc}')
-            if tag=='BOX':
-                m=re.search(r'BRIDGE tcp=(\d+) udp=(\d+) errors=(\d+) pending=(\d+)',output)
-                if not m or int(m[1])<8 or int(m[2])<4 or int(m[3]) or int(m[4]):
-                    raise RuntimeError('direct bridge counters failed')
-        with open('summary','w') as f:
-            from contextlib import redirect_stdout
-            with redirect_stdout(f):summary(rows)
+        spawn(S,'peer','./integrated','-server','-config','peer.json')
+        spawn(S,'echo','python3','-u','probe.py','server')
+        for port in ['5201','5202']:
+            spawn(S,'iperf'+port,I,'-s','-B',server,'-p',port)
+        p=spawn(C,'engine','./integrated')
+        time.sleep(1)
+        for child,name in children:
+            if child.poll()!=None:raise RuntimeError('startup: '+name)
+        ip(C,'route','replace',server+'/32','dev','tun0','src','172.19.0.1','table','200')
+        for uid,dev in [('65534','tun0'),('0','eth0')]:
+            if 'dev '+dev not in ip(C,'route','get',server,'uid',uid):
+                raise RuntimeError('incorrect route')
+        before=link('tx')
+        sp.run(['ip','netns','exec',C,'setpriv','--reuid=65534','--regid=65534','--clear-groups','python3','-I','-u','-c',Path('probe.py').read_text(),'client'],check=True,timeout=12)
+        if link('tx')<=before:raise RuntimeError('no TUN traffic')
+        if ' 19203 ' in Path('echo.log').read_text():raise RuntimeError('reject reached server')
+        for tag,modes in [('direct',('TCP','UDP1','GSRO8')),('vless',('TCP','UDP100M'))]:
+            for mode in modes:
+                for down in (False,True):rows.append(test(p,tag,tag,mode,down))
     finally:
-        stop(srv)
+        for child,name in reversed(children):
+            status=stop(child)
+            if name in ('engine','peer','echo'):
+                print(name,status,Path(name+'.log').read_text(errors='replace')[-1600:])
+            if name=='engine':rc=status
         for ns in reversed(created):sp.run(['ip','netns','del',ns],check=False)
+    output=Path('engine.log').read_text(errors='replace')
+    m=re.search(r'BRIDGE tcp=(\d+) udp=(\d+) errors=(\d+) pending=(\d+)',output)
+    counts=re.search(r'ROUTER direct=(\d+) routed_tcp=(\d+) routed_udp=(\d+)',output)
+    if rc or not m or int(m[3]) or int(m[4]) or not counts or min(map(int,counts.groups()))<1:
+        raise RuntimeError('router counters or shutdown failed')
+    if ' 19203 ' in Path('echo.log').read_text():raise RuntimeError('reject reached server')
+    with open('summary','w') as f:
+        print('PASS direct, VLESS, GSO tail, DNS and reject',file=f)
+        print(counts[0],m[0],file=f)
+        print('Route   Test       RX Gbit/s  CPU %   TCP Retr / UDP loss %',file=f)
+        for tag,name,rx,cpu,metric,tx in rows:
+            print(f'{tag:7} {name:11} {rx:8.3f} {cpu:6.1f} {metric:12.5f}',file=f)
 if __name__=='__main__':bench()

@@ -1,8 +1,8 @@
-name: Zeptun R1 direct quick
+name: Zeptun R1 router
 on:
   push:
     branches: [experiment/zeptun-r1-direct-quick]
-    paths: ['.github/workflows/zeptun-r1-direct-quick.yml']
+    paths: ['*.go','*.c','*.json','*.py','r1.patch','.github/workflows/zeptun-r1-direct-quick.yml']
 permissions:
   contents: read
 jobs:
@@ -17,7 +17,7 @@ jobs:
         with:
           repository: Noisemux/zeptun
           ref: ec93fcce9b5554bfc420f04fb22b5ed57cc1a41c
-          path: baseline
+          path: candidate
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -38,23 +38,18 @@ jobs:
         with:
           go-version: '1.27.4'
           cache-dependency-path: box/go.sum
-      - name: Build standalone R1 with only its original patch
+      - name: Verify R1 sources
         run: |
           set -euo pipefail
           mkdir results
           git ls-files | LC_ALL=C sort > results/lab-tree.txt
-          diff -u <(printf '%s\n' .github/workflows/zeptun-r1-direct-quick.yml bench.py bind.c bridge.py lab.json main.go r1.patch) results/lab-tree.txt
+          diff -u <(printf '%s\n' .github/workflows/zeptun-r1-direct-quick.yml bench.py bind.c box.json bridge.py lab.json main.go peer.json probe.py r1.patch router.go router_test.go) results/lab-tree.txt
           echo '5c8eedc36126eab44c2f9d72e29529dabe73da3b5ea5fbae72560bbec0872b4e  r1.patch' | sha256sum -c -
-          cd baseline
+          cd candidate
           git apply --check ../r1.patch
           git apply ../r1.patch
           git diff --name-only > ../results/baseline-files.txt
           diff -u <(printf '%s\n' src/device/linux.zig src/stack/tcp.zig src/stack/udp.zig) ../results/baseline-files.txt
-          cp -a . ../candidate
-          zig build -Dtarget=x86_64-linux-gnu -Dcpu=x86_64_v3 -Doptimize=fast
-          cp zig-out/bin/zeptun ../reference
-          cd ..
-          sha256sum reference > reference.sha256
       - name: Build candidate separately and audit Go dependencies
         run: |
           set -euo pipefail
@@ -65,19 +60,24 @@ jobs:
             cd box
             pkg=cmd/zeptun-r1-lab
             mkdir "$pkg"
-            cp ../main.go ../bind.c ../candidate/include/zeptun.h "$pkg/"
+            # Keep the upstream protocol registries, remove only their stock TUN entry.
+            sed -i -e '\|"github.com/sagernet/sing-box/protocol/tun"|d' -e '/^[[:space:]]*tun.RegisterInbound(registry)$/d' include/registry.go
+            git diff -- include/registry.go > ../results/registry.patch
+            export GOFLAGS="-mod=readonly -tags=with_quic,with_utls"
+            cp ../main.go ../router.go ../router_test.go ../bind.c ../candidate/include/zeptun.h "$pkg/"
             cp ../libzeptun.so.1 "$pkg/libzeptun.so"
             printf '%s\n' 'package main' '/*' '#cgo LDFLAGS: -L${SRCDIR} -lzeptun' '*/' 'import "C"' > "$pkg/link.go"
             gofmt -w "$pkg"/*.go
             go list -mod=readonly -deps "./$pkg" > ../results/go-deps.txt
-            if grep -Fx -e github.com/sagernet/sing-box/protocol/tun -e github.com/sagernet/sing-box/include ../results/go-deps.txt; then exit 1; fi
+            if grep -Fx -e github.com/sagernet/sing-box/protocol/tun ../results/go-deps.txt; then exit 1; fi
             go list -mod=readonly -deps -f '{{.ImportPath}} {{join .Imports " "}}' "./$pkg" | awk '{for(i=2;i<=NF;i++) if($i ~ /^github.com\/sagernet\/sing-tun(\/|$)/)print $1,"->",$i}' > ../results/sing-tun-imports.txt
+            LD_LIBRARY_PATH="$GITHUB_WORKSPACE" go test -count=1 -timeout 10s -ldflags '-checklinkname=0' "./$pkg" -run '^TestR1' -v
             go build -mod=readonly -ldflags '-checklinkname=0 -r $ORIGIN' -o ../integrated "./$pkg"
           )
-          sha256sum -c reference.sha256
+          sha256sum integrated libzeptun.so.1 > results/SHA256SUMS.txt
           ldd ./integrated
           mkdir results/bin
-          cp reference integrated lab.json libzeptun.so.1 results/bin/
+          cp integrated lab.json box.json peer.json libzeptun.so.1 results/bin/
           (cd results && tar czf linux-amd64-v3.tar.gz bin)
       - name: Prepare iperf3 on GitHub runner
         run: |
@@ -88,7 +88,7 @@ jobs:
           install -m755 src/iperf3 /tmp/iperf-r1
           /tmp/iperf-r1 --help > ../results/help.txt
           grep -F -- --gsro ../results/help.txt
-      - name: One pass per engine, 24 seconds of traffic
+      - name: Check routing, DNS, reject and 20 seconds of iperf3 traffic
         timeout-minutes: 1
         run: |
           set -euo pipefail
@@ -96,27 +96,24 @@ jobs:
           sudo timeout -k 3s 45s python3 -u bench.py /tmp/iperf-r1
           cat summary
           {
-            echo '### R1 vs sing-box direct'
-            echo 'One 2-second sample per direction. UDP1 = 1 Gbit/s, GSRO8 = 8 Gbit/s offered.'
+            echo '### R1 through the sing-box router'
+            echo 'One 2-second sample each. Direct UDP at 1G and GSRO at 8G. VLESS UDP at 100M.'
             echo '~~~'
             cat summary
-            grep '^BRIDGE ' engine-2.log
             echo '~~~'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: r1-direct-quick
+          name: r1-router-linux
           path: |
             results/*.txt
             results/*.log
             results/*.patch
             results/*.tar.gz
-            reference.sha256
             summary
             rows.jsonl
-            engine-*.log
-            server.log
+            *.log
             *-DN.json
             *-UP.json
           retention-days: 7

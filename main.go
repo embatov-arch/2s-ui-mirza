@@ -1,4 +1,4 @@
-// Linux/amd64, single-engine direct benchmark. No general proxy configuration.
+// Linux, one Zeptun instance and one sing-box router per process.
 package main
 
 /*
@@ -23,14 +23,8 @@ import (
 
     box "github.com/sagernet/sing-box"
     "github.com/sagernet/sing-box/adapter"
-    "github.com/sagernet/sing-box/adapter/certificate"
-    "github.com/sagernet/sing-box/adapter/endpoint"
-    "github.com/sagernet/sing-box/adapter/inbound"
-    "github.com/sagernet/sing-box/adapter/outbound"
-    "github.com/sagernet/sing-box/adapter/service"
-    "github.com/sagernet/sing-box/dns"
-    "github.com/sagernet/sing-box/dns/transport/local"
-    "github.com/sagernet/sing-box/protocol/direct"
+    "github.com/sagernet/sing-box/include"
+    "flag"
     "github.com/sagernet/sing-box/option"
     M "github.com/sagernet/sing/common/metadata"
     "golang.org/x/sys/unix"
@@ -48,7 +42,7 @@ var mu sync.Mutex
 var jobs=make(map[int]*pending)
 
 func fail(err any) int {
-    if failures.Add(1)<=5 {fmt.Fprintln(os.Stderr,"DIRECT ERROR",err)}
+    if failures.Add(1)<=5 {fmt.Fprintln(os.Stderr,"BRIDGE ERROR",err)}
     return -1
 }
 
@@ -70,12 +64,22 @@ func transfer(c io.Closer) int {
     return fd
 }
 
-func open(ctx context.Context,meta adapter.InboundContext) int {
-    decision:=router.PreMatch(meta,nil)
-    out:=decision.Outbound
-    if decision.Action!=adapter.PreMatchContinue || out==nil || out.Tag()!="bench-direct" || out.Type()!="direct" {
-        return fail(fmt.Sprintf("unexpected route action %v outbound %T",decision.Action,out))
+// A raw descriptor is valid only for a native direct socket with unchanged destination.
+// Everything else, including DNS, sniffing and rejections, uses the full router.
+func open(ctx context.Context,meta adapter.InboundContext,framed *C.uint8_t) int {
+    var out adapter.Outbound
+    if simpleRoutes {
+        d:=router.PreMatch(meta,nil)
+        if d.Action==adapter.PreMatchContinue && d.Outbound!=nil && d.Outbound.Type()=="direct" {
+            out=d.Outbound
+        }
     }
+    if out==nil {
+        fd:=handoff(meta)
+        if fd>=0 && meta.Network=="udp" {*framed=1;udp.Add(1)}
+        return fd
+    }
+    directCount.Add(1)
     ctx=adapter.WithContext(ctx,&meta)
     if meta.Network=="udp" {
         c,err:=out.ListenPacket(ctx,meta.Destination)
@@ -90,16 +94,19 @@ func open(ctx context.Context,meta adapter.InboundContext) int {
 }
 
 //export boxOpen
-func boxOpen(proto,family C.uint8_t, src *C.uint8_t, sport C.uint16_t,dst *C.uint8_t,dport C.uint16_t) C.int {
-    if family!=4 || (proto!=6 && proto!=17) {return -1}
-    // Copy both addresses before the callback returns. Never retain a Zig pointer.
-    from:=netip.AddrFrom4(*(*[4]byte)(unsafe.Pointer(src)))
-    to:=netip.AddrFrom4(*(*[4]byte)(unsafe.Pointer(dst)))
-    if to!=netip.AddrFrom4([4]byte{10,88,0,1}) {return -1}
+func boxOpen(proto,family C.uint8_t, src *C.uint8_t, sport C.uint16_t,dst *C.uint8_t,dport C.uint16_t,framed *C.uint8_t) C.int {
+    if (family!=4 && family!=6) || (proto!=6 && proto!=17) {return -1}
+    *framed=0
+    // Copy addresses before returning across the C ABI.
+    addr:=func(p *C.uint8_t) netip.Addr {
+        if family==4 { return netip.AddrFrom4(*(*[4]byte)(unsafe.Pointer(p))) }
+        return netip.AddrFrom16(*(*[16]byte)(unsafe.Pointer(p)))
+    }
+    from,to:=addr(src),addr(dst)
     m:=adapter.InboundContext{Inbound:"r1",InboundType:"tun",Source:M.SocksaddrFrom(from,uint16(sport)),Destination:M.SocksaddrFrom(to,uint16(dport))}
     if proto==17 {
         m.Network="udp"
-        return C.int(open(root,m))
+        return C.int(open(root,m,framed))
     }
     m.Network="tcp"
     // This pair only signals completion. Payload never passes through it.
@@ -115,7 +122,7 @@ func boxOpen(proto,family C.uint8_t, src *C.uint8_t, sport C.uint16_t,dst *C.uin
         defer wg.Done()
         defer cancel()
         defer unix.Close(pair[1])
-        fd:=open(ctx,m)
+        fd:=open(ctx,m,nil)
         mu.Lock()
         defer mu.Unlock()
         if jobs[pair[0]]!=j {
@@ -151,25 +158,31 @@ func check(r C.int) error {
     return fmt.Errorf("zeptun %d %s",int(r),C.GoString(C.zeptun_strerror(r)))
 }
 func run() error {
-    // No inbound registration. Zeptun is the only TUN owner.
-    outbounds:=outbound.NewRegistry()
-    direct.RegisterOutbound(outbounds)
-    resolvers:=dns.NewTransportRegistry()
-    local.RegisterTransport(resolvers)
-    parent:=box.Context(context.Background(),inbound.NewRegistry(),outbounds,endpoint.NewRegistry(),resolvers,service.NewRegistry(),certificate.NewRegistry())
-    ctx,cancel:=context.WithCancel(parent)
+    configPath:=flag.String("config","box.json","sing-box JSON config")
+    devicePath:=flag.String("device","lab.json","Zeptun JSON config")
+    server:=flag.Bool("server",false,"run sing-box only for a test peer")
+    flag.Parse()
+    data,err:=os.ReadFile(*configPath)
+    if err!=nil{return err}
+    ctx,cancel:=context.WithCancel(include.Context(context.Background()))
     root=ctx
     defer cancel()
     var opts option.Options
-    err:=opts.UnmarshalJSONContext(ctx,[]byte(`{"log":{"level":"warn"},"outbounds":[{"type":"direct","tag":"bench-direct","bind_interface":"eth0"}],"route":{"final":"bench-direct"}}`))
-    if err!=nil {return err}
+    if err=opts.UnmarshalJSONContext(ctx,data);err!=nil{return err}
+    simpleRoutes=plainPolicy(data)
+    if !*server && len(opts.Inbounds)!=0 {return fmt.Errorf("client inbounds must be empty: Zeptun owns TUN")}
+    stop:=make(chan os.Signal,1)
+    signal.Notify(stop,syscall.SIGTERM,os.Interrupt)
+    defer signal.Stop(stop)
     b,err:=box.New(box.Options{Context:ctx,Options:opts})
     if err!=nil {return err}
     if err=b.Start();err!=nil {return err}
     defer b.Close()
     router=b.Router()
-    cfg,err:=os.ReadFile("lab.json")
+    if *server {fmt.Println("PEER READY");<-stop;return nil}
+    cfg,err:=os.ReadFile(*devicePath)
     if err!=nil {return err}
+    if err=validateDevice(cfg);err!=nil{return err}
     text:=C.CString(string(cfg))
     defer C.free(unsafe.Pointer(text))
     var engine *C.Zeptun
@@ -182,11 +195,9 @@ func run() error {
         mu.Lock()
         defer mu.Unlock()
         for _,j:=range jobs {if j.fd>=0 {unix.Close(j.fd)}}
+        fmt.Printf("ROUTER direct=%d routed_tcp=%d routed_udp=%d\n",directCount.Load(),routedTCP.Load(),routedUDP.Load())
         fmt.Printf("BRIDGE tcp=%d udp=%d errors=%d pending=%d\n",tcp.Load(),udp.Load(),failures.Load(),len(jobs))
     }()
-    stop:=make(chan os.Signal,1)
-    signal.Notify(stop,syscall.SIGTERM,os.Interrupt)
-    defer signal.Stop(stop)
     if err=check(C.zeptun_start(engine));err!=nil {return err}
     fmt.Println("READY")
     <-stop

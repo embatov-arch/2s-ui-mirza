@@ -1,0 +1,6 @@
+{
+  "log":{"level":"info"},
+  "inbounds":[{"type":"vless","tag":"test-peer","listen":"10.88.0.1","listen_port":19190,"users":[{"name":"lab","uuid":"3898a94b-42ca-4873-8594-6bc3f746943c"}]}],
+  "outbounds":[{"type":"direct","tag":"server-out"}],
+  "route":{"final":"server-out"}
+}
