@@ -1,0 +1,171 @@
+diff --git a/box.go b/box.go
+index 63d3c3d..6740dca 100644
+--- a/box.go
++++ b/box.go
+@@ -346,6 +346,9 @@ func New(options Options) (*Box, error) {
+ 		} else {
+ 			tag = F.ToString(i)
+ 		}
++		if policy, ok := inboundOptions.Options.(interface{ SetRoutePolicy([]byte) }); ok {
++			policy.SetRoutePolicy(options.RawMessage)
++		}
+ 		err = inboundManager.Create(
+ 			ctx,
+ 			router,
+diff --git a/dns/transport/https.go b/dns/transport/https.go
+index e065bc3..bf1d6b2 100644
+--- a/dns/transport/https.go
++++ b/dns/transport/https.go
+@@ -9,7 +9,6 @@ import (
+ 	"net/url"
+ 	"sync"
+ 	"sync/atomic"
+-	"time"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+ 	"github.com/sagernet/sing-box/common/badhttp"
+@@ -42,16 +41,16 @@ func RegisterHTTPS(registry *dns.TransportRegistry) {
+ 
+ type HTTPSTransport struct {
+ 	dns.TransportAdapter
+-	logger           logger.ContextLogger
+-	dialer           N.Dialer
+-	destination      *url.URL
+-	headers          http.Header
+-	serverAddr       M.Socksaddr
+-	fallback         *atomic.Bool
+-	keepIdle         atomic.Bool
+-	transportAccess  sync.Mutex
+-	transport        *HTTPSTransportWrapper
+-	transportResetAt time.Time
++	logger          logger.ContextLogger
++	dialer          N.Dialer
++	destination     *url.URL
++	headers         http.Header
++	serverAddr      M.Socksaddr
++	fallback        *atomic.Bool
++	keepIdle        atomic.Bool
++	transportAccess sync.Mutex
++	transport       *HTTPSTransportWrapper
++	active          map[*HTTPSTransportWrapper]int
+ }
+ 
+ func NewHTTPS(ctx context.Context, logger log.ContextLogger, tag string, options option.RemoteHTTPSDNSServerOptions) (adapter.DNSTransport, error) {
+@@ -156,7 +155,14 @@ func (t *HTTPSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) e
+ func (t *HTTPSTransport) Reset() {
+ 	t.transportAccess.Lock()
+ 	defer t.transportAccess.Unlock()
+-	t.resetTransportLocked()
++	// Explicit network resets and shutdown must still interrupt every generation.
++	t.transport.Close()
++	for tr := range t.active {
++		if tr != t.transport {
++			tr.Close()
++		}
++	}
++	t.transport = NewHTTPSTransportWrapper(t.dialer, t.serverAddr, t.fallback)
+ }
+ 
+ func (t *HTTPSTransport) SetKeepIdleConnections(keep bool) {
+@@ -172,31 +178,36 @@ func (t *HTTPSTransport) CloseIdleConnections() {
+ 	t.transport.CloseIdleConnections()
+ }
+ 
+-func (t *HTTPSTransport) resetTransportLocked() {
+-	oldTransport := t.transport
+-	t.transport = NewHTTPSTransportWrapper(t.dialer, t.serverAddr, t.fallback)
+-	t.transportResetAt = time.Now()
+-	oldTransport.Close()
+-}
+-
+ func (t *HTTPSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
+-	startAt := time.Now()
+-	response, err := t.exchange(ctx, message)
+-	if !t.keepIdle.Load() {
+-		t.CloseIdleConnections()
++	t.transportAccess.Lock()
++	tr := t.transport
++	if t.active == nil {
++		t.active = make(map[*HTTPSTransportWrapper]int)
+ 	}
+-	if err != nil {
+-		if errors.Is(err, context.DeadlineExceeded) {
+-			t.transportAccess.Lock()
+-			defer t.transportAccess.Unlock()
+-			if t.transportResetAt.After(startAt) {
+-				return nil, err
+-			}
+-			t.resetTransportLocked()
+-		}
+-		return nil, err
++	t.active[tr]++
++	t.transportAccess.Unlock()
++
++	response, err := t.exchange(ctx, message, tr)
++
++	t.transportAccess.Lock()
++	// A deadline belongs to one query. Move new queries to a fresh pool,
++	// but drain sibling streams before closing their shared HTTP/2 session.
++	if errors.Is(err, context.DeadlineExceeded) && tr == t.transport {
++		t.transport = NewHTTPSTransportWrapper(t.dialer, t.serverAddr, t.fallback)
+ 	}
+-	return response, nil
++	t.active[tr]--
++	last := t.active[tr] == 0
++	if last {
++		delete(t.active, tr)
++	}
++	retired := tr != t.transport
++	t.transportAccess.Unlock()
++	if retired && last {
++		tr.Close()
++	} else if !t.keepIdle.Load() {
++		tr.CloseIdleConnections()
++	}
++	return response, err
+ }
+ 
+ func (t *HTTPSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
+@@ -205,7 +216,7 @@ func (t *HTTPSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, c
+ 	}()
+ }
+ 
+-func (t *HTTPSTransport) exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
++func (t *HTTPSTransport) exchange(ctx context.Context, message *mDNS.Msg, currentTransport *HTTPSTransportWrapper) (*mDNS.Msg, error) {
+ 	exMessage := message.Copy()
+ 	exMessage.Id = 0
+ 	exMessage.Compress = true
+@@ -223,9 +234,6 @@ func (t *HTTPSTransport) exchange(ctx context.Context, message *mDNS.Msg) (*mDNS
+ 	request.Header = t.headers.Clone()
+ 	request.Header.Set("Content-Type", MimeType)
+ 	request.Header.Set("Accept", MimeType)
+-	t.transportAccess.Lock()
+-	currentTransport := t.transport
+-	t.transportAccess.Unlock()
+ 	response, err := currentTransport.RoundTrip(request)
+ 	requestBuffer.Release()
+ 	if err != nil {
+diff --git a/include/registry.go b/include/registry.go
+index 6738e41..d45e1a1 100644
+--- a/include/registry.go
++++ b/include/registry.go
+@@ -36,9 +36,9 @@ import (
+ 	"github.com/sagernet/sing-box/protocol/ssh"
+ 	"github.com/sagernet/sing-box/protocol/tor"
+ 	"github.com/sagernet/sing-box/protocol/trojan"
+-	"github.com/sagernet/sing-box/protocol/tun"
+ 	"github.com/sagernet/sing-box/protocol/vless"
+ 	"github.com/sagernet/sing-box/protocol/vmess"
++	"github.com/sagernet/sing-box/protocol/zeptun"
+ 	"github.com/sagernet/sing-box/service/api"
+ 	originca "github.com/sagernet/sing-box/service/origin_ca"
+ 	"github.com/sagernet/sing-box/service/resolved"
+@@ -53,7 +53,7 @@ func Context(ctx context.Context) context.Context {
+ func InboundRegistry() *inbound.Registry {
+ 	registry := inbound.NewRegistry()
+ 
+-	tun.RegisterInbound(registry)
++	zeptun.RegisterInbound(registry)
+ 	redirect.RegisterRedirect(registry)
+ 	redirect.RegisterTProxy(registry)
+ 	direct.RegisterInbound(registry)

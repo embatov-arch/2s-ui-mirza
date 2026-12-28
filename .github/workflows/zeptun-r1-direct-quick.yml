@@ -1,8 +1,8 @@
-name: Zeptun R1 router
+name: Zeptun R1 sing-box throughput
 on:
   push:
     branches: [experiment/zeptun-r1-direct-quick]
-    paths: ['*.go','*.c','*.json','*.py','r1.patch','.github/workflows/zeptun-r1-direct-quick.yml']
+    paths: ['*.go','*.c','*.json','*.py','*.patch','*.sh','.github/workflows/zeptun-r1-direct-quick.yml']
 permissions:
   contents: read
 jobs:
@@ -43,7 +43,7 @@ jobs:
           set -euo pipefail
           mkdir results
           git ls-files | LC_ALL=C sort > results/lab-tree.txt
-          diff -u <(printf '%s\n' .github/workflows/zeptun-r1-direct-quick.yml bench.py bind.c box.json bridge.py lab.json main.go peer.json probe.py r1.patch router.go router_test.go) results/lab-tree.txt
+          diff -u <(printf '%s\n' .github/workflows/zeptun-r1-direct-quick.yml bench.py bind.c box.json bridge.py build.sh core.patch doh_test.go fd_test.py inbound.go lab.json peer.json probe.py r1.patch router.go router_test.go) results/lab-tree.txt
           echo '5c8eedc36126eab44c2f9d72e29529dabe73da3b5ea5fbae72560bbec0872b4e  r1.patch' | sha256sum -c -
           cd candidate
           git apply --check ../r1.patch
@@ -55,29 +55,12 @@ jobs:
           set -euo pipefail
           (cd candidate && python3 ../bridge.py && git diff > ../results/candidate.patch && zig build boxlib -Dtarget=x86_64-linux-gnu -Dcpu=x86_64_v3 -Doptimize=fast)
           cp -L candidate/zig-out/lib/libzeptun.so libzeptun.so.1
-          export CGO_ENABLED=1 GOWORK=off
-          (
-            cd box
-            pkg=cmd/zeptun-r1-lab
-            mkdir "$pkg"
-            # Keep the upstream protocol registries, remove only their stock TUN entry.
-            sed -i -e '\|"github.com/sagernet/sing-box/protocol/tun"|d' -e '/^[[:space:]]*tun.RegisterInbound(registry)$/d' include/registry.go
-            git diff -- include/registry.go > ../results/registry.patch
-            export GOFLAGS="-mod=readonly -tags=with_quic,with_utls"
-            cp ../main.go ../router.go ../router_test.go ../bind.c ../candidate/include/zeptun.h "$pkg/"
-            cp ../libzeptun.so.1 "$pkg/libzeptun.so"
-            printf '%s\n' 'package main' '/*' '#cgo LDFLAGS: -L${SRCDIR} -lzeptun' '*/' 'import "C"' > "$pkg/link.go"
-            gofmt -w "$pkg"/*.go
-            go list -mod=readonly -deps "./$pkg" > ../results/go-deps.txt
-            if grep -Fx -e github.com/sagernet/sing-box/protocol/tun ../results/go-deps.txt; then exit 1; fi
-            go list -mod=readonly -deps -f '{{.ImportPath}} {{join .Imports " "}}' "./$pkg" | awk '{for(i=2;i<=NF;i++) if($i ~ /^github.com\/sagernet\/sing-tun(\/|$)/)print $1,"->",$i}' > ../results/sing-tun-imports.txt
-            LD_LIBRARY_PATH="$GITHUB_WORKSPACE" go test -count=1 -timeout 10s -ldflags '-checklinkname=0' "./$pkg" -run '^TestR1' -v
-            go build -mod=readonly -ldflags '-checklinkname=0 -r $ORIGIN' -o ../integrated "./$pkg"
-          )
-          sha256sum integrated libzeptun.so.1 > results/SHA256SUMS.txt
-          ldd ./integrated
+          bash build.sh
+          python3 -B fd_test.py ./sing-box
+          sha256sum sing-box libzeptun.so.1 > results/SHA256SUMS.txt
+          ldd ./sing-box
           mkdir results/bin
-          cp integrated lab.json box.json peer.json libzeptun.so.1 results/bin/
+          cp sing-box lab.json box.json peer.json libzeptun.so.1 results/bin/
           (cd results && tar czf linux-amd64-v3.tar.gz bin)
       - name: Prepare iperf3 on GitHub runner
         run: |
@@ -88,18 +71,21 @@ jobs:
           install -m755 src/iperf3 /tmp/iperf-r1
           /tmp/iperf-r1 --help > ../results/help.txt
           grep -F -- --gsro ../results/help.txt
-      - name: Check routing, DNS, reject and 20 seconds of iperf3 traffic
-        timeout-minutes: 1
+      - name: Measure raw Linux, R1 direct and R1 VLESS in both directions
+        timeout-minutes: 8
         run: |
           set -euo pipefail
           if [[ ! -c /dev/net/tun ]]; then sudo modprobe tun; fi
-          sudo timeout -k 3s 45s python3 -u bench.py /tmp/iperf-r1
-          cat summary
+          lscpu > results/cpu.txt
+          sudo timeout -k 8s 430s python3 -B -u bench.py /tmp/iperf-r1
+      - name: Publish measurements
+        if: always()
+        run: |
           {
-            echo '### R1 through the sing-box router'
-            echo 'One 2-second sample each. Direct UDP at 1G and GSRO at 8G. VLESS UDP at 100M.'
+            echo '### Zeptun R1 + sing-box, Linux namespaces'
+            echo 'TCP 1/4 streams. UDP 1350 bytes with and without --gsro. Uncapped peak and loss-limited retest.'
             echo '~~~'
-            cat summary
+            if [[ -s summary ]]; then cat summary; else echo 'Incomplete run'; tail -15 rows.jsonl || true; fi
             echo '~~~'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
