@@ -84,7 +84,7 @@ func nativePlatformConfig(o option.TunInboundOptions)([]byte,error){
  if err=json.Unmarshal(config,&doc);err!=nil{return nil,err}
  doc["preset"]="mobile"
  tun:=doc["tun"].(map[string]any)
- tun["configure"]=false;tun["offload"]=false
+ tun["configure"]=false;tun["offload"]=false;tun["napi"]=false
  return json.Marshal(doc)
 }
 
@@ -113,10 +113,10 @@ func nativeTunConfig(o option.TunInboundOptions)([]byte,int,error){
  timeout:=time.Duration(o.UDPTimeout);if timeout==0{timeout=C.UDPTimeout}
  if timeout<time.Millisecond||timeout/time.Millisecond>time.Duration(^uint32(0)){return nil,0,errors.New("Zeptun invalid UDP timeout")}
  addrs:=make([]string,0,len(o.Address));for _,a:=range o.Address{addrs=append(addrs,a.String())}
- stack:=map[string]any{"mode":"userspace","udp_idle_timeout_ms":uint32(timeout/time.Millisecond)}
+ stack:=map[string]any{"mode":"userspace","tcp_tx_buffer":4194304,"udp_idle_timeout_ms":uint32(timeout/time.Millisecond)}
  if o.UDPNATMax!=0{stack["max_udp_sessions"]=o.UDPNATMax}
  doc:=map[string]any{"preset":"desktop",
- "tun":map[string]any{"name":name,"mtu":mtu,"queues":workers,"multi_queue":o.MultiQueue,"offload":true,"jumbo":true,"configure":true,"address":addrs},
+ "tun":map[string]any{"name":name,"mtu":mtu,"queues":workers,"multi_queue":o.MultiQueue,"offload":true,"napi":true,"jumbo":true,"configure":true,"address":addrs},
  "stack":stack,"handler":map[string]any{"kind":"direct"},
  "route":route,
  "io":map[string]any{"backend":"auto","workers":workers,"elastic":"off","monitor_network":false},

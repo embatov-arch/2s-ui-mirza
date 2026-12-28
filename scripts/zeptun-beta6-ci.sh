@@ -24,6 +24,7 @@ for n in 1 2 3 4; do
  git apply "$out/$n.patch"
 done
 grep -q 'native_token: u64 = 0,' src/stack/udp.zig
+git apply "$old/third_party/zeptun/r1.patch"
 g=$s/transport/zeptun
 mkdir -p "$s/transport"
 mkdir "$g"
@@ -68,7 +69,7 @@ export CGO_ENABLED=1 GOWORK=off
 gofmt -w "$g"/*.go protocol/tun/inbound.go
 tags=with_zeptun,with_zeptun_native,with_quic,with_utls,badlinkname,tfogo_checklinkname0
 go test -mod=readonly -tags "$tags" -timeout 60s -count=1 -v ./transport/zeptun
-go build -mod=readonly -tags "$tags" -ldflags '-checklinkname=0 -X github.com/sagernet/sing-box/constant.Version=1.15.0-beta.6-zeptun' -o "$out/sing-box-zeptun" ./cmd/sing-box
+go build -mod=readonly -tags "$tags" -ldflags '-checklinkname=0 -X github.com/sagernet/sing-box/constant.Version=1.15.0-beta.6-zeptun-r2' -o "$out/sing-box-zeptun" ./cmd/sing-box
 cd "$out"
 ./sing-box-zeptun version
 cat > lab.json <<'JSON'

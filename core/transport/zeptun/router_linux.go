@@ -134,23 +134,41 @@ func(p *RouterProvider) freed(n int){
  for s:=range p.blockedInput{delete(p.blockedInput,s);s.ready(StreamWritable)}
  for s:=range p.blockedOutput{delete(p.blockedOutput,s);s.cond.Broadcast()}
 }
-type bytesQueue struct{chunks [][]byte;size int}
+
+type bridgeBlock [65536]byte
+var bridgeBlocks=sync.Pool{New:func()any{return new(bridgeBlock)}}
+type bridgeChunk struct{data []byte; block *bridgeBlock}
+func(c *bridgeChunk)release(){
+ if c.block!=nil{bridgeBlocks.Put(c.block)}
+ *c=bridgeChunk{}
+}
+type bytesQueue struct{chunks []bridgeChunk;size int}
 func(q *bytesQueue) put(p *RouterProvider,b []byte)int{
  n:=min(len(b),flowQueueBytes-q.size,providerQueueBytes-p.queuedBytes)
  if n<=0{return 0}
- q.chunks=append(q.chunks,append([]byte(nil),b[:n]...));q.size+=n;p.queuedBytes+=n;return n
+ var c bridgeChunk
+ if n>=32768 && n<=65536{
+  c.block=bridgeBlocks.Get().(*bridgeBlock)
+  c.data=c.block[:n:n]
+  copy(c.data,b[:n])
+ }else{c.data=append([]byte(nil),b[:n]...)}
+ q.chunks=append(q.chunks,c);q.size+=n;p.queuedBytes+=n;return n
 }
 func(q *bytesQueue) read(p *RouterProvider,b []byte)int{
  n:=0
  for len(q.chunks)>0&&n<len(b){
-  k:=copy(b[n:],q.chunks[0]);n+=k;q.chunks[0]=q.chunks[0][k:]
-  if len(q.chunks[0])==0{q.chunks[0]=nil;q.chunks=q.chunks[1:]}
+  c:=&q.chunks[0]
+  k:=copy(b[n:],c.data);n+=k;c.data=c.data[k:]
+  if len(c.data)==0{c.release();q.chunks=q.chunks[1:]}
  }
  q.size-=n;p.freed(n)
  if q.size==0{q.chunks=nil}
  return n
 }
-func(q *bytesQueue) clear(p *RouterProvider){p.freed(q.size);*q=bytesQueue{}}
+func(q *bytesQueue) clear(p *RouterProvider){
+ for i:=range q.chunks{q.chunks[i].release()}
+ p.freed(q.size);*q=bytesQueue{}
+}
 type streamEndpoint struct{
  *endpoint
  input,output bytesQueue
@@ -280,12 +298,11 @@ func(p *RouterProvider) ReceiveUDP(w uint16,b []byte)(Datagram,bool){
  for len(p.readyUDP[w])>0{
   t:=p.readyUDP[w][0];p.readyUDP[w]=p.readyUDP[w][1:]
   s:=p.packets[t];if s==nil{continue}
-  data,ok:=s.output.take(p);s.ready=false
-  if len(s.output.groups)>0{s.ready=true;p.readyUDP[w]=append(p.readyUDP[w],t)}
+  n,seg,ok:=s.output.drainBatch(p,b)
+  s.ready=len(s.output.groups)>0
+  if s.ready{p.readyUDP[w]=append(p.readyUDP[w],t)}
   s.cond.Broadcast()
-  if !ok||len(data)>len(b){continue}
-  if traceUDPBridge {fmt.Fprintf(os.Stderr,"UDP_TRACE zeptun.recv len=%d cap=%d\n",len(data),len(b))}
-  copy(b,data);return Datagram{Flow:s.flow,Token:t,Size:len(data)},true
+  if ok{return Datagram{Flow:s.flow,Token:t,Size:n,SegmentSize:seg},true}
  }
  return Datagram{},false
 }
@@ -327,3 +344,23 @@ var _ TransportProvider=(*RouterProvider)(nil)
 var _ net.Conn=(*streamEndpoint)(nil)
 var _ N.PacketConn=(*packetEndpoint)(nil)
 var _ N.PacketReadWaiter=(*packetEndpoint)(nil)
+
+// Only consume queued replies for this endpoint. Never wait for more.
+func(q *packetQueue) drainBatch(p *RouterProvider,b []byte)(int,uint16,bool){
+ if len(q.groups)==0{return 0,0,false}
+ limit:=min(len(b),65507)
+ first:=len(q.groups[0].data)
+ if first>limit{q.take(p);return 0,0,false}
+ n,count:=0,0
+ for count<64 && len(q.groups)>0{
+  g:=q.groups[0]
+  size:=len(g.data)
+  if count>0 && (size==0 || size>first || n+size>limit || g.segment!=0){break}
+  data,_:=q.take(p)
+  n+=copy(b[n:],data)
+  count++
+  if size==0 || size<first || g.segment!=0{break}
+ }
+ if count>1{return n,uint16(first),true}
+ return n,0,true
+}
