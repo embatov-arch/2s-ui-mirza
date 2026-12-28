@@ -1,0 +1,157 @@
+--- a/src/config.zig
++++ b/src/config.zig
+@@ -296,6 +296,7 @@
+     udp_idle_timeout_ms: u32 = 60_000,
+     udp: UdpMode = .enabled,
+     udp_nat: NatMode = .endpoint_independent,
++    udp_filtering: ?NatMode = null,
+     icmp: IcmpMode = .auto,
+     icmp_idle_timeout_ms: u32 = 10_000,
+     max_tcp_sessions: u32 = 65536,
+--- a/src/config_json.zig
++++ b/src/config_json.zig
+@@ -43,6 +43,7 @@
+         udp_idle_timeout_ms: ?u32 = null,
+         udp: ?bool = null,
+         udp_nat: ?config.NatMode = null,
++        udp_filtering: ?config.NatMode = null,
+         icmp: ?config.IcmpMode = null,
+         max_tcp_sessions: ?u32 = null,
+         max_udp_sessions: ?u32 = null,
+@@ -271,6 +272,7 @@
+             set(&c.stack.udp_idle_timeout_ms, st.udp_idle_timeout_ms);
+             if (st.udp) |u| c.stack.udp = if (u) .enabled else .disabled;
+             set(&c.stack.udp_nat, st.udp_nat);
++            set(&c.stack.udp_filtering, st.udp_filtering);
+             set(&c.stack.icmp, st.icmp);
+             set(&c.stack.max_tcp_sessions, st.max_tcp_sessions);
+             set(&c.stack.max_udp_sessions, st.max_udp_sessions);
+@@ -583,11 +585,12 @@
+     var s: State = .{};
+     try s.applyJson(arena_state.allocator(),
+         \\{"tun":{"netns":"office","guid":"24198F4C-7895-434C-AD35-9E29A92DDC51","address":["10.5.0.1/24","10.6.0.1/24","fd11::1/64"]},
+-        \\ "stack":{"udp_nat":"address_port"},"dns":{"systemd_resolved":false}}
++        \\ "stack":{"udp_nat":"address_port","udp_filtering":"address"},"dns":{"systemd_resolved":false}}
+     );
+     try std.testing.expectEqualStrings("office", s.cfg.device.netns.slice());
+     try std.testing.expectEqual(@as(u16, 0x7895), s.cfg.device.guid.?.d2);
+     try std.testing.expectEqual(config.NatMode.address_port, s.cfg.stack.udp_nat);
++    try std.testing.expectEqual(config.NatMode.address, s.cfg.stack.udp_filtering.?);
+     try std.testing.expectEqual(config.AutoMode.off, s.cfg.dns_resolved);
+     try std.testing.expectEqual(@as(u8, 24), s.cfg.device.address4.?.bits);
+     try std.testing.expectEqual(@as(u8, 64), s.cfg.device.address6.?.bits);
+--- a/src/cli/args.zig
++++ b/src/cli/args.zig
+@@ -24,6 +24,7 @@
+     \\  --netns NAME               create the interface inside this network namespace
+     \\  --tun-guid GUID            fixed adapter GUID for the Wintun device (Windows)
+     \\  --udp-nat MODE             endpoint-independent (default), address or address-port
++    \\  --udp-filtering MODE       reply policy (defaults to --udp-nat)
+     \\  --mtu N                    interface MTU (default 1500)
+     \\  --queues N                 most queues and workers, 0 = automatic (one per CPU while elastic, else CPUs / 4)
+     \\  --elastic MODE             auto | on | off | rotate: start with one queue, attach more only when they add throughput
+@@ -203,9 +204,9 @@
+             if (v.len >= 16) return error.InvalidArgument;
+             p.st.cfg.device.name = .init(v);
+             p.st.cfg.device.kind = .tun;
+-        } else if (std.mem.eql(u8, a, "--udp-nat")) {
++        } else if (std.mem.eql(u8, a, "--udp-nat") or std.mem.eql(u8, a, "--udp-filtering")) {
+             const v = try Flag.value(argv, &i);
+-            p.st.cfg.stack.udp_nat = if (std.mem.eql(u8, v, "endpoint-independent"))
++            const mode: config.NatMode = if (std.mem.eql(u8, v, "endpoint-independent"))
+                 .endpoint_independent
+             else if (std.mem.eql(u8, v, "address"))
+                 .address
+@@ -213,6 +214,7 @@
+                 .address_port
+             else
+                 return error.InvalidArgument;
++            if (std.mem.eql(u8, a, "--udp-nat")) p.st.cfg.stack.udp_nat = mode else p.st.cfg.stack.udp_filtering = mode;
+         } else if (std.mem.eql(u8, a, "--tun-guid")) {
+             const v = try Flag.value(argv, &i);
+             p.st.cfg.device.guid = config.Guid.parse(v) catch return error.InvalidArgument;
+--- a/src/stack/udp.zig
++++ b/src/stack/udp.zig
+@@ -14,6 +14,45 @@
+ const elastic = @import("../elastic.zig");
+ const config = @import("../config.zig");
+ 
++// Only a stricter filter than the mapping needs a list of contacted peers.
++const ReplyPeers = struct {
++    entries: [16]addr.Endpoint = undefined,
++    count: usize = 0,
++    next: usize = 0,
++
++    fn contains(p: *const ReplyPeers, mode: config.NatMode, peer: addr.Endpoint) bool {
++        for (p.entries[0..p.count]) |e| {
++            if (e.addr.eql(peer.addr) and (mode == .address or e.port == peer.port)) return true;
++        }
++        return false;
++    }
++
++    fn remember(p: *ReplyPeers, mode: config.NatMode, peer: addr.Endpoint) void {
++        if (p.contains(mode, peer)) return;
++        p.entries[p.next] = peer;
++        p.next = (p.next + 1) % p.entries.len;
++        p.count = @min(p.count + 1, p.entries.len);
++    }
++};
++
++test "UDP reply filter checks address and port and evicts without opening access" {
++    var p: ReplyPeers = .{};
++    var peer: addr.Endpoint = .{ .addr = addr.Address.fromSlice(&[_]u8{ 10, 0, 0, 1 }), .port = 53 };
++    p.remember(.address_port, peer);
++    peer.port = 54;
++    try std.testing.expect(p.contains(.address, peer));
++    try std.testing.expect(!p.contains(.address_port, peer));
++    for (0..16) |i| {
++        peer.port = @intCast(100 + i);
++        p.remember(.address_port, peer);
++    }
++    try std.testing.expect(p.contains(.address_port, peer));
++    peer.port = 53;
++    try std.testing.expect(!p.contains(.address_port, peer));
++    peer.addr = addr.Address.fromSlice(&[_]u8{ 10, 0, 0, 2 });
++    try std.testing.expect(!p.contains(.address, peer));
++}
++
+ pub fn Udp(comptime W: type) type {
+     return struct {
+         const Self = @This();
+@@ -35,6 +74,7 @@
+ 
+         pub const Session = struct {
+             client: addr.Endpoint = .{},
++            peers: ReplyPeers = .{},
+             dns_orig: ?addr.Endpoint = null,
+             closing: bool = false,
+             moved: bool = false,
+@@ -180,6 +220,8 @@
+             s.last_active = now;
+             elastic.meterAdd(&s.meter, &s.meter_epoch, now, pkt.payload_len);
+             var dst: addr.Endpoint = .{ .addr = addr.Address.fromSlice(pkt.ip.dst(data)), .port = uh.dst_port };
++            const filter = w.cfg.stack.udp_filtering orelse u.nat;
++            if (@backingInt(filter) > @backingInt(u.nat)) s.peers.remember(filter, dst);
+             if (redirect) |r| {
+                 s.dns_orig = dst;
+                 dst = r;
+@@ -192,8 +234,8 @@
+             return if (a) |x| x.eql(b) else false;
+         }
+ 
+-        fn accepts(u: *Self, s: *Session, from: addr.Endpoint) bool {
+-            const mode = u.nat;
++        fn accepts(u: *Self, s: *Session, from: addr.Endpoint, mode: config.NatMode) bool {
++            if (@backingInt(mode) > @backingInt(u.nat)) return s.peers.contains(mode, from);
+             if (mode == .endpoint_independent) return true;
+             const k = u.sessions.entry(u.sessions.indexOfValue(s)).key;
+             const al: usize = if (from.addr.family == .v6) 16 else 4;
+@@ -216,7 +258,7 @@
+                     if (from.eql(up)) src = orig;
+                 }
+             }
+-            if (s.closing or s.moved or src.addr.family != s.client.addr.family or !u.accepts(s, src)) {
++            if (s.closing or s.moved or src.addr.family != s.client.addr.family or !u.accepts(s, src, w.cfg.stack.udp_filtering orelse u.nat)) {
+                 w.pool.put(b);
+                 return;
+             }
