@@ -25,7 +25,7 @@ edit(h,'        phase: Phase = .idle,','''        phase: Phase = .idle,
         sb_pending: bool = false,''')
 edit('src/stack/tcp.zig','            c.up.dial.bypass = bypass;', '''            c.up.dial.bypass = bypass;
             c.up.dial.sb_source = .{ .addr = addr.Address.fromSlice(c.remote[0..al]), .port = c.remote_port };''')
-edit(h,'            const e = h.openFresh(w, d);\n            if (e != .success) return h.finish(w, d, e);','''            if (owner == .tcp) {
+edit(h,'            const e = h.openFresh(w, d);\n            if (e != .success) return h.finish(w, d, e);','''            if (owner == .tcp and sb_open != null) {
                 var framed: u8 = 0;
                 const signal = sbOpen(6, d.sb_source, d.target, &framed);
                 if (signal < 0) return h.finish(w, d, .hostunreach);
@@ -81,7 +81,14 @@ edit(h,'''            const fd = sys.socket(family, .udp) catch return false;
                 sys.close(fd);
                 return false;
             };''','''            var framed: u8 = 0;
-            const fd = sbOpen(17, sb_src, sb_dst, &framed);
+            const fd = if (sb_open != null) sbOpen(17, sb_src, sb_dst, &framed) else native: {
+                const sock = sys.socket(family, .udp) catch return false;
+                h.protect.apply(sock, family) catch {
+                    sys.close(sock);
+                    return false;
+                };
+                break :native sock;
+            };
             if (fd < 0) return false;
             if (framed != 0) s.box_peer = sb_dst;''')
 with open('src/ffi/ffi.zig','a') as f:

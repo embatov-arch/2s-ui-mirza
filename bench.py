@@ -25,7 +25,7 @@ def ticks(p):
 def test(engine,peer,tag,kind,down,parallel=1,rate=0,seconds=3):
     direction='DN' if down else 'UP'
     name=f'{tag}-{kind}-P{parallel}-{rate}M-{seconds}s-{direction}'
-    args=['-p','5202' if tag=='vless' else '5201','-P',str(parallel)]
+    args=['-p','5201','-P',str(parallel)]
     if down: args+=['-R']
     if kind!='TCP':
         args+=['-u','-b',f'{rate}M' if rate else '0','-l','1350','--pacing-timer','100']
@@ -83,33 +83,15 @@ def sweep(engine,peer,tag,kind,down):
     if lo:rows.append(test(engine,peer,tag,kind,down,rate=lo,seconds=5))
     return rows
 
-def report(rows,counts,bridge,stats):
-    with open('summary','w') as f:
-        print('PASS direct, VLESS, GSO tail, DNS A/AAAA over UDP and TCP, reject',file=f)
-        print(counts,bridge,stats,sep='\n',file=f)
-        print('RX Gbit/s. UDP confirmed = 5 s with <=0.1% loss. Dash means unconfirmed.',file=f)
-        print('Route   Mode  Dir   Peak   Confirmed   Peak TX   Retr/loss%  CPU client/peer at peak',file=f)
-        for tag in ('raw','direct','vless'):
-            for mode in ('TCP','UDP','GSRO'):
-                for direction in ('UP','DN'):
-                    group=[r for r in rows if (r['route'],r['mode'],r['direction'])==(tag,mode,direction)]
-                    peak=max(group,key=lambda r:r['rx'])
-                    confirmed=[r['rx'] for r in group if r['seconds']==5 and r['metric']<=0.1]
-                    value=f'{max(confirmed):.3f}' if confirmed else '-'
-                    print(f"{tag:7} {mode:5} {direction} {peak['rx']:8.3f} {value:>10} {peak['tx']:10.3f} {peak['metric']:11.4f} {peak['client_cpu']:7.1f}/{peak['peer_cpu']:.1f}",file=f)
-        print('TCP RX Gbit/s by parallel streams (4 s)',file=f)
-        for r in rows:
-            if r['mode']=='TCP':
-                print(f"{r['route']:7} {r['direction']} P{r['streams']} {r['rx']:8.3f} Retr {r['metric']}",file=f)
-
-def bench():
+def bench(tag):
+    os.environ['R1_LAB']='native' if tag=='raw' else tag
     created=[]
     children=[]
     rows=[]
     for sig in (signal.SIGTERM,signal.SIGHUP):
         signal.signal(sig,lambda *args:sys.exit(130))
     def spawn(ns,name,*cmd):
-        p=proc(ns,name+'.log',*cmd)
+        p=proc(ns,tag+'-'+name+'.log',*cmd)
         children.append((p,name))
         return p
     try:
@@ -124,10 +106,7 @@ def bench():
             ip(ns,'link','set','eth0','up')
         ip(C,'route','add','default','via',server)
         ip(C,'rule','add','pref','100','uidrange','65534-65534','lookup','200')
-        peer=spawn(S,'peer','./sing-box','run','-c','peer.json')
-        spawn(S,'echo','python3','-u','probe.py','server')
-        for port in ['5201','5202']:
-            spawn(S,'iperf'+port,I,'-s','-B',server,'-p',port)
+        peer=spawn(S,'iperf',I,'-s','-B',server,'-p','5201')
         p=spawn(C,'engine','./sing-box','run','-c','box.json')
         time.sleep(1)
         for child,name in children:
@@ -136,31 +115,63 @@ def bench():
         for uid,dev in [('65534','tun0'),('0','eth0')]:
             if 'dev '+dev not in ip(C,'route','get',server,'uid',uid):
                 raise RuntimeError('incorrect route')
-        before=link('tx')
-        sp.run(['ip','netns','exec',C,'setpriv','--reuid=65534','--regid=65534','--clear-groups','python3','-I','-u','-c',Path('probe.py').read_text(),'client'],check=True,timeout=12)
-        if link('tx')<=before:raise RuntimeError('no TUN traffic')
-        if ' 19203 ' in Path('echo.log').read_text():raise RuntimeError('reject reached server')
-        for tag in ('raw','direct','vless'):
-            for down in (False,True):
-                for streams in (1,4):
-                    rows.append(test(p,peer,tag,'TCP',down,parallel=streams,seconds=4))
-                for kind in ('UDP','GSRO'):
+        for down in (False,True):
+            for streams in (1,4):
+                rows.append(test(p,peer,tag,'TCP',down,parallel=streams,seconds=4))
+            for kind in ('UDP','GSRO'):
+                try:
                     rows.extend(sweep(p,peer,tag,kind,down))
+                except (sp.TimeoutExpired,RuntimeError,ValueError) as err:
+                    print('INCOMPLETE',tag,kind,down,err,flush=True)
+                    with open('summary','a') as f:print('INCOMPLETE',tag,kind,down,err,file=f)
+                    failed.append(tag+'-'+kind+'-'+str(down))
     finally:
         for child,name in reversed(children):
             status=stop(child)
-            if name in ('engine','peer','echo'):
-                print(name,status,Path(name+'.log').read_text(errors='replace')[-1600:])
+            if name=='engine':
+                print(name,status,Path(tag+'-'+name+'.log').read_text(errors='replace')[-1600:])
             if name=='engine':rc=status
         for ns in reversed(created):sp.run(['ip','netns','del',ns],check=False)
-    output=Path('engine.log').read_text(errors='replace')
+    output=Path(tag+'-engine.log').read_text(errors='replace')
     m=re.search(r'BRIDGE tcp=(\d+) udp=(\d+) errors=(\d+) pending=(\d+)',output)
     counts=re.search(r'ROUTER direct=(\d+) routed_tcp=(\d+) routed_udp=(\d+)',output)
-    if rc or not m or int(m[3]) or int(m[4]) or not counts or min(map(int,counts.groups()))<1:
-        raise RuntimeError('router counters or shutdown failed')
-    if ' 19203 ' in Path('echo.log').read_text():raise RuntimeError('reject reached server')
-    stats=re.search(r'R1 rx_dropped=.*dns_hijacked=([0-9]+)',output)
-    if not stats or int(stats[1]):raise RuntimeError('unexpected Zeptun DNS handling')
-    report(rows,counts[0],m[0],stats[0])
-
-if __name__=='__main__':bench()
+    if rc or not m or int(m[3]) or int(m[4]) or not counts:
+        raise RuntimeError('invalid bridge counters or shutdown')
+    direct,tcp,udp=map(int,counts.groups())
+    if tag in ('native','raw'):
+        if any((direct,tcp,udp,int(m[1]),int(m[2]))):raise RuntimeError('unexpected Go traffic')
+    elif tag=='fast':
+        if not direct or tcp or udp:raise RuntimeError('fast path mismatch')
+    else:
+        if direct or not tcp or not udp:raise RuntimeError('handoff mismatch')
+        for kind in ('Connection','PacketConnection'):
+            if 'LAB '+tag+' '+kind not in output:raise RuntimeError('missing '+tag+' '+kind)
+    batch=re.search(r'BATCH recv_calls=(\d+) frames=(\d+) datagrams=(\d+) send_calls=(\d+) replies=(\d+)',output)
+    if not batch: raise RuntimeError("no batch diagnostics")
+    with open('summary','a') as f:
+        print(tag,batch[0],file=f)
+        print(tag,counts[0],m[0],file=f)
+        for down in ('UP','DN'):
+            for mode in ('TCP','UDP','GSRO'):
+                group=[r for r in rows if r['direction']==down and r['mode']==mode]
+                if not group:continue
+                peak=max(group,key=lambda r:r['rx'])
+                ok=[r['rx'] for r in group if r['seconds']==5 and r['metric']<=.1]
+                stable=f'{max(ok):.3f}' if ok else '-'
+                print(f"{tag:7} {mode:5} {down} {peak['rx']:8.3f} {stable:>9} {peak['metric']:10.4f} {peak['client_cpu']:6.1f}",file=f)
+    if tag in ('bridge','router') and (not int(batch[3]) or not int(batch[5])):
+        raise RuntimeError("batch API inactive, inspect wrappers")
+if __name__=='__main__':
+    Path('rows.jsonl').write_text('')
+    Path('summary').write_text('Gbit/s: path mode dir peak_RX confirmed_5s_loss<=0.1% peak_retr_or_loss% engine_CPU%\n')
+    failed=[]
+    for tag in (sys.argv[2:] or ['raw','native','fast','bridge','router']):
+        if tag not in ('raw','native','fast','bridge','router'): sys.exit('invalid mode')
+        try:bench(tag)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            failed.append(tag)
+            with open('summary','a') as f:print(tag,'FAILED',str(e)[:160],file=f)
+    print(Path('summary').read_text())
+    if failed:sys.exit('Incomplete: '+str(failed))

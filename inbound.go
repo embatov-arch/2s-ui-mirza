@@ -83,13 +83,17 @@ func (z *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	text := C.CString(string(z.cfg))
 	defer C.free(unsafe.Pointer(text))
 	var engine *C.Zeptun
-	C.bind_box()
+	// Benchmark only. Each mode starts in a fresh process and isolated netns.
+	if os.Getenv("R1_LAB") != "native" {
+		C.bind_box()
+	}
 	if err := check(C.zeptun_create_from_json(text, C.size_t(len(z.cfg)), &engine)); err != nil {
 		return err
 	}
 	scope.Add(func() error {
 		C.zeptun_destroy(engine)
 		z.wg.Wait()
+		batchReport()
 		z.mu.Lock()
 		defer z.mu.Unlock()
 		for _, j := range z.jobs {
@@ -157,7 +161,8 @@ func (z *Inbound) transfer(c io.Closer) int {
 // Everything else, including DNS, sniffing and rejections, uses the full router.
 func (z *Inbound) open(ctx context.Context, meta adapter.InboundContext, framed *C.uint8_t) int {
 	var out adapter.Outbound
-	if z.simpleRoutes {
+	mode := os.Getenv("R1_LAB")
+	if z.simpleRoutes && mode != "bridge" && mode != "router" {
 		d := z.router.PreMatch(meta, nil)
 		if d.Action == adapter.PreMatchContinue && d.Outbound != nil && d.Outbound.Type() == "direct" {
 			out = d.Outbound

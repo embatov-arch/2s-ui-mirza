@@ -2,7 +2,6 @@ package zeptun
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -158,13 +157,14 @@ func (z *Inbound) handoff(m adapter.InboundContext) int {
 }
 
 // One address_port mapping per session. A 2-byte segment size accompanies a
-// complete GSO batch. The sing packet reader requests one datagram at a time.
+// complete GSO batch. Batch and scalar reads share one cursor.
 // Replies carry one leading byte to distinguish zero-length datagrams from EOF.
 type packets struct {
 	c           *net.UnixConn
 	src, dst    M.Socksaddr
 	mu          sync.Mutex
-	frame, rest []byte
+	rest []byte
+	batchState
 	segment     int
 }
 
@@ -175,37 +175,6 @@ func (p *packets) Close() error                       { return p.c.Close() }
 func (p *packets) SetDeadline(t time.Time) error      { return p.c.SetDeadline(t) }
 func (p *packets) SetReadDeadline(t time.Time) error  { return p.c.SetReadDeadline(t) }
 func (p *packets) SetWriteDeadline(t time.Time) error { return p.c.SetWriteDeadline(t) }
-func (p *packets) ReadPacket(b *buf.Buffer) (M.Socksaddr, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if len(p.rest) == 0 {
-		if p.frame == nil {
-			p.frame = make([]byte, 65535+2)
-		}
-		n, _, flags, _, err := p.c.ReadMsgUnix(p.frame, nil)
-		if err != nil {
-			return M.Socksaddr{}, err
-		}
-		if n == 0 {
-			return M.Socksaddr{}, io.EOF
-		}
-		if n < 2 || flags&unix.MSG_TRUNC != 0 {
-			return M.Socksaddr{}, io.ErrUnexpectedEOF
-		}
-		p.segment = int(binary.BigEndian.Uint16(p.frame[:2]))
-		p.rest = p.frame[2:n]
-	}
-	n := len(p.rest)
-	if p.segment > 0 && n > p.segment {
-		n = p.segment
-	}
-	if n > b.FreeLen() {
-		return M.Socksaddr{}, io.ErrShortBuffer
-	}
-	copy(b.Extend(n), p.rest[:n])
-	p.rest = p.rest[n:]
-	return p.dst, nil
-}
 func (p *packets) FrontHeadroom() int { return 1 }
 func (p *packets) WritePacket(b *buf.Buffer, from M.Socksaddr) error {
 	defer b.Release()
