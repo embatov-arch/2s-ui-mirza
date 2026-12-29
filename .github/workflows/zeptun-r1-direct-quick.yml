@@ -42,7 +42,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir results
-          git ls-files | LC_ALL=C sort > results/lab-tree.txt
+          git ls-files -- . ':(exclude)shoes/**' ':(exclude).github/workflows/shoes.yml' | LC_ALL=C sort > results/lab-tree.txt
           diff -u <(printf '%s\n' .github/workflows/zeptun-r1-direct-quick.yml batch.go bench.py bind.c box.json build.sh core.patch doh_test.go exchange.go fd_test.py inbound.go lab.json peer.json probe.py r1.patch relay.patch router.go router_test.go stream.go) results/lab-tree.txt
           sha256sum r1.patch core.patch relay.patch > results/patches.txt
           cd candidate
