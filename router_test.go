@@ -10,7 +10,6 @@ import (
 	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
-	"golang.org/x/net/ipv4"
 	"golang.org/x/sys/unix"
 )
 
@@ -20,6 +19,7 @@ func TestR1Policy(t *testing.T) {
 		`{"route":{"rules":[{"action":"route","override_port":8080}]}}`,
 		`{"dns":{"reverse_mapping":true}}`,
 		`{"outbounds":[{"type":"selector"}]}`,
+		`{"outbounds":[{"type":"direct","detour":"peer"}]}`,
 	} {
 		if plainPolicy([]byte(cfg)) {
 			t.Fatalf("incorrect direct shortcut for %s", cfg)
@@ -162,7 +162,7 @@ func TestR1BackpressureClose(t *testing.T) {
 	}
 }
 func TestR1UDPSegments(t *testing.T) {
-	for _, raw := range []bool{false, true} {
+	for _, mode := range []string{"protocol", "gso", "plain", "single"} {
 		l := fixture(t, false)
 		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {
@@ -171,8 +171,18 @@ func TestR1UDPSegments(t *testing.T) {
 		defer conn.Close()
 		conn.SetDeadline(time.Now().Add(2 * time.Second))
 		w := sender{p: &packets{l}, dst: conn.LocalAddr(), remote: conn}
-		if raw {
-			w.batch = ipv4.NewPacketConn(conn)
+		if mode != "protocol" {
+			w.batch = openBatch(conn, conn.LocalAddr().(*net.UDPAddr).AddrPort())
+			if w.batch == nil {
+				t.Fatal("no raw socket")
+			}
+			// The test receiver must see individual datagrams even on a GSO sender.
+			if err := w.batch.raw.Control(func(fd uintptr) { _ = unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 0) }); err != nil {
+				t.Fatal(err)
+			}
+			w.noGSO = mode != "gso"
+			w.tx = &batchWriter{}
+			w.tx.single = mode == "single"
 		}
 		data := append(append(bytes.Repeat([]byte{1}, 256), bytes.Repeat([]byte{2}, 256)...), bytes.Repeat([]byte{3}, 89)...)
 		inject(t, l, data, 256)
@@ -197,4 +207,85 @@ func TestR1UDPSegments(t *testing.T) {
 			t.Fatal("unexpected staging copy")
 		}
 	}
+}
+
+func TestR1IdlePolicy(t *testing.T) {
+	l := fixture(t, false)
+	l.setIdle(1500 * time.Microsecond)
+	var ms uint32
+	if !l.woken || l.pull(nil, 0, &ms) != 0 || ms != 2 {
+		t.Fatal("missing idle deadline", ms)
+	}
+	if l.pull(nil, 0, &ms) != 0 || ms != 0 || l.woken {
+		t.Fatal("timer reset by ordinary wake")
+	}
+	l.setIdle(time.Duration(1<<63 - 1))
+	l.pull(nil, 0, &ms)
+	if ms != ^uint32(0) {
+		t.Fatal("timeout overflow", ms)
+	}
+}
+
+func TestR1BatchRead(t *testing.T) {
+	for _, ip := range []string{"127.0.0.1", "::1"} {
+		t.Run(ip, func(t *testing.T) {
+			l := fixture(t, false)
+			addr := &net.UDPAddr{IP: net.ParseIP(ip)}
+			c, err := net.ListenUDP("udp", addr)
+			if err != nil && ip == "::1" {
+				t.Skip(err)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			c.SetDeadline(time.Now().Add(2 * time.Second))
+			peer := c.LocalAddr().(*net.UDPAddr)
+			other, err := net.ListenUDP("udp", addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer other.Close()
+			b := openBatch(c, peer.AddrPort())
+			if b == nil {
+				t.Fatal("no raw socket")
+			}
+			rx := new(batchReader)
+			if _, err = other.WriteToUDP([]byte("other peer"), peer); err != nil {
+				t.Fatal(err)
+			}
+			for _, msg := range []string{"one", "", "last"} {
+				if _, err = c.WriteToUDP([]byte(msg), peer); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var v [4]span
+			if l.x.acquire(v[:]) != len(v) {
+				t.Fatal("no receive window")
+			}
+			n, _, err := rx.read(&packets{l}, b, v[:])
+			defer l.x.release(v[:n])
+			if err != nil || n != 3 || string(v[0].bytes()) != "one" || v[1].size != 0 || string(v[2].bytes()) != "last" {
+				t.Fatalf("recvmmsg count=%d error=%v", n, err)
+			}
+		})
+	}
+}
+
+func TestR1HandoffOverflow(t *testing.T) {
+	l := fixture(t, true)
+	var offer [1]span
+	// Producer sees an already waiting reader with room for one descriptor.
+	l.offer = offer[:]
+	first := inject(t, l, []byte("a"), 0)
+	second := inject(t, l, []byte("b"), 0)
+	if l.offered != 1 || offer[0] != first || l.in.count != 1 {
+		t.Fatal("lost direct handoff")
+	}
+	l.offer, l.offered = nil, 0
+	l.x.release(offer[:])
+	if n, err := l.take(offer[:]); err != nil || n != 1 || offer[0] != second {
+		t.Fatal("spill order", n, err)
+	}
+	l.x.release(offer[:])
 }

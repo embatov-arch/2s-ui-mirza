@@ -10,7 +10,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// PreMatch is enough only for rules decided entirely from L3/L4 metadata.
+// Only L3/L4 policies can be decided before the first read.
 // Do not use a raw descriptor if inspection, mapping or action options are involved.
 func plainPolicy(data []byte) bool {
 	var config struct {
@@ -27,6 +27,9 @@ func plainPolicy(data []byte) bool {
 	for _, v := range config.Outbounds {
 		var typ string
 		if json.Unmarshal(v["type"], &typ) != nil {
+			return false
+		}
+		if _, detour := v["detour"]; detour {
 			return false
 		}
 		switch typ {
@@ -107,14 +110,32 @@ func validateDevice(raw []byte) error {
 	return nil
 }
 
+type decision struct {
+	rule    adapter.Rule
+	matched bool
+}
+
+func (l *link) R1Decision() (adapter.Rule, bool) { return l.route.rule, l.route.matched }
+
+func (z *Inbound) prepare(ctx context.Context, meta *adapter.InboundContext) (decision, adapter.Outbound, error) {
+	if selector, ok := z.router.(interface {
+		PrepareR1(context.Context, *adapter.InboundContext) (adapter.Rule, adapter.Outbound, error)
+	}); ok {
+		rule, out, err := selector.PrepareR1(ctx, meta)
+		return decision{rule: rule, matched: err == nil}, out, err
+	}
+	return decision{}, nil, nil
+}
+
 // Both transports share the same bounded exchange. No payload file descriptors.
-func (z *Inbound) handoff(m adapter.InboundContext) int {
+func (z *Inbound) handoff(m adapter.InboundContext, d decision) int {
 	fd, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
 	if err != nil {
 		return z.fail(err)
 	}
 	ctx, cancel := context.WithCancel(z.root)
 	l := z.newLink(fd, m.Source, m.Destination, m.Network == "tcp")
+	l.route = d
 	l.cancel = cancel
 	z.links.Store(fd, l)
 	stop := context.AfterFunc(ctx, func() { l.Close() })

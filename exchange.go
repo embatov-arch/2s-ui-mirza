@@ -47,7 +47,7 @@ type exchange struct {
 	loans                                                                            sync.WaitGroup
 	held, high                                                                       atomic.Int64
 	pushed, frames, grouped, returned, full, gso, gro, views, copied, tcpUp, tcpDown atomic.Uint64
-	udpUp, udpDown                                                                   atomic.Uint64
+	udpUp, udpDown, txBatches, rxBatches                                             atomic.Uint64
 }
 
 func (x *exchange) initPool(n int) bool {
@@ -88,7 +88,7 @@ func (x *exchange) acquire(v []span) int {
 	return n
 }
 func (x *exchange) report() {
-	fmt.Fprintf(os.Stderr, "SHARED pushes=%d spans=%d grouped=%d replies=%d full=%d gso=%d gro=%d views=%d copied_bytes=%d tcp_up=%d tcp_down=%d udp_up=%d udp_down=%d held=%d peak=%d\n", x.pushed.Load(), x.frames.Load(), x.grouped.Load(), x.returned.Load(), x.full.Load(), x.gso.Load(), x.gro.Load(), x.views.Load(), x.copied.Load(), x.tcpUp.Load(), x.tcpDown.Load(), x.udpUp.Load(), x.udpDown.Load(), x.held.Load(), x.high.Load())
+	fmt.Fprintf(os.Stderr, "SHARED pushes=%d spans=%d grouped=%d replies=%d full=%d gso=%d gro=%d views=%d copied_bytes=%d tcp_up=%d tcp_down=%d udp_up=%d udp_down=%d send_multi=%d recv_multi=%d held=%d peak=%d\n", x.pushed.Load(), x.frames.Load(), x.grouped.Load(), x.returned.Load(), x.full.Load(), x.gso.Load(), x.gro.Load(), x.views.Load(), x.copied.Load(), x.tcpUp.Load(), x.tcpDown.Load(), x.udpUp.Load(), x.udpDown.Load(), x.txBatches.Load(), x.rxBatches.Load(), x.held.Load(), x.high.Load())
 }
 
 // Called only after joining workers and pending dial callbacks. Close peers
@@ -134,6 +134,12 @@ func (q *queue) clear(x *exchange) {
 // Single producer and consumer in each direction. Locks never cover network
 // I/O. Notifications coalesce until the consumer removes the first descriptor.
 type link struct {
+	route  decision
+	idleMS uint32
+	// Only the single batch reader can offer storage. Both sides transfer
+	// ownership under mu. A scalar reader always uses the ring.
+	offer                                              []span
+	offered                                            int
 	x                                                  *exchange
 	fd                                                 int
 	src, dst                                           M.Socksaddr
@@ -236,7 +242,11 @@ func (l *link) push(v []span) int {
 		pulse(l.ready)
 		return 0
 	}
-	n := l.in.put(v)
+	n := copy(l.offer[l.offered:], v)
+	l.offered += n
+	if n < len(v) {
+		n += l.in.put(v[n:])
+	}
 	if n < len(v) {
 		if l.tcp {
 			l.credit = true
@@ -259,17 +269,21 @@ func (l *link) push(v []span) int {
 }
 
 //export boxPull
-func boxPull(fd C.int, entries *C.R1Span, count, budget C.uint32_t) C.int {
+func boxPull(fd C.int, entries *C.R1Span, count, budget C.uint32_t, idle *C.uint32_t) C.int {
 	l := lookup(fd)
 	if l == nil || count > burst {
 		return -2
 	}
-	return C.int(l.pull(unsafe.Slice((*span)(unsafe.Pointer(entries)), int(count)), uint32(budget)))
+	return C.int(l.pull(unsafe.Slice((*span)(unsafe.Pointer(entries)), int(count)), uint32(budget), (*uint32)(unsafe.Pointer(idle))))
 }
-func (l *link) pull(v []span, budget uint32) int {
+func (l *link) pull(v []span, budget uint32, idle *uint32) int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.woken = false
+	if idle != nil {
+		*idle = l.idleMS
+		l.idleMS = 0
+	}
 	if l.detached {
 		return -2
 	}
@@ -387,13 +401,45 @@ func (l *link) readLock() error {
 	}
 }
 func (l *link) take(v []span) (int, error) {
-	if err := l.readLock(); err != nil {
-		return 0, err
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for {
+		if l.closed {
+			return 0, net.ErrClosed
+		}
+		d := l.rd
+		if !d.IsZero() && !time.Now().Before(d) {
+			return 0, os.ErrDeadlineExceeded
+		}
+		if l.in.count != 0 {
+			n := l.in.get(v)
+			l.creditReady()
+			return n, nil
+		}
+		if l.readEOF {
+			return 0, io.EOF
+		}
+		// The next push can fill the consumer vector directly. Spill only the
+		// excess to the bounded ring, preserving FIFO across consecutive pushes.
+		l.offer = v
+		l.mu.Unlock()
+		err := l.wait(l.ready, d)
+		l.mu.Lock()
+		n := l.offered
+		l.offer, l.offered = nil, 0
+		if n != 0 {
+			// A concurrent close cannot discard a loan already handed to us.
+			if l.closed {
+				l.x.release(v[:n])
+				return 0, net.ErrClosed
+			}
+			l.creditReady()
+			return n, nil
+		}
+		if err != nil {
+			return 0, err
+		}
 	}
-	n := l.in.get(v)
-	l.creditReady()
-	l.mu.Unlock()
-	return n, nil
 }
 
 // The general net.Conn and single-packet APIs supply their own destination.

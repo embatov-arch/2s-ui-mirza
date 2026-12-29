@@ -1,14 +1,29 @@
 #!/usr/bin/env bash
-# Run from the checkout with the pinned box and candidate trees alongside this file.
 set -euo pipefail
-export CGO_ENABLED=1 GOWORK=off GOFLAGS="-mod=readonly -tags=with_quic,with_utls"
-export LD_LIBRARY_PATH="$PWD"
-(
- cd box
- git apply --check ../core.patch
- git apply ../core.patch
- git apply --check ../relay.patch
- git apply ../relay.patch
+source ci/go.env
+mode=${1:?expected dns, unit or binary}
+cd box
+case "$mode" in
+ dns)
+  git apply ../dns.patch
+  cp ../doh_test.go dns/transport/r1_test.go
+  exec go test -count=1 -timeout 30s -ldflags '-checklinkname=0' ./dns/transport -run '^TestR1' -v ;;
+ unit|binary) ;;
+ *) exit 2 ;;
+esac
+pkg=protocol/zeptun
+mkdir "$pkg"
+cp ../{inbound,router,exchange,batch,mmsg,stream}.go ../bind.c ../native-out/zeptun.h "$pkg/"
+cp ../native-out/libzeptun.so.1 "$pkg/libzeptun.so"
+if [[ $mode == unit ]]; then
+ for test in ../*_test.go; do
+   if [[ $test != ../doh_test.go ]]; then cp "$test" "$pkg/"; fi
+ done
+ exec go test -count=1 -timeout 30s -ldflags '-checklinkname=0' "./$pkg" -run '^TestR1' -v
+fi
+git apply ../core.patch ../dns.patch ../relay.patch
+cp ../selection.go route/r1_selection.go
+mkdir -p ../release
  python3 - <<'PY'
 from pathlib import Path
 p=Path("route/route.go")
@@ -51,19 +66,11 @@ s=s[:idx]+'''		if os.Getenv("R1_LAB") == "router" && metadata.Destination.Port =
 '''+s[idx:]
 p.write_text(s)
 PY
- gofmt -w route/route.go
- pkg=protocol/zeptun
- mkdir "$pkg"
- cp ../exchange.go ../stream.go ../batch.go ../inbound.go ../router.go ../router_test.go ../bind.c ../candidate/include/zeptun.h "$pkg/"
- cp ../libzeptun.so.1 "$pkg/libzeptun.so"
- cp ../doh_test.go dns/transport/r1_test.go
- go list -deps ./cmd/sing-box > ../results/go-deps.txt
- grep -Fx github.com/sagernet/sing-box/protocol/zeptun ../results/go-deps.txt
- if grep -Fx github.com/sagernet/sing-box/protocol/tun ../results/go-deps.txt; then exit 1; fi
- go list -deps -f '{{.ImportPath}} {{join .Imports " "}}' ./cmd/sing-box |
-   awk '{for(i=2;i<=NF;i++) if($i ~ /^github.com\/sagernet\/sing-tun(\/|$)/)print $1,"->",$i}' > ../results/sing-tun-imports.txt
- go test -count=1 -timeout 30s -ldflags '-checklinkname=0' "./$pkg" ./dns/transport -run '^TestR1' -v
- go build -ldflags '-checklinkname=0 -r $ORIGIN' -o ../sing-box ./cmd/sing-box
-)
-./sing-box check -c box.json
-./sing-box check -c peer.json
+gofmt -w route/route.go
+go list -deps -f '{{.ImportPath}} {{join .Imports " "}}' ./cmd/sing-box > ../release/imports.txt
+cut -d' ' -f1 ../release/imports.txt > ../release/go-deps.txt
+grep -Fx github.com/sagernet/sing-box/protocol/zeptun ../release/go-deps.txt
+if grep -Fx github.com/sagernet/sing-box/protocol/tun ../release/go-deps.txt; then exit 1; fi
+awk '{for(i=2;i<=NF;i++) if($i ~ /^github.com\/sagernet\/sing-tun(\/|$)/) print $1,"->",$i}' ../release/imports.txt > ../release/sing-tun-imports.txt
+rm ../release/imports.txt
+go build -ldflags '-checklinkname=0 -r $ORIGIN' -o ../release/sing-box ./cmd/sing-box

@@ -1,8 +1,7 @@
 diff --git a/route/conn.go b/route/conn.go
-index a5356f4..23c9388 100644
 --- a/route/conn.go
 +++ b/route/conn.go
-@@ -16,6 +16,7 @@ import (
+@@ -16,6 +16,7 @@
  
  	"github.com/sagernet/sing-box/adapter"
  	"github.com/sagernet/sing-box/common/dialer"
@@ -10,7 +9,7 @@ index a5356f4..23c9388 100644
  	"github.com/sagernet/sing-box/common/sniff"
  	"github.com/sagernet/sing-box/common/tlsfragment"
  	"github.com/sagernet/sing-box/common/tlsspoof"
-@@ -303,6 +304,26 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
+@@ -303,6 +304,26 @@
  	} else if metadata.RouteOriginalDestination.IsValid() && metadata.RouteOriginalDestination != metadata.Destination {
  		remotePacketConn = bufio.NewDestinationNATPacketConn(bufio.NewPacketConn(remotePacketConn), metadata.Destination, metadata.RouteOriginalDestination)
  	}
@@ -37,7 +36,7 @@ index a5356f4..23c9388 100644
  	if udpTimeout > 0 {
  		ctx, conn = canceler.NewPacketConn(ctx, conn, udpTimeout)
  	}
-@@ -330,7 +351,19 @@ func (m *ConnectionManager) deleteURLTestHistory(chain []adapter.Outbound, err e
+@@ -330,7 +351,19 @@
  }
  
  func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn, destination net.Conn, direction bool, relay *bufio.ConnRelay) {
@@ -58,3 +57,40 @@ index a5356f4..23c9388 100644
  	m.finishConnectionCopy(ctx, err, direction, relay)
  }
  
+diff --git a/route/route.go b/route/route.go
+--- a/route/route.go
++++ b/route/route.go
+@@ -104,10 +104,15 @@
+ 		N.CloseOnHandshakeFailure(conn, onClose, r.hijackDNSStream(ctx, conn, metadata))
+ 		return nil
+ 	}
++	selectedRule, prepared := r1Decision(conn)
+ 	if deadline.NeedAdditionalReadDeadline(conn) {
+ 		conn = deadline.NewConn(conn)
+ 	}
+-	selectedRule, _, buffers, _, err := r.matchRule(ctx, &metadata, conn, nil)
++	var buffers []*buf.Buffer
++	var err error
++	if !prepared {
++		selectedRule, _, buffers, _, err = r.matchRule(ctx, &metadata, conn, nil)
++	}
+ 	if err != nil {
+ 		buf.ReleaseMulti(buffers)
+ 		return err
+@@ -279,10 +284,15 @@
+ 	if metadata.InboundType == C.TypeTun && metadata.Protocol == C.ProtocolDNS {
+ 		return r.hijackDNSPacket(ctx, conn, nil, metadata, onClose)
+ 	}
++	selectedRule, prepared := r1Decision(conn)
+ 	if deadline.NeedAdditionalReadDeadline(conn) {
+ 		conn = deadline.NewPacketConn(bufio.NewNetPacketConn(conn))
+ 	}
+-	selectedRule, _, _, packetBuffers, err := r.matchRule(ctx, &metadata, nil, conn)
++	var packetBuffers []*N.PacketBuffer
++	var err error
++	if !prepared {
++		selectedRule, _, _, packetBuffers, err = r.matchRule(ctx, &metadata, nil, conn)
++	}
+ 	if err != nil {
+ 		N.ReleaseMultiPacketBuffer(packetBuffers)
+ 		return err

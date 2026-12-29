@@ -169,15 +169,17 @@ func (z *Inbound) transfer(c io.Closer) int {
 // Everything else, including DNS, sniffing and rejections, uses the full router.
 func (z *Inbound) open(ctx context.Context, meta adapter.InboundContext, shared *C.uint8_t) int {
 	var out adapter.Outbound
+	var d decision
 	mode := os.Getenv("R1_LAB")
 	if z.simpleRoutes && mode != "bridge" && mode != "router" {
-		d := z.router.PreMatch(meta, nil)
-		if d.Action == adapter.PreMatchContinue && d.Outbound != nil && d.Outbound.Type() == "direct" {
-			out = d.Outbound
+		var err error
+		d, out, err = z.prepare(ctx, &meta)
+		if err != nil {
+			return z.fail(err)
 		}
 	}
 	if out == nil {
-		fd := z.handoff(meta)
+		fd := z.handoff(meta, d)
 		if fd >= 0 && meta.Network == "udp" {
 			*shared = 1
 			z.udp.Add(1)

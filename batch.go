@@ -7,15 +7,12 @@ import (
 	"io"
 	"net"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unsafe"
 
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-	"golang.org/x/net/ipv4"
-	"golang.org/x/net/ipv6"
 	"golang.org/x/sys/unix"
 )
 
@@ -52,31 +49,10 @@ func (p *packets) WritePacket(b *buf.Buffer, from M.Socksaddr) error {
 
 // Only the already selected, unmodified direct UDP socket may use offload.
 // Every other outbound keeps its own framing, encryption and address mapping.
-type batchedUDP interface {
-	WriteBatch([]ipv4.Message, int) (int, error)
-	ReadBatch([]ipv4.Message, int) (int, error)
-}
-
 func (p *packets) R1Relay(ctx context.Context, remote net.PacketConn, raw *net.UDPConn, timeout time.Duration, onClose N.CloseHandlerFunc) {
-	var batch batchedUDP
-	if raw != nil {
-		if p.dst.Addr.Is4() {
-			batch = ipv4.NewPacketConn(raw)
-		} else {
-			batch = ipv6.NewPacketConn(raw)
-		}
-		if sc, err := raw.SyscallConn(); err == nil {
-			_ = sc.Control(func(fd uintptr) { _ = unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 1) })
-		}
-	}
+	batch := openBatch(raw, p.dst.AddrPort())
+	p.setIdle(timeout)
 	var once sync.Once
-	var last atomic.Int64
-	start := time.Now()
-	touch := func() {
-		if timeout > 0 {
-			last.Store(int64(time.Since(start)))
-		}
-	}
 	end := func(err error) {
 		once.Do(func() {
 			p.Close()
@@ -87,33 +63,30 @@ func (p *packets) R1Relay(ctx context.Context, remote net.PacketConn, raw *net.U
 		})
 	}
 	go func() {
-		var timer *time.Timer
-		var tick <-chan time.Time
-		if timeout > 0 {
-			timer = time.NewTimer(timeout)
-			defer timer.Stop()
-			tick = timer.C
-		}
-		for {
-			select {
-			case <-ctx.Done():
-				end(ctx.Err())
-				return
-			case <-p.done:
-				end(net.ErrClosed)
-				return
-			case <-tick:
-				left := timeout - time.Since(start) + time.Duration(last.Load())
-				if left <= 0 {
-					end(context.DeadlineExceeded)
-					return
-				}
-				timer.Reset(left)
-			}
+		select {
+		case <-ctx.Done():
+			end(ctx.Err())
+		case <-p.done:
+			end(net.ErrClosed)
 		}
 	}()
-	go func() { end(p.upload(remote, batch, touch)) }()
-	go func() { end(p.download(remote, batch, touch)) }()
+	go func() { end(p.upload(remote, batch)) }()
+	go func() { end(p.download(remote, batch)) }()
+}
+
+// Deliver the policy deadline once on the ordinary eventfd. R1 observes
+// traffic in both directions already, including when Go is blocked on I/O.
+func (l *link) setIdle(timeout time.Duration) {
+	if timeout <= 0 {
+		return
+	}
+	ms := uint64((timeout-1)/time.Millisecond) + 1
+	l.mu.Lock()
+	if !l.closed && !l.detached {
+		l.idleMS = uint32(min(ms, uint64(^uint32(0))))
+		l.wake()
+	}
+	l.mu.Unlock()
 }
 
 func segmentControl(dst []byte, size uint16) []byte {
@@ -167,18 +140,23 @@ func (p *packets) writeViews(c net.PacketConn, addr net.Addr, s span) error {
 }
 
 type sender struct {
-	p       *packets
-	dst     net.Addr
-	remote  net.PacketConn
-	batch   batchedUDP
-	msgs    [burst]ipv4.Message
-	parts   [burst][1][]byte
-	control [burst][32]byte
-	noGSO   bool
+	p      *packets
+	dst    net.Addr
+	remote net.PacketConn
+	batch  *batchSocket
+	tx     *batchWriter
+	noGSO  bool
+}
+type batchWriter struct {
+	batchIO
+	msgs    [burst]mmsg
+	entries [burst]batchEntry
 }
 
+// Partial sends commit only their prefix. If GSO is rejected, expand just
+// the remaining frames into iovecs and keep using sendmmsg.
 func (w *sender) send(v []span) error {
-	if w.batch == nil || w.noGSO {
+	if w.batch == nil {
 		for _, s := range v {
 			if err := w.p.writeViews(w.remote, w.dst, s); err != nil {
 				return err
@@ -186,40 +164,88 @@ func (w *sender) send(v []span) error {
 		}
 		return nil
 	}
-	for i, s := range v {
-		w.parts[i][0] = s.bytes()
-		m := &w.msgs[i]
-		*m = ipv4.Message{Buffers: w.parts[i][:], Addr: w.dst}
-		if s.segment > 0 && uint32(s.segment) < s.size {
-			m.OOB = segmentControl(w.control[i][:], s.segment)
-		}
+	if w.tx == nil {
+		w.tx = new(batchWriter)
 	}
-	for i := 0; i < len(v); {
-		n, err := w.batch.WriteBatch(w.msgs[i:len(v)], 0)
-		// sendmmsg can report -1 on failure. Retry only the unsent suffix.
-		if n < 0 {
-			n = 0
+	for len(v) > 0 {
+		if w.noGSO {
+			return w.plain(v)
 		}
-		for _, m := range w.msgs[i : i+n] {
-			if len(m.OOB) > 0 {
-				w.p.x.gso.Add(1)
+		for i, s := range v {
+			m, e := &w.tx.msgs[i], &w.tx.entries[i]
+			e.bind(m, s, &w.batch.peer, w.batch.length)
+			if s.segment > 0 && uint32(s.segment) < s.size {
+				control := segmentControl(e.control[:], s.segment)
+				m.hdr.Control = &control[0]
+				m.hdr.SetControllen(len(control))
 			}
 		}
-		i += n
+		n, err := w.flush(w.tx.msgs[:len(v)])
 		if err != nil {
-			if i < len(v) && len(w.msgs[i].OOB) > 0 && (errors.Is(err, unix.EIO) || errors.Is(err, unix.EMSGSIZE) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP)) {
+			if n < len(v) && w.tx.msgs[n].hdr.Control != nil && (errors.Is(err, unix.EIO) || errors.Is(err, unix.EMSGSIZE) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOPROTOOPT)) {
 				w.noGSO = true
-				return w.send(v[i:])
+				v = v[n:]
+				continue
 			}
 			return err
 		}
-		if n == 0 {
-			return io.ErrNoProgress
-		}
+		return nil
 	}
 	return nil
 }
-func (p *packets) upload(remote net.PacketConn, batch batchedUDP, touch func()) error {
+func (w *sender) flush(msgs []mmsg) (int, error) {
+	i := 0
+	for i < len(msgs) {
+		n, err := w.tx.run(w.batch, msgs[i:], false, nil)
+		if err != nil {
+			return i, err
+		}
+		if n == 0 {
+			return i, io.ErrNoProgress
+		}
+		if n > 1 {
+			w.p.x.txBatches.Add(1)
+		}
+		var grouped uint64
+		for j := i; j < i+n; j++ {
+			if msgs[j].hdr.Control != nil {
+				grouped++
+			}
+		}
+		if grouped != 0 {
+			w.p.x.gso.Add(grouped)
+		}
+		i += n
+	}
+	return i, nil
+}
+func (w *sender) plain(v []span) error {
+	n := 0
+	for _, s := range v {
+		for {
+			part := s
+			if s.segment > 0 {
+				part.size = min(s.size, uint32(s.segment))
+			}
+			w.tx.entries[n].bind(&w.tx.msgs[n], part, &w.batch.peer, w.batch.length)
+			n++
+			if n == burst {
+				if _, err := w.flush(w.tx.msgs[:n]); err != nil {
+					return err
+				}
+				n = 0
+			}
+			if s.size == part.size {
+				break
+			}
+			s.data = unsafe.Add(s.data, part.size)
+			s.size -= part.size
+		}
+	}
+	_, err := w.flush(w.tx.msgs[:n])
+	return err
+}
+func (p *packets) upload(remote net.PacketConn, batch *batchSocket) error {
 	w := sender{p: p, remote: remote, batch: batch, dst: p.dst.UDPAddr()}
 	var spans [burst]span
 	for {
@@ -233,73 +259,104 @@ func (p *packets) upload(remote net.PacketConn, batch batchedUDP, touch func()) 
 			return err
 		}
 		p.x.udpUp.Add(uint64(n))
-		touch()
 	}
 }
-func (p *packets) download(remote net.PacketConn, batch batchedUDP, touch func()) error {
-	const width = 16
-	var v [width]span
-	var msgs [width]ipv4.Message
-	var parts [width][1][]byte
-	var control [width][128]byte
-	// Idle sessions keep one slot. Grow only when there is actual traffic.
+
+const readWidth = 16
+
+type batchReader struct {
+	batchIO
+	msgs    [readWidth]mmsg
+	entries [readWidth]batchEntry
+	names   [readWidth]unix.RawSockaddrInet6
+}
+
+func (r *batchReader) read(p *packets, b *batchSocket, v []span) (int, int, error) {
+	limit := len(v)
+	for i, s := range v {
+		m, e := &r.msgs[i], &r.entries[i]
+		e.bind(m, s, &r.names[i], unix.SizeofSockaddrInet6)
+		m.hdr.Control = &e.control[0]
+		m.hdr.SetControllen(len(e.control))
+	}
+	n, err := r.run(b, r.msgs[:limit], true, func() {
+		// Don't pin the entire receive window while parked on the netpoller.
+		p.x.release(v[1:limit])
+		limit = 1
+	})
+	p.x.release(v[n:limit])
+	if err != nil {
+		return 0, 1, err
+	}
+	if n == 0 {
+		return 0, 1, io.ErrNoProgress
+	}
+	if n > 1 {
+		p.x.rxBatches.Add(1)
+	}
+	want := n
+	if n == limit && !r.single {
+		want = min(readWidth, n*2)
+	}
+	used := 0
+	for i := 0; i < n; i++ {
+		m, s := &r.msgs[i], v[i]
+		h := &m.hdr
+		if h.Flags&(unix.MSG_TRUNC|unix.MSG_CTRUNC) != 0 || m.size > min(s.size, 65535) || !b.accepts(&r.names[i], h.Namelen) || h.Controllen > 64 {
+			p.x.release(v[i : i+1])
+			continue
+		}
+		seg, e := groSize(r.entries[i].control[:h.Controllen])
+		if e != nil {
+			p.x.release(v[i : i+1])
+			continue
+		}
+		s.size, s.segment = m.size, seg
+		if seg != 0 {
+			p.x.gro.Add(1)
+		}
+		v[used] = s
+		used++
+	}
+	return used, want, nil
+}
+
+func (p *packets) download(remote net.PacketConn, batch *batchSocket) error {
+	var v [readWidth]span
+	var rx *batchReader
+	if batch != nil {
+		rx = new(batchReader)
+	}
 	want := 1
 	for {
 		limit, err := p.reserve(v[:want])
 		if err != nil {
 			return err
 		}
-		var n int
+		n := 0
 		if batch == nil {
-			m := &msgs[0]
-			*m = ipv4.Message{}
-			m.N, m.Addr, err = remote.ReadFrom(v[0].bytes())
-			if err == nil {
-				n = 1
-			}
-		} else {
-			for i, s := range v[:limit] {
-				parts[i][0] = s.bytes()
-				msgs[i] = ipv4.Message{Buffers: parts[i][:], OOB: control[i][:]}
-			}
-			n, err = batch.ReadBatch(msgs[:limit], 0)
-			if n == limit {
-				want = min(width, limit*2)
-			} else {
-				want = max(1, n)
-			}
-		}
-		if err != nil {
-			p.x.release(v[:limit])
-			return err
-		}
-		p.x.release(v[n:limit])
-		used := 0
-		for i, m := range msgs[:n] {
-			s := v[i]
-			if m.Flags&(unix.MSG_TRUNC|unix.MSG_CTRUNC) != 0 || m.N > 65535 || m.N < 0 || m.Addr == nil || M.SocksaddrFromNet(m.Addr).Unwrap() != p.dst.Unwrap() {
-				p.x.release(v[i : i+1])
-				continue
-			}
-			segment, err := groSize(m.OOB[:m.NN])
+			size, addr, err := remote.ReadFrom(v[0].bytes())
 			if err != nil {
-				p.x.release(v[i : i+1])
-				continue
-			}
-			s.size = uint32(m.N)
-			s.segment = segment
-			if segment > 0 {
-				p.x.gro.Add(1)
-			}
-			v[used] = s
-			used++
-		}
-		if used > 0 {
-			if _, err = p.send(v[:used]); err != nil {
+				p.x.release(v[:1])
 				return err
 			}
-			p.x.udpDown.Add(uint64(used))
-			touch()
+			if addr == nil || size < 0 || size > 65535 || M.SocksaddrFromNet(addr).Unwrap() != p.dst.Unwrap() {
+				p.x.release(v[:1])
+				continue
+			}
+			v[0].size = uint32(size)
+			n = 1
+		} else {
+			n, want, err = rx.read(p, batch, v[:limit])
+			if err != nil {
+				return err
+			}
+		}
+		if n > 0 {
+			if _, err = p.send(v[:n]); err != nil {
+				return err
+			}
+			p.x.udpDown.Add(uint64(n))
 		}
 	}
 }

@@ -1,105 +1,278 @@
-name: R1 shared TCP and UDP
+name: R1 · Linux components
 on:
   push:
     branches: [experiment/zeptun-r1-direct-quick]
-    paths: ['*.go','*.c','*.json','*.py','*.patch','*.sh','.github/workflows/zeptun-r1-direct-quick.yml']
+    paths: ['*.go','*.c','*.json','*.py','*.patch','build.sh','ci/*.sh','ci/*.env','.github/workflows/zeptun-r1-direct-quick.yml']
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        description: Run selected checks or measure throughput
+        options: [quick, benchmark, all]
+        default: quick
 permissions:
   contents: read
 jobs:
-  compare:
+  plan:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    outputs:
+      native: ${{ steps.inputs.outputs.native }}
+      binary: ${{ steps.inputs.outputs.binary }}
+      zig: ${{ steps.inputs.outputs.zig }}
+      go: ${{ steps.inputs.outputs.go }}
+      zeptun: ${{ steps.inputs.outputs.zeptun }}
+      singbox: ${{ steps.inputs.outputs.singbox }}
+      iperf: ${{ steps.inputs.outputs.iperf }}
+      unit: ${{ steps.inputs.outputs.unit }}
+      dns: ${{ steps.inputs.outputs.dns }}
+      package: ${{ steps.inputs.outputs.package }}
+      policy: ${{ steps.inputs.outputs.policy }}
+      fd: ${{ steps.inputs.outputs.fd }}
+      perf: ${{ steps.inputs.outputs.perf }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: inputs
+        env:
+          BENCH_REQUEST: ${{ contains(github.event.head_commit.message, '[r1-bench]') }}
+          BEFORE: ${{ github.event.before }}
+          MODE: ${{ inputs.mode || 'push' }}
+        run: bash ci/plan.sh >> "$GITHUB_OUTPUT"
+
+  native:
+    name: Zeptun · libzeptun.so
+    needs: plan
+    if: needs.plan.outputs.unit == 'true' || needs.plan.outputs.package == 'true'
+    outputs:
+      header: ${{ steps.abi.outputs.header }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/cache@v4
+        id: lib
+        with:
+          path: native-out
+          key: ${{ needs.plan.outputs.native }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: steps.lib.outputs.cache-hit != 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: steps.lib.outputs.cache-hit != 'true'
+        with:
+          repository: Noisemux/zeptun
+          ref: ${{ needs.plan.outputs.zeptun }}
+          path: candidate
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        if: steps.lib.outputs.cache-hit != 'true'
+        with:
+          version: ${{ needs.plan.outputs.zig }}
+      - if: steps.lib.outputs.cache-hit != 'true'
+        run: bash ci/native.sh
+      - id: abi
+        run: echo "header=$(sha256sum native-out/zeptun.h | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r1-native-linux
+          path: native-out/
+          if-no-files-found: error
+          retention-days: 7
+
+  dns:
+    name: DoH · concurrent deadlines
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: plan
+    if: needs.plan.outputs.dns == 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: Noisemux/zeptun
-          ref: ec93fcce9b5554bfc420f04fb22b5ed57cc1a41c
-          path: candidate
+          repository: SagerNet/sing-box
+          ref: ${{ needs.plan.outputs.singbox }}
+          path: box
           persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: ${{ needs.plan.outputs.go }}
+          cache-dependency-path: |
+            box/go.sum
+            dns.patch
+      - name: Test only the affected package
+        run: bash build.sh dns
+
+  unit:
+    name: R1 · routing and buffer tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: [plan, native]
+    if: needs.plan.outputs.unit == 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: r1-native-linux
+          path: native-out
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: SagerNet/sing-box
-          ref: ad93cbc1c4088f025dcc57842f66e76cb8c29085
+          ref: ${{ needs.plan.outputs.singbox }}
           path: box
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: esnet/iperf
-          ref: acc0ed500fb2c421999948a72bb6a9e05af528d8
-          path: iperf
-          persist-credentials: false
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
-        with:
-          version: '0.17.1'
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
-          go-version: '1.27.4'
-          cache-dependency-path: box/go.sum
-      - name: Verify R1 sources
+          go-version: ${{ needs.plan.outputs.go }}
+          cache-dependency-path: |
+            box/go.sum
+            ci/go.env
+      - name: Test only the affected package
+        run: bash build.sh unit
+
+  binary:
+    name: sing-box · package Linux x86-64-v3
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: [plan, native]
+    if: needs.plan.outputs.package == 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        id: box
+        with:
+          path: release
+          key: ${{ needs.plan.outputs.binary }}-${{ needs.native.outputs.header }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: r1-native-linux
+          path: native-out
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: steps.box.outputs.cache-hit != 'true'
+        with:
+          repository: SagerNet/sing-box
+          ref: ${{ needs.plan.outputs.singbox }}
+          path: box
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        if: steps.box.outputs.cache-hit != 'true'
+        with:
+          go-version: ${{ needs.plan.outputs.go }}
+          cache-dependency-path: |
+            box/go.sum
+            build.sh
+      - name: Link the Linux executable
+        if: steps.box.outputs.cache-hit != 'true'
+        run: bash build.sh binary
+      - name: Package current scripts with the compiled components
         run: |
           set -euo pipefail
-          mkdir results
-          git ls-files -- . ':(exclude)shoes/**' ':(exclude).github/workflows/shoes.yml' | LC_ALL=C sort > results/lab-tree.txt
-          diff -u <(printf '%s\n' .github/workflows/zeptun-r1-direct-quick.yml batch.go bench.py bind.c box.json build.sh core.patch doh_test.go exchange.go fd_test.py inbound.go lab.json peer.json probe.py r1.patch relay.patch router.go router_test.go stream.go) results/lab-tree.txt
-          sha256sum r1.patch core.patch relay.patch > results/patches.txt
-          cd candidate
-          git apply --check ../r1.patch
-          git apply ../r1.patch
-          git diff --name-only > ../results/baseline-files.txt
-          diff -u <(printf '%s\n' build.zig src/device/linux.zig src/ffi/ffi.zig src/handler/handler.zig src/packet/pool.zig src/stack/tcp.zig src/stack/udp.zig) ../results/baseline-files.txt
-      - name: Build candidate separately and audit Go dependencies
+          mkdir bin
+          cp release/sing-box native-out/libzeptun.so.1 bench.py probe.py lab.json box.json peer.json bin/
+          chmod +x bin/sing-box
+          (cd bin && sha256sum sing-box libzeptun.so.1 > SHA256SUMS)
+          cp release/*.txt bin/
+          tar czf linux-amd64-v3.tar.gz bin
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r1-shared-linux
+          path: linux-amd64-v3.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  integration:
+    name: Selected TUN checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: [plan, binary]
+    if: "!cancelled() && needs.binary.result == 'success' && (needs.plan.outputs.fd == 'true' || needs.plan.outputs.policy == 'true')"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: r1-shared-linux
+      - name: Extract compiled components
         run: |
-          set -euo pipefail
-          (cd candidate && git diff > ../results/candidate.patch && zig build boxlib -Dtarget=x86_64-linux-gnu -Dcpu=x86_64_v3 -Doptimize=fast)
-          cp -L candidate/zig-out/lib/libzeptun.so libzeptun.so.1
-          bash build.sh
+          tar xzf linux-amd64-v3.tar.gz
+          cp fd_test.py bin/
+      - name: FD, DNS and UDP through the shared bridge
+        if: needs.plan.outputs.fd == 'true'
+        working-directory: bin
+        run: |
+          ./sing-box check -c box.json
           R1_LAB=router python3 -B fd_test.py ./sing-box
-          sha256sum sing-box libzeptun.so.1 > results/SHA256SUMS.txt
-          ldd ./sing-box
-          mkdir results/bin
-          cp bench.py probe.py sing-box lab.json box.json peer.json libzeptun.so.1 results/bin/
-          (cd results && tar czf linux-amd64-v3.tar.gz bin)
-      - name: Prepare iperf3 on GitHub runner
+      - name: Direct, VLESS, GSO tail, DNS and reject with prepared rules
+        if: needs.plan.outputs.policy == 'true'
+        working-directory: bin
         run: |
-          set -euo pipefail
-          cd iperf
-          ./configure --disable-shared --without-openssl > ../results/configure.log
-          make -j"$(nproc)" -C src iperf3 > ../results/make.log
-          install -m755 src/iperf3 /tmp/iperf-r1
-          /tmp/iperf-r1 --help > ../results/help.txt
-          grep -F -- --gsro ../results/help.txt
-      - name: Compare shared TCP and UDP before and after route selection
-        timeout-minutes: 14
-        run: |
-          set -euo pipefail
+          ./sing-box check -c peer.json
           if [[ ! -c /dev/net/tun ]]; then sudo modprobe tun; fi
-          lscpu > results/cpu.txt
-          sudo timeout -k 8s 780s python3 -B -u bench.py /tmp/iperf-r1 bridge router
-      - name: Publish measurements
-        if: always()
+          sudo timeout -k 5s 45s python3 -Bu bench.py unused policy
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: failure()
+        with:
+          name: r1-integration-logs
+          path: bin/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  performance:
+    name: Manual · iperf3 bridge and router
+    needs: [plan, binary]
+    if: "!cancelled() && needs.binary.result == 'success' && needs.plan.outputs.perf == 'true'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: r1-shared-linux
+      - run: tar xzf linux-amd64-v3.tar.gz
+      - uses: actions/cache@v4
+        id: perf
+        with:
+          path: tools/iperf3
+          key: iperf-linux-ubuntu24-nossl-${{ needs.plan.outputs.iperf }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: steps.perf.outputs.cache-hit != 'true'
+        with:
+          repository: esnet/iperf
+          ref: ${{ needs.plan.outputs.iperf }}
+          path: iperf
+          persist-credentials: false
+      - if: steps.perf.outputs.cache-hit != 'true'
         run: |
-          {
-            echo '### Zeptun R1 + sing-box, Linux namespaces'
-            echo 'TCP 1/4 streams. UDP 1350 bytes with and without --gsro. Uncapped peak and loss-limited retest.'
-            echo '~~~'
-            if [[ -s summary ]]; then cat summary; else echo 'Incomplete run'; tail -15 rows.jsonl || true; fi
-            echo '~~~'
-          } >> "$GITHUB_STEP_SUMMARY"
+          (cd iperf && ./configure --disable-shared --without-openssl && make -j"$(nproc)" -C src iperf3)
+          install -D -m755 iperf/src/iperf3 tools/iperf3
+      - name: Measure both routes
+        working-directory: bin
+        run: |
+          if [[ ! -c /dev/net/tun ]]; then sudo modprobe tun; fi
+          lscpu > cpu.txt
+          sudo timeout -k 8s 780s python3 -Bu bench.py "$GITHUB_WORKSPACE/tools/iperf3" bridge router
+      - if: always()
+        run: |
+          if [[ -s bin/summary ]]; then
+            { echo '~~~'; cat bin/summary; echo '~~~'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: r1-shared-linux
+          name: r1-measurements
           path: |
-            results/*.txt
-            results/*.log
-            results/*.patch
-            results/*.tar.gz
-            summary
-            rows.jsonl
-            *.log
-            *-DN.json
-            *-UP.json
+            bin/cpu.txt
+            bin/summary
+            bin/rows.jsonl
+            bin/*.log
+            bin/*-DN.json
+            bin/*-UP.json
           retention-days: 7

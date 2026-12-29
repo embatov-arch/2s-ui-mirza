@@ -106,8 +106,8 @@ def bench(tag):
             ip(ns,'link','set','eth0','up')
         ip(C,'route','add','default','via',server)
         ip(C,'rule','add','pref','100','uidrange','65534-65534','lookup','200')
-        peer=spawn(S,'iperf',I,'-s','-B',server,'-p','5201')
-        if tag=='router':
+        peer=None if tag=='policy' else spawn(S,'iperf',I,'-s','-B',server,'-p','5201')
+        if tag in ('router','policy'):
             spawn(S,'peer','./sing-box','run','-c','peer.json')
             spawn(S,'echo','python3','-B','-u','probe.py','server')
         p=spawn(C,'engine','./sing-box','run','-c','box.json')
@@ -118,7 +118,7 @@ def bench(tag):
         for uid,dev in [('65534','tun0'),('0','eth0')]:
             if 'dev '+dev not in ip(C,'route','get',server,'uid',uid):
                 raise RuntimeError('incorrect route')
-        for down in (False,True):
+        for down in (() if tag=='policy' else (False,True)):
             for streams in (1,4):
                 rows.append(test(p,peer,tag,'TCP',down,parallel=streams,seconds=4))
             for kind in ('UDP','GSRO'):
@@ -129,7 +129,7 @@ def bench(tag):
                     with open('summary','a') as f:print('INCOMPLETE',tag,kind,down,err,file=f)
                     failed.append(tag+'-'+kind+'-'+str(down))
         # A short functional check only. Keep protocol traffic out of iperf timings.
-        if tag=='router':
+        if tag in ('router','policy'):
             try:
                 sp.run(['ip','netns','exec',C,'setpriv','--reuid=65534','--regid=65534','--clear-groups',
                         'python3','-I','-u','-c',Path('probe.py').read_text(),'client'],check=True,timeout=15)
@@ -151,6 +151,9 @@ def bench(tag):
     direct,tcp,udp=map(int,counts.groups())
     if tag in ('native','raw'):
         if any((direct,tcp,udp,int(m[1]),int(m[2]))):raise RuntimeError('unexpected Go traffic')
+    elif tag=='policy':
+        if not (direct and tcp and udp):raise RuntimeError('policy path mismatch')
+        if '19203 (' in Path('policy-echo.log').read_text():raise RuntimeError('reject reached echo')
     elif tag=='fast':
         if not direct or tcp or udp:raise RuntimeError('fast path mismatch')
     else:
@@ -183,7 +186,7 @@ if __name__=='__main__':
     Path('summary').write_text('Gbit/s: path mode dir peak_RX confirmed_5s_loss<=0.1% peak_retr_or_loss% engine_CPU%\n')
     failed=[]
     for tag in (sys.argv[2:] or ['raw','native','fast','bridge','router']):
-        if tag not in ('raw','native','fast','bridge','router'): sys.exit('invalid mode')
+        if tag not in ('raw','native','fast','bridge','router','policy'): sys.exit('invalid mode')
         try:bench(tag)
         except Exception as e:
             import traceback

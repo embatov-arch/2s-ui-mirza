@@ -1,8 +1,7 @@
 diff --git a/build.zig b/build.zig
-index 63ba25f..9aa54e4 100644
 --- a/build.zig
 +++ b/build.zig
-@@ -247,6 +247,8 @@ pub fn build(b: *std.Build) void {
+@@ -247,6 +247,8 @@
      const main = makeArtifacts(b, target, optimize, overrides, strip);
      b.modules.put(b.graph.arena, "zeptun", main.engine) catch @panic("OOM");
      b.installArtifact(main.static_lib);
@@ -12,10 +11,9 @@ index 63ba25f..9aa54e4 100644
      b.getInstallStep().dependOn(&b.addInstallHeaderFile(b.path("include/zeptun.h"), "zeptun.h").step);
  
 diff --git a/src/device/linux.zig b/src/device/linux.zig
-index 7972e29..9972d1e 100644
 --- a/src/device/linux.zig
 +++ b/src/device/linux.zig
-@@ -681,7 +681,7 @@ pub fn Queue(comptime W: type) type {
+@@ -681,7 +681,7 @@
                      total += p.len;
                  }
                  const r = sys.writev(q.fd, iov[0 .. parts.len + 1]);
@@ -25,10 +23,9 @@ index 7972e29..9972d1e 100644
                      w.counters.add(.tx_bytes, total - q.vnet_len);
                  }
 diff --git a/src/ffi/ffi.zig b/src/ffi/ffi.zig
-index 8f7ef5b..c0e6db5 100644
 --- a/src/ffi/ffi.zig
 +++ b/src/ffi/ffi.zig
-@@ -435,3 +435,61 @@ test "a device fd set after a toml config switches the device kind" {
+@@ -435,3 +435,59 @@
      try std.testing.expectEqual(config.DeviceKind.fd, h.engine.cfg.device.kind);
      try std.testing.expectEqual(@as(i32, 7), h.engine.cfg.device.fd);
  }
@@ -44,7 +41,6 @@ index 8f7ef5b..c0e6db5 100644
 +// Reverse direction: the socket reader writes into native buffers. They travel
 +// through the normal TCP retransmit queue or UDP TUN writer before recycling.
 +const ReplyPool = struct {
-+    lock: zeptun.queue.SpinLock = .{},
 +    pool: zeptun.packet.pool.Pool,
 +};
 +
@@ -59,8 +55,7 @@ index 8f7ef5b..c0e6db5 100644
 +}
 +
 +export fn r1_acquire(p: *ReplyPool, out: [*]zeptun.handler.Span, count: u32) callconv(.c) u32 {
-+    p.lock.lock();
-+    defer p.lock.unlock();
++    // exchange.gate serializes the sole consumer. Returns use putRemote.
 +    if (p.pool.remote.load(.unordered) != null) _ = p.pool.drainRemote();
 +    for (out[0..count], 0..) |*span, i| {
 +        const b = p.pool.get() orelse return @intCast(i);
@@ -91,10 +86,9 @@ index 8f7ef5b..c0e6db5 100644
 +    h.engine.wait();
 +}
 diff --git a/src/handler/handler.zig b/src/handler/handler.zig
-index 5c73568..98d34c0 100644
 --- a/src/handler/handler.zig
 +++ b/src/handler/handler.zig
-@@ -18,6 +18,49 @@ pub const Owner = enum(u8) { tcp, system, udp, redirect };
+@@ -18,6 +18,49 @@
  
  pub const early_iov = 8;
  
@@ -115,7 +109,7 @@ index 5c73568..98d34c0 100644
 +    }
 +};
 +pub const PushFn = *const fn (c_int, [*]const Span, u32) callconv(.c) c_int;
-+pub const PullFn = *const fn (c_int, [*]Span, u32, u32) callconv(.c) c_int;
++pub const PullFn = *const fn (c_int, [*]Span, u32, u32, ?*u32) callconv(.c) c_int;
 +pub const CloseFn = *const fn (c_int) callconv(.c) void;
 +pub var sb_push: ?PushFn = null;
 +pub var sb_pull: ?PullFn = null;
@@ -144,7 +138,7 @@ index 5c73568..98d34c0 100644
  pub fn Dial(comptime W: type) type {
      return struct {
          const Self = @This();
-@@ -32,6 +75,9 @@ pub fn Dial(comptime W: type) type {
+@@ -32,6 +75,9 @@
          bound: ?addr.Endpoint = null,
          owner: Owner = .tcp,
          phase: Phase = .idle,
@@ -154,15 +148,17 @@ index 5c73568..98d34c0 100644
          expect: Expect = .method,
          cmd: socks5.Command = .connect,
          pipelined: bool = false,
-@@ -154,6 +200,7 @@ pub const PendingQueue = struct {
- const tx_batch = 64;
+@@ -160,7 +206,8 @@
+     dst: addr.Endpoint,
+ };
  
- pub const TxItem = struct {
-+    segment: u16 = 0,
-     buf: *pool.Buffer,
-     off: u32,
-     len: u32,
-@@ -210,6 +257,7 @@ pub fn UdpState(comptime W: type) type {
+-pub const TxQueue = struct {
++pub const TxQueue = union {
++    shared: [tx_batch]Span,
+     items: [tx_batch]TxItem,
+ };
+ 
+@@ -210,6 +257,7 @@
          ctrl_c: W.Loop.Completion = .{},
          ctrl_byte: [4]u8 = undefined,
          fake_dst: ?addr.Endpoint = null,
@@ -170,10 +166,11 @@ index 5c73568..98d34c0 100644
          tos: u8 = 0,
          ready: bool = false,
          closing: bool = false,
-@@ -441,6 +489,23 @@ pub fn Handler(comptime W: type) type {
+@@ -440,6 +488,23 @@
+                     if (h.warm_ready[@backingInt(WarmKind.tcp)] == 0) h.refill(w);
                      return;
                  }
-             }
++            }
 +            if (owner == .tcp and sb_open != null) {
 +                var framed: u8 = 0;
 +                const signal = sbOpen(6, d.sb_source, d.target, &framed);
@@ -190,11 +187,10 @@ index 5c73568..98d34c0 100644
 +                w.loop.submit(&b.c);
 +                w.wheel.schedule(&b.timer, w.now() + h.connect_timeout_ms);
 +                return;
-+            }
+             }
              const e = h.openFresh(w, d);
              if (e != .success) return h.finish(w, d, e);
-             w.loop.submit(&b.c);
-@@ -871,6 +936,33 @@ pub fn Handler(comptime W: type) type {
+@@ -871,6 +936,33 @@
              const d: *D = @ptrCast(@alignCast(ud.?));
              const w = workerOf(loop);
              const h = &w.handler;
@@ -228,7 +224,7 @@ index 5c73568..98d34c0 100644
              if (d.aborted) {
                  h.finish(w, d, .canceled);
                  return .disarm;
-@@ -1038,7 +1130,7 @@ pub fn Handler(comptime W: type) type {
+@@ -1038,7 +1130,7 @@
              return .disarm;
          }
  
@@ -237,7 +233,7 @@ index 5c73568..98d34c0 100644
              s.* = .{ .family = family, .tos = if (h.cfg.handler.preserve_dscp) tos else 0 };
              if (h.kind == .socks5 and !bypass and build_options.enable_socks5) {
                  if (h.cfg.handler.socks5.udp == .disabled) return false;
-@@ -1056,15 +1148,24 @@ pub fn Handler(comptime W: type) type {
+@@ -1056,15 +1148,24 @@
                  h.dialTcp(w, &s.ctrl, .{ .addr = h.cfg.handler.socks5.server.addr, .port = 0 }, .udp);
                  return true;
              }
@@ -269,18 +265,22 @@ index 5c73568..98d34c0 100644
                  sys.close(fd);
                  return false;
              };
-@@ -1416,6 +1517,23 @@ pub fn Handler(comptime W: type) type {
+@@ -1414,6 +1515,25 @@
+                     return .disarm;
+                 }
                  W.onUdpUpstreamGone(w, s);
-                 return .disarm;
-             }
++                return .disarm;
++            }
 +            if (s.box_peer) |peer| {
 +                consumeWake(s.fd);
 +                var spans: [64]Span = undefined;
-+                const count = sb_pull.?(s.fd, &spans, spans.len, 0xffffffff);
++                var idle_ms: u32 = 0;
++                const count = sb_pull.?(s.fd, &spans, spans.len, 0xffffffff, &idle_ms);
 +                if (count < 0) {
 +                    W.onUdpUpstreamGone(w, s);
 +                    return .disarm;
 +                }
++                if (idle_ms != 0) w.udp.setIdle(w, s, idle_ms);
 +                for (spans[0..@intCast(count)]) |span| {
 +                    const b = span.token;
 +                    b.len = span.len;
@@ -288,12 +288,10 @@ index 5c73568..98d34c0 100644
 +                    W.onUdpDatagram(w, s, peer, b, span.seg);
 +                }
 +                h.armRecv(w, s);
-+                return .disarm;
-+            }
+                 return .disarm;
+             }
              if (s.stream) {
-                 if (!h.streamRead(w, s)) {
-                     W.onUdpUpstreamGone(w, s);
-@@ -1707,7 +1825,11 @@ pub fn Handler(comptime W: type) type {
+@@ -1707,7 +1827,11 @@
                  }
                  return;
              }
@@ -306,7 +304,7 @@ index 5c73568..98d34c0 100644
              h.flushTx(w, s);
              const payload = b.ptr[off..][0..len];
              if (h.kind == .socks5 and build_options.enable_socks5) {
-@@ -1777,7 +1899,7 @@ pub fn Handler(comptime W: type) type {
+@@ -1777,16 +1901,21 @@
              }
          }
  
@@ -315,36 +313,58 @@ index 5c73568..98d34c0 100644
              if (s.stream or h.kind == .passthrough or len > 65507) return false;
              if (s.tx_count == tx_batch) h.flushTx(w, s);
              const q = s.txq orelse blk: {
-@@ -1786,7 +1908,7 @@ pub fn Handler(comptime W: type) type {
+                 const nq = h.tx_queues.take(h.allocator) orelse return false;
++                nq.* = if (s.box_peer != null) .{ .shared = undefined } else .{ .items = undefined };
+                 s.txq = nq;
                  break :blk nq;
              };
-             b.ref();
+-            b.ref();
 -            q.items[s.tx_count] = .{ .buf = b, .off = off, .len = len, .dst = dst };
-+            q.items[s.tx_count] = .{ .segment = gso, .buf = b, .off = off, .len = len, .dst = dst };
++            if (s.box_peer != null) {
++                q.shared[s.tx_count] = Span.hold(b, off, len, gso);
++            } else {
++                b.ref();
++                q.items[s.tx_count] = .{ .buf = b, .off = off, .len = len, .dst = dst };
++            }
              s.tx_count += 1;
              if (!s.tx_queued) {
                  s.tx_queued = true;
-@@ -1849,6 +1971,19 @@ pub fn Handler(comptime W: type) type {
+@@ -1823,7 +1952,11 @@
+         fn dropTx(h: *Self, w: *W, s: *U) void {
+             h.unlinkTx(s);
+             const q = s.txq orelse return;
+-            for (q.items[0..s.tx_count]) |it| w.pool.put(it.buf);
++            if (s.box_peer != null) {
++                for (q.shared[0..s.tx_count]) |it| w.pool.put(it.token);
++            } else {
++                for (q.items[0..s.tx_count]) |it| w.pool.put(it.buf);
++            }
+             if (s.tx_count > 0) w.counters.add(.udp_dropped, s.tx_count);
+             s.tx_count = 0;
+             s.txq = null;
+@@ -1848,6 +1981,21 @@
+             s.tx_count = 0;
              s.txq = null;
              defer h.tx_queues.put(q);
-             const items = q.items[0..n];
-+            if (s.box_peer != null and n != 0 and !s.closing and s.fd != sys.invalid_fd) {
-+                // Transfer the reference already held by queueTx. Do not retain twice.
-+                var spans: [tx_batch]Span = undefined;
-+                for (items, 0..) |it, i| spans[i] = .{ .token = it.buf, .data = it.buf.ptr + it.off, .len = it.len, .seg = it.segment };
-+                const sent: usize = @intCast(@max(0, sb_push.?(s.fd, &spans, @intCast(n))));
-+                for (items[0..sent]) |it| w.counters.add(.upstream_tx_bytes, it.len);
-+                for (items[sent..]) |it| {
-+                    w.pool.put(it.buf);
-+                    const dropped: u32 = if (it.segment == 0) 1 else (it.len + it.segment - 1) / it.segment;
++            if (s.box_peer != null) {
++                // One reference per entry. The accepted prefix belongs to Go.
++                const spans = q.shared[0..n];
++                const sent: usize = if (n != 0 and !s.closing and s.fd != sys.invalid_fd)
++                    @intCast(@max(0, sb_push.?(s.fd, &q.shared, @intCast(n))))
++                else
++                    0;
++                for (spans[0..sent]) |it| w.counters.add(.upstream_tx_bytes, it.len);
++                for (spans[sent..]) |it| {
++                    w.pool.put(it.token);
++                    const dropped: u32 = if (it.seg == 0) 1 else (it.len + it.seg - 1) / it.seg;
 +                    w.counters.add(.udp_dropped, dropped);
 +                }
 +                return;
 +            }
+             const items = q.items[0..n];
              defer for (items) |it| w.pool.put(it.buf);
              if (n == 0) return;
-             if (s.closing or s.fd == sys.invalid_fd) {
-@@ -1957,6 +2092,7 @@ pub fn Handler(comptime W: type) type {
+@@ -1957,6 +2105,7 @@
          }
  
          pub fn udpMovable(h: *const Self, s: *const U) bool {
@@ -352,7 +372,7 @@ index 5c73568..98d34c0 100644
              if (!s.ready or s.closing or s.migrating or s.pending != null or s.tx_buf != null or s.tx_c.isActive()) return false;
              if (build_options.enable_socks5 and h.kind == .socks5) {
                  if (s.ctrl.busy() or s.ctrl.buf != null) return false;
-@@ -2110,6 +2246,7 @@ pub fn Handler(comptime W: type) type {
+@@ -2110,6 +2259,7 @@
              s.tx_buf = null;
              if (s.fd != sys.invalid_fd) {
                  w.loop.unregister(s.fd);
@@ -361,10 +381,9 @@ index 5c73568..98d34c0 100644
                  s.fd = sys.invalid_fd;
              }
 diff --git a/src/packet/pool.zig b/src/packet/pool.zig
-index 150a9e7..96f207a 100644
 --- a/src/packet/pool.zig
 +++ b/src/packet/pool.zig
-@@ -58,7 +58,13 @@ pub const Buffer = struct {
+@@ -58,7 +58,13 @@
      }
  
      pub inline fn ref(b: *Buffer) void {
@@ -379,7 +398,7 @@ index 150a9e7..96f207a 100644
      }
  };
  
-@@ -218,9 +224,7 @@ pub const Pool = struct {
+@@ -218,9 +224,7 @@
      }
  
      pub fn put(p: *Pool, b: *Buffer) void {
@@ -390,7 +409,7 @@ index 150a9e7..96f207a 100644
          if (b.pool == p) {
              p.freeLocal(b);
          } else {
-@@ -233,7 +237,7 @@ pub const Pool = struct {
+@@ -233,7 +237,7 @@
          var head = p.remote.load(.acquire);
          while (true) {
              b.next = head;
@@ -400,10 +419,9 @@ index 150a9e7..96f207a 100644
      }
  
 diff --git a/src/stack/tcp.zig b/src/stack/tcp.zig
-index b55b0db..179c247 100644
 --- a/src/stack/tcp.zig
 +++ b/src/stack/tcp.zig
-@@ -117,6 +117,8 @@ pub fn Tcp(comptime W: type) type {
+@@ -117,6 +117,8 @@
              bulk: bool = false,
              limited: bool = false,
              write_due: bool = false,
@@ -412,7 +430,7 @@ index b55b0db..179c247 100644
          };
  
          pub const Conn = struct {
-@@ -546,6 +548,7 @@ pub fn Tcp(comptime W: type) type {
+@@ -546,6 +548,7 @@
              }
              c.up.dial.tos = pkt.ip.tos;
              c.up.dial.bypass = bypass;
@@ -420,7 +438,7 @@ index b55b0db..179c247 100644
              w.handler.dialTcp(w, &c.up.dial, c.target, .tcp);
          }
  
-@@ -791,10 +794,24 @@ pub fn Tcp(comptime W: type) type {
+@@ -791,10 +794,24 @@
              w.transmitParts(hdr[0 .. ip_hlen + tcp_hlen], vh, parts);
          }
  
@@ -446,7 +464,7 @@ index b55b0db..179c247 100644
              while (b) |buf| {
                  const avail = buf.len - start;
                  if (rel < avail) break;
-@@ -811,6 +828,15 @@ pub fn Tcp(comptime W: type) type {
+@@ -811,6 +828,15 @@
                  parts[n] = .{ .buf = buf, .off = buf.off + pos, .len = take };
                  n += 1;
                  remaining -= take;
@@ -462,7 +480,7 @@ index b55b0db..179c247 100644
                  b = buf.next;
                  pos = 0;
              }
-@@ -851,7 +877,7 @@ pub fn Tcp(comptime W: type) type {
+@@ -851,7 +877,7 @@
                      for (c.sacks[0..c.sack_count]) |blk| {
                          if (seqGt(blk.left, c.snd_una) and seqLt(blk.left, c.snd_una +% len)) len = blk.left -% c.snd_una;
                      }
@@ -471,7 +489,7 @@ index b55b0db..179c247 100644
                      if (g.len > 0) {
                          var flags: u8 = ACK;
                          if (c.fin_sent and g.len == c.tx_bytes and seqLe(c.snd_max, c.snd_una +% g.len +% 1)) flags |= FIN;
-@@ -864,6 +890,8 @@ pub fn Tcp(comptime W: type) type {
+@@ -864,6 +890,8 @@
                  }
                  c.rtt_timing = false;
              }
@@ -480,7 +498,7 @@ index b55b0db..179c247 100644
              var budget: u32 = if (gso_ok) 32 else 256;
              while (budget > 0) : (budget -= 1) {
                  const data_off = c.dataOffset();
-@@ -879,9 +907,9 @@ pub fn Tcp(comptime W: type) type {
+@@ -879,9 +907,9 @@
                          break;
                      }
                      var len = @min(unsent, can_send);
@@ -492,7 +510,7 @@ index b55b0db..179c247 100644
                      if (g.len == 0) break;
                      var flags: u8 = ACK;
                      const last = g.len == unsent;
-@@ -1225,7 +1253,7 @@ pub fn Tcp(comptime W: type) type {
+@@ -1225,7 +1253,7 @@
          fn ccOnAck(t: *Self, w: *W, c: *Conn, acked: u32) void {
              if (acked == 0) return;
              t.setSndCap(c, @min(c.cwnd, c.snd_wnd) *| 2);
@@ -501,7 +519,7 @@ index b55b0db..179c247 100644
              if (c.cwnd < c.ssthresh) {
                  c.cwnd = @min(c.cwnd +| acked, @min(c.ssthresh +| c.mss, cap));
                  return;
-@@ -1441,7 +1469,18 @@ pub fn Tcp(comptime W: type) type {
+@@ -1441,7 +1469,18 @@
  
          fn startRead(t: *Self, w: *W, c: *Conn) void {
              const up = &c.up;
@@ -521,10 +539,12 @@ index b55b0db..179c247 100644
              if (c.tx_bytes >= c.snd_cap) return;
              const space = c.snd_cap - c.tx_bytes;
              if (space < 1024 and c.tx_bytes > 0) return;
-@@ -1463,6 +1502,57 @@ pub fn Tcp(comptime W: type) type {
+@@ -1461,6 +1500,57 @@
+                 .callback = onUpstreamRecv,
+             };
              w.loop.submit(&up.rx_c);
-         }
- 
++        }
++
 +        fn onShared(ud: ?*anyopaque, loop: *Loop, _: *Loop.Completion, result: i32) io.Disposition {
 +            const up: *Upstream = @ptrCast(@alignCast(ud.?));
 +            const c = Conn.fromUpstream(up);
@@ -547,7 +567,7 @@ index b55b0db..179c247 100644
 +            // Acknowledge the notification before retrying a blocked upload,
 +            // even after a download FIN. Credits and data share one eventfd.
 +            var spans: [64]handler_mod.Span = undefined;
-+            const count = handler_mod.sb_pull.?(up.fd, &spans, spans.len, c.snd_cap -| c.tx_bytes);
++            const count = handler_mod.sb_pull.?(up.fd, &spans, spans.len, c.snd_cap -| c.tx_bytes, null);
 +            if (count < -1) {
 +                t.abort(w, c, true);
 +                return .disarm;
@@ -574,12 +594,10 @@ index b55b0db..179c247 100644
 +            }
 +            t.startRead(w, c);
 +            return .disarm;
-+        }
-+
+         }
+ 
          fn readBuffer(t: *Self, w: *W, c: *Conn) ?*pool.Buffer {
-             const up = &c.up;
-             if (up.rx_buf) |b| return b;
-@@ -1621,11 +1711,48 @@ pub fn Tcp(comptime W: type) type {
+@@ -1621,11 +1711,48 @@
              if (c.rx_count == 0) {
                  if (c.client_fin and !up.shut_wr) {
                      up.shut_wr = true;
@@ -629,7 +647,7 @@ index b55b0db..179c247 100644
              var n: usize = 0;
              var total: u32 = 0;
              while (n < upstream_iov and n < c.rx_count) : (n += 1) {
-@@ -1792,6 +1919,7 @@ pub fn Tcp(comptime W: type) type {
+@@ -1792,6 +1919,7 @@
              if (up.dial.busy() or up.dial.completionActive() or up.rx_c.isActive() or up.tx_c.isActive()) return;
              if (up.fd != sys.invalid_fd) {
                  w.loop.unregister(up.fd);
@@ -637,7 +655,7 @@ index b55b0db..179c247 100644
                  sys.close(up.fd);
                  up.fd = sys.invalid_fd;
              }
-@@ -1881,7 +2009,7 @@ pub fn Tcp(comptime W: type) type {
+@@ -1881,7 +2009,7 @@
              if (c.releasing or c.moved or c.migrating) return false;
              if (c.state != .established and c.state != .close_wait) return false;
              const up = &c.up;
@@ -646,7 +664,7 @@ index b55b0db..179c247 100644
          }
  
          pub fn migrateOut(t: *Self, w: *W, c: *Conn, to: u16) bool {
-@@ -1929,21 +2057,21 @@ pub fn Tcp(comptime W: type) type {
+@@ -1929,21 +2057,21 @@
          fn exclusive(c: *const Conn) bool {
              var b = c.tx.head;
              while (b) |buf| : (b = buf.next) {
@@ -673,10 +691,21 @@ index b55b0db..179c247 100644
              }
              return true;
 diff --git a/src/stack/udp.zig b/src/stack/udp.zig
-index 2a25214..7c59835 100644
 --- a/src/stack/udp.zig
 +++ b/src/stack/udp.zig
-@@ -153,7 +153,7 @@ pub fn Udp(comptime W: type) type {
+@@ -42,6 +42,7 @@
+             move_to: u16 = 0,
+             meter: u32 = 0,
+             last_active: u64 = 0,
++            idle_ms: u32 = 0,
+             timer: timeouts.Timer = .{ .kind = @backingInt(timeouts.Kind.udp_idle) },
+             ip_id: u16 = 0,
+             handler: HState = .{},
+@@ -150,10 +151,11 @@
+                 s.* = .{
+                     .client = .{ .addr = addr.Address.fromSlice(pkt.ip.src(data)), .port = uh.src_port },
+                     .last_active = now,
++                    .idle_ms = u.idle_ms,
                  };
                  w.counters.inc(.udp_opened);
                  w.counters.inc(.udp_active);
@@ -685,7 +714,7 @@ index 2a25214..7c59835 100644
                      s.closing = true;
                      u.release(w, s);
                      icmp.sendUnreachable(w, data, pkt, true);
-@@ -227,7 +227,16 @@ pub fn Udp(comptime W: type) type {
+@@ -227,7 +229,16 @@
                  var pos: u32 = 0;
                  while (pos < b.len) {
                      const n = @min(@as(u32, seg), b.len - pos);
@@ -703,3 +732,38 @@ index 2a25214..7c59835 100644
                      @memcpy(nb.ptr[nb.headroom()..][0..n], b.ptr[b.off + pos ..][0..n]);
                      nb.len = n;
                      emit(w, s, src, nb, 0);
+@@ -269,14 +280,23 @@
+             }
+         }
+ 
++        // A routed flow used to have two idle deadlines. The earlier one
++        // still wins, but only the owning worker maintains the timer now.
++        pub fn setIdle(_: *Self, w: *W, hs: *HState, idle_ms: u32) void {
++            const s = Session.fromHandler(hs);
++            if (s.closing or s.moved or idle_ms >= s.idle_ms) return;
++            s.idle_ms = idle_ms;
++            w.wheel.schedule(&s.timer, s.last_active + idle_ms);
++        }
++
+         pub fn onTimer(u: *Self, w: *W, t: *timeouts.Timer) void {
+             const s: *Session = @alignCast(@fieldParentPtr("timer", t));
+             if (s.closing) return;
+             const now = w.now();
+-            if (now - s.last_active >= u.idle_ms) {
++            if (now - s.last_active >= s.idle_ms) {
+                 u.close(w, s);
+             } else {
+-                w.wheel.schedule(&s.timer, s.last_active + u.idle_ms);
++                w.wheel.schedule(&s.timer, s.last_active + s.idle_ms);
+             }
+         }
+ 
+@@ -404,7 +424,7 @@
+             s.timer = .{ .kind = @backingInt(timeouts.Kind.udp_idle) };
+             w.handler.udpAdopt(w, &s.handler);
+             const now = w.now();
+-            w.wheel.schedule(&s.timer, if (rec.deadline != 0) @max(rec.deadline, now + 1) else now + u.idle_ms);
++            w.wheel.schedule(&s.timer, if (rec.deadline != 0) @max(rec.deadline, now + 1) else now + s.idle_ms);
+             w.counters.inc(.udp_active);
+             return true;
+         }
