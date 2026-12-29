@@ -6,6 +6,7 @@ import (
  "encoding/binary"
  "fmt"
  "io"
+ "os"
  "runtime"
  "sync"
  "sync/atomic"
