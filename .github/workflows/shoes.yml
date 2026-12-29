@@ -1,0 +1,48 @@
+name: Stock Shoes TUN throughput
+on:
+  push:
+    branches: ['experiment/zeptun-r1-direct-quick']
+    paths: ['shoes/**', '.github/workflows/shoes.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: esnet/iperf
+          ref: acc0ed500fb2c421999948a72bb6a9e05af528d8
+          path: iperf
+          persist-credentials: false
+      - name: Prepare the same iperf3 as R1
+        run: |
+          set -euo pipefail
+          cd iperf
+          ./configure --disable-shared --without-openssl > /tmp/configure.log
+          make -j"$(nproc)" -C src iperf3 > /tmp/make.log
+          sudo install -m755 src/iperf3 /usr/local/bin/iperf3
+          if [[ ! -c /dev/net/tun ]]; then sudo modprobe tun; fi
+      - name: Measure stock Shoes in isolated namespaces
+        run: sudo bash shoes/bench.sh
+      - name: Collect receiver results
+        if: always()
+        run: |
+          mkdir -p results
+          sudo bash -c 'for f in /opt/shoes-test.*/{summary,rows.jsonl,*.log,*.json}; do if test -f "$f"; then cp "$f" results/; fi; done'
+          sudo chmod -R a+rX results
+          lscpu > results/cpu.txt
+          if test -f results/summary; then
+            { echo '~~~'; cat results/summary; echo '~~~'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: shoes-tun-results
+          path: results/
+          retention-days: 7
