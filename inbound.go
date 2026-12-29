@@ -6,6 +6,7 @@ package zeptun
 #include <stdlib.h>
 #include "zeptun.h"
 void bind_box(void);
+void r1_join(Zeptun *);
 */
 import "C"
 
@@ -40,6 +41,7 @@ type Options struct {
 func (o *Options) SetRoutePolicy(raw []byte) { o.simple = plainPolicy(raw) }
 
 type Inbound struct {
+	exchange
 	router                                                adapter.Router
 	tag                                                   string
 	cfg                                                   []byte
@@ -83,6 +85,10 @@ func (z *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	text := C.CString(string(z.cfg))
 	defer C.free(unsafe.Pointer(text))
 	var engine *C.Zeptun
+	if !z.initPool(2048) {
+		return fmt.Errorf("cannot allocate R1 reply pool")
+	}
+	scope.Add(func() error { z.freePool(); return nil })
 	// Benchmark only. Each mode starts in a fresh process and isolated netns.
 	if os.Getenv("R1_LAB") != "native" {
 		C.bind_box()
@@ -91,9 +97,11 @@ func (z *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		return err
 	}
 	scope.Add(func() error {
-		C.zeptun_destroy(engine)
+		C.r1_join(engine)
 		z.wg.Wait()
-		batchReport()
+		z.shutdown()
+		C.zeptun_destroy(engine)
+		z.report()
 		z.mu.Lock()
 		defer z.mu.Unlock()
 		for _, j := range z.jobs {
@@ -159,7 +167,7 @@ func (z *Inbound) transfer(c io.Closer) int {
 
 // A raw descriptor is valid only for a native direct socket with unchanged destination.
 // Everything else, including DNS, sniffing and rejections, uses the full router.
-func (z *Inbound) open(ctx context.Context, meta adapter.InboundContext, framed *C.uint8_t) int {
+func (z *Inbound) open(ctx context.Context, meta adapter.InboundContext, shared *C.uint8_t) int {
 	var out adapter.Outbound
 	mode := os.Getenv("R1_LAB")
 	if z.simpleRoutes && mode != "bridge" && mode != "router" {
@@ -171,7 +179,7 @@ func (z *Inbound) open(ctx context.Context, meta adapter.InboundContext, framed 
 	if out == nil {
 		fd := z.handoff(meta)
 		if fd >= 0 && meta.Network == "udp" {
-			*framed = 1
+			*shared = 1
 			z.udp.Add(1)
 		}
 		return fd
@@ -197,7 +205,7 @@ func (z *Inbound) open(ctx context.Context, meta adapter.InboundContext, framed 
 }
 
 //export boxOpen
-func boxOpen(proto, family C.uint8_t, src *C.uint8_t, sport C.uint16_t, dst *C.uint8_t, dport C.uint16_t, framed *C.uint8_t) C.int {
+func boxOpen(proto, family C.uint8_t, src *C.uint8_t, sport C.uint16_t, dst *C.uint8_t, dport C.uint16_t, shared *C.uint8_t) C.int {
 	z := active.Load()
 	if z == nil || z.root.Err() != nil {
 		return -1
@@ -205,7 +213,7 @@ func boxOpen(proto, family C.uint8_t, src *C.uint8_t, sport C.uint16_t, dst *C.u
 	if (family != 4 && family != 6) || (proto != 6 && proto != 17) {
 		return -1
 	}
-	*framed = 0
+	*shared = 0
 	// Copy addresses before returning across the C ABI.
 	addr := func(p *C.uint8_t) netip.Addr {
 		if family == 4 {
@@ -217,42 +225,42 @@ func boxOpen(proto, family C.uint8_t, src *C.uint8_t, sport C.uint16_t, dst *C.u
 	m := adapter.InboundContext{Inbound: z.tag, InboundType: z.Type(), IPVersion: uint8(family), Source: M.SocksaddrFrom(from, uint16(sport)), Destination: M.SocksaddrFrom(to, uint16(dport))}
 	if proto == 17 {
 		m.Network = "udp"
-		return C.int(z.open(z.root, m, framed))
+		return C.int(z.open(z.root, m, shared))
 	}
 	m.Network = "tcp"
-	// This pair only signals completion. Payload never passes through it.
-	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	// A readiness counter carries no stream bytes. The worker alone closes
+	// it, after boxTake has removed the job under the same lock.
+	signal, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
 	if err != nil {
 		return C.int(z.fail(err))
 	}
 	ctx, cancel := context.WithTimeout(z.root, 6*time.Second)
 	j := &pending{cancel: cancel, fd: -1}
 	z.mu.Lock()
-	z.jobs[pair[0]] = j
+	z.jobs[signal] = j
 	z.mu.Unlock()
 	z.wg.Add(1)
 	go func() {
 		defer z.wg.Done()
 		defer cancel()
-		defer unix.Close(pair[1])
 		fd := z.open(ctx, m, nil)
 		z.mu.Lock()
 		defer z.mu.Unlock()
-		if z.jobs[pair[0]] != j {
+		if z.jobs[signal] != j {
 			if fd >= 0 {
+				z.detach(fd)
 				unix.Close(fd)
 			}
 			return
 		}
 		j.fd = fd
-		// On failed notification, EOF also wakes Zig, which cancels this job.
-		_ = unix.Send(pair[1], []byte{1}, unix.MSG_NOSIGNAL)
+		notify(signal)
 	}()
-	return C.int(pair[0])
+	return C.int(signal)
 }
 
 //export boxTake
-func boxTake(signalFD, accept C.int) C.int {
+func boxTake(signalFD, accept C.int, shared *C.uint8_t) C.int {
 	z := active.Load()
 	if z == nil {
 		return -1
@@ -268,9 +276,13 @@ func boxTake(signalFD, accept C.int) C.int {
 	j.cancel()
 	if accept == 0 || j.fd < 0 {
 		if j.fd >= 0 {
+			z.detach(j.fd)
 			unix.Close(j.fd)
 		}
 		return -1
+	}
+	if _, ok := z.links.Load(j.fd); ok {
+		*shared = 1
 	}
 	z.tcp.Add(1)
 	return C.int(j.fd)

@@ -107,6 +107,9 @@ def bench(tag):
         ip(C,'route','add','default','via',server)
         ip(C,'rule','add','pref','100','uidrange','65534-65534','lookup','200')
         peer=spawn(S,'iperf',I,'-s','-B',server,'-p','5201')
+        if tag=='router':
+            spawn(S,'peer','./sing-box','run','-c','peer.json')
+            spawn(S,'echo','python3','-B','-u','probe.py','server')
         p=spawn(C,'engine','./sing-box','run','-c','box.json')
         time.sleep(1)
         for child,name in children:
@@ -125,6 +128,14 @@ def bench(tag):
                     print('INCOMPLETE',tag,kind,down,err,flush=True)
                     with open('summary','a') as f:print('INCOMPLETE',tag,kind,down,err,file=f)
                     failed.append(tag+'-'+kind+'-'+str(down))
+        # A short functional check only. Keep protocol traffic out of iperf timings.
+        if tag=='router':
+            try:
+                sp.run(['ip','netns','exec',C,'setpriv','--reuid=65534','--regid=65534','--clear-groups',
+                        'python3','-I','-u','-c',Path('probe.py').read_text(),'client'],check=True,timeout=15)
+            except sp.SubprocessError as err:
+                failed.append('router-probe')
+                with open('summary','a') as f:print('FAILED router probe',type(err).__name__,file=f)
     finally:
         for child,name in reversed(children):
             status=stop(child)
@@ -146,10 +157,11 @@ def bench(tag):
         if direct or not tcp or not udp:raise RuntimeError('handoff mismatch')
         for kind in ('Connection','PacketConnection'):
             if 'LAB '+tag+' '+kind not in output:raise RuntimeError('missing '+tag+' '+kind)
-    batch=re.search(r'BATCH recv_calls=(\d+) frames=(\d+) datagrams=(\d+) send_calls=(\d+) replies=(\d+)',output)
-    if not batch: raise RuntimeError("no batch diagnostics")
+    shared=re.search(r'SHARED [^\n]+',output)
+    if not shared: raise RuntimeError('missing shared buffer counters')
+    stats={k:int(v) for k,v in re.findall(r'(\w+)=(\d+)',shared[0])}
     with open('summary','a') as f:
-        print(tag,batch[0],file=f)
+        print(tag,shared[0],file=f)
         print(tag,counts[0],m[0],file=f)
         for down in ('UP','DN'):
             for mode in ('TCP','UDP','GSRO'):
@@ -159,8 +171,13 @@ def bench(tag):
                 ok=[r['rx'] for r in group if r['seconds']==5 and r['metric']<=.1]
                 stable=f'{max(ok):.3f}' if ok else '-'
                 print(f"{tag:7} {mode:5} {down} {peak['rx']:8.3f} {stable:>9} {peak['metric']:10.4f} {peak['client_cpu']:6.1f}",file=f)
-    if tag in ('bridge','router') and (not int(batch[3]) or not int(batch[5])):
-        raise RuntimeError("batch API inactive, inspect wrappers")
+    if stats['held'] or 'unreclaimed reply slots' in output:
+        raise RuntimeError('buffers still held after shutdown')
+    if tag in ('bridge','router'):
+        missing=[key for key in ('spans','replies','tcp_up','tcp_down','udp_up','udp_down') if not stats[key]]
+        if missing:raise RuntimeError('shared path inactive: '+','.join(missing))
+        if tag=='bridge' and stats['copied_bytes']:
+            raise RuntimeError('scalar copy in bridge benchmark')
 if __name__=='__main__':
     Path('rows.jsonl').write_text('')
     Path('summary').write_text('Gbit/s: path mode dir peak_RX confirmed_5s_loss<=0.1% peak_retr_or_loss% engine_CPU%\n')

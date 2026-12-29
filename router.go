@@ -4,15 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net"
-	"os"
-	"sync"
-	"time"
 
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing/common/buf"
-	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"golang.org/x/sys/unix"
 )
@@ -114,86 +107,28 @@ func validateDevice(raw []byte) error {
 	return nil
 }
 
-// One connected Unix pair per routed flow. Go owns the router side, Zig the other.
-// The TCP setup signal is separate so sniffing can read the first payload.
+// Both transports share the same bounded exchange. No payload file descriptors.
 func (z *Inbound) handoff(m adapter.InboundContext) int {
-	kind := unix.SOCK_STREAM
-	if m.Network == "udp" {
-		kind = unix.SOCK_SEQPACKET
-	}
-	pair, err := unix.Socketpair(unix.AF_UNIX, kind|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
+	fd, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
 	if err != nil {
 		return z.fail(err)
 	}
-	f := os.NewFile(uintptr(pair[1]), "zeptun-session")
-	peer, err := net.FileConn(f)
-	f.Close()
-	if err != nil {
-		unix.Close(pair[0])
-		return z.fail(err)
-	}
-	c, ok := peer.(*net.UnixConn)
-	if !ok {
-		peer.Close()
-		unix.Close(pair[0])
-		return z.fail("unexpected local socket type")
-	}
-	// The router can keep the connection after Route*Ex returns.
 	ctx, cancel := context.WithCancel(z.root)
-	stop := context.AfterFunc(ctx, func() { c.Close() })
-	closed := N.OnceClose(func(_ error) { stop(); cancel(); c.Close() })
+	l := z.newLink(fd, m.Source, m.Destination, m.Network == "tcp")
+	l.cancel = cancel
+	z.links.Store(fd, l)
+	stop := context.AfterFunc(ctx, func() { l.Close() })
+	closed := N.OnceClose(func(_ error) { stop(); l.Close(); cancel() })
 	z.wg.Add(1)
 	go func() {
 		defer z.wg.Done()
 		if m.Network == "tcp" {
 			z.routedTCP.Add(1)
-			z.router.RouteConnectionEx(ctx, c, m, closed)
+			z.router.RouteConnectionEx(ctx, &stream{l}, m, closed)
 		} else {
 			z.routedUDP.Add(1)
-			z.router.RoutePacketConnectionEx(ctx, &packets{c: c, src: m.Source, dst: m.Destination}, m, closed)
+			z.router.RoutePacketConnectionEx(ctx, &packets{l}, m, closed)
 		}
 	}()
-	return pair[0]
-}
-
-// One address_port mapping per session. A 2-byte segment size accompanies a
-// complete GSO batch. Batch and scalar reads share one cursor.
-// Replies carry one leading byte to distinguish zero-length datagrams from EOF.
-type packets struct {
-	c           *net.UnixConn
-	src, dst    M.Socksaddr
-	mu          sync.Mutex
-	rest []byte
-	batchState
-	segment     int
-}
-
-var _ N.PacketConn = (*packets)(nil)
-
-func (p *packets) LocalAddr() net.Addr                { return net.UDPAddrFromAddrPort(p.src.AddrPort()) }
-func (p *packets) Close() error                       { return p.c.Close() }
-func (p *packets) SetDeadline(t time.Time) error      { return p.c.SetDeadline(t) }
-func (p *packets) SetReadDeadline(t time.Time) error  { return p.c.SetReadDeadline(t) }
-func (p *packets) SetWriteDeadline(t time.Time) error { return p.c.SetWriteDeadline(t) }
-func (p *packets) FrontHeadroom() int { return 1 }
-func (p *packets) WritePacket(b *buf.Buffer, from M.Socksaddr) error {
-	defer b.Release()
-	// Replies for another endpoint must never be attributed to this session.
-	if from != p.dst {
-		return nil
-	}
-	var data []byte
-	if b.Start() > 0 {
-		b.ExtendHeader(1)[0] = 1
-		data = b.Bytes()
-	} else {
-		data = make([]byte, b.Len()+1)
-		data[0] = 1
-		copy(data[1:], b.Bytes())
-	}
-	n, err := p.c.Write(data)
-	if err == nil && n != len(data) {
-		return io.ErrShortWrite
-	}
-	return err
+	return fd
 }

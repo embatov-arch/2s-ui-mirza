@@ -1,4 +1,4 @@
-name: R1 UDP batch throughput
+name: R1 shared TCP and UDP
 on:
   push:
     branches: [experiment/zeptun-r1-direct-quick]
@@ -43,25 +43,24 @@ jobs:
           set -euo pipefail
           mkdir results
           git ls-files | LC_ALL=C sort > results/lab-tree.txt
-          diff -u <(printf '%s\n' .github/workflows/zeptun-r1-direct-quick.yml batch.go bench.py bind.c box.json bridge.py build.sh core.patch doh_test.go fd_test.py inbound.go lab.json peer.json probe.py r1.patch router.go router_test.go timeout_batch.go) results/lab-tree.txt
-          echo '5c8eedc36126eab44c2f9d72e29529dabe73da3b5ea5fbae72560bbec0872b4e  r1.patch' | sha256sum -c -
+          diff -u <(printf '%s\n' .github/workflows/zeptun-r1-direct-quick.yml batch.go bench.py bind.c box.json build.sh core.patch doh_test.go exchange.go fd_test.py inbound.go lab.json peer.json probe.py r1.patch relay.patch router.go router_test.go stream.go) results/lab-tree.txt
+          sha256sum r1.patch core.patch relay.patch > results/patches.txt
           cd candidate
           git apply --check ../r1.patch
           git apply ../r1.patch
           git diff --name-only > ../results/baseline-files.txt
-          diff -u <(printf '%s\n' src/device/linux.zig src/stack/tcp.zig src/stack/udp.zig) ../results/baseline-files.txt
+          diff -u <(printf '%s\n' build.zig src/device/linux.zig src/ffi/ffi.zig src/handler/handler.zig src/packet/pool.zig src/stack/tcp.zig src/stack/udp.zig) ../results/baseline-files.txt
       - name: Build candidate separately and audit Go dependencies
         run: |
           set -euo pipefail
-          (cd candidate && python3 ../bridge.py && git diff > ../results/candidate.patch && zig build boxlib -Dtarget=x86_64-linux-gnu -Dcpu=x86_64_v3 -Doptimize=fast)
+          (cd candidate && git diff > ../results/candidate.patch && zig build boxlib -Dtarget=x86_64-linux-gnu -Dcpu=x86_64_v3 -Doptimize=fast)
           cp -L candidate/zig-out/lib/libzeptun.so libzeptun.so.1
-          gofmt -w batch.go timeout_batch.go router_test.go
           bash build.sh
-          python3 -B fd_test.py ./sing-box
+          R1_LAB=router python3 -B fd_test.py ./sing-box
           sha256sum sing-box libzeptun.so.1 > results/SHA256SUMS.txt
           ldd ./sing-box
           mkdir results/bin
-          cp bench.py sing-box lab.json box.json peer.json libzeptun.so.1 results/bin/
+          cp bench.py probe.py sing-box lab.json box.json peer.json libzeptun.so.1 results/bin/
           (cd results && tar czf linux-amd64-v3.tar.gz bin)
       - name: Prepare iperf3 on GitHub runner
         run: |
@@ -72,13 +71,13 @@ jobs:
           install -m755 src/iperf3 /tmp/iperf-r1
           /tmp/iperf-r1 --help > ../results/help.txt
           grep -F -- --gsro ../results/help.txt
-      - name: Measure Linux, native R1, fast FD, socketpair and router
+      - name: Compare shared TCP and UDP before and after route selection
         timeout-minutes: 14
         run: |
           set -euo pipefail
           if [[ ! -c /dev/net/tun ]]; then sudo modprobe tun; fi
           lscpu > results/cpu.txt
-          sudo timeout -k 8s 780s python3 -B -u bench.py /tmp/iperf-r1
+          sudo timeout -k 8s 780s python3 -B -u bench.py /tmp/iperf-r1 bridge router
       - name: Publish measurements
         if: always()
         run: |
@@ -92,7 +91,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: r1-udp-batch-linux
+          name: r1-shared-linux
           path: |
             results/*.txt
             results/*.log

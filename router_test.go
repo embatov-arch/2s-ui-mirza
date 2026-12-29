@@ -1,19 +1,17 @@
 package zeptun
 
 import (
- "context"
- "github.com/sagernet/sing/common/bufio"
- "github.com/sagernet/sing/common/canceler"
- N "github.com/sagernet/sing/common/network"
 	"bytes"
-	"github.com/sagernet/sing/common/buf"
-	M "github.com/sagernet/sing/common/metadata"
-	"golang.org/x/sys/unix"
+	"io"
 	"net"
 	"net/netip"
 	"os"
 	"testing"
 	"time"
+
+	M "github.com/sagernet/sing/common/metadata"
+	"golang.org/x/net/ipv4"
+	"golang.org/x/sys/unix"
 )
 
 func TestR1Policy(t *testing.T) {
@@ -35,113 +33,168 @@ func TestR1Policy(t *testing.T) {
 	}
 }
 
+func fixture(t *testing.T, tcp bool) *link {
+	t.Helper()
+	var x exchange
+	if !x.initPool(300) {
+		t.Fatal("pool")
+	}
+	fd, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := M.SocksaddrFrom(netip.MustParseAddr("127.0.0.1"), 5201)
+	l := x.newLink(fd, addr, addr, tcp)
+	x.links.Store(fd, l)
+	t.Cleanup(func() {
+		x.detach(fd)
+		unix.Close(fd)
+		if n := x.held.Load(); n != 0 {
+			t.Errorf("%d outstanding loans", n)
+			return
+		}
+		x.shutdown()
+		x.freePool()
+	})
+	return l
+}
+func inject(t *testing.T, l *link, data []byte, segment uint16) span {
+	t.Helper()
+	var v [1]span
+	if l.x.acquire(v[:]) != 1 {
+		t.Fatal("acquire")
+	}
+	v[0].size = uint32(copy(v[0].bytes(), data))
+	v[0].segment = segment
+	l.x.relinquish(1) // act as worker
+	if l.push(v[:]) != 1 {
+		t.Fatal("push")
+	}
+	return v[0]
+}
+func TestR1LoanLifetime(t *testing.T) {
+	l := fixture(t, false)
+	s := inject(t, l, []byte("abcdefg"), 3)
+	var got [1]span
+	if n, err := l.take(got[:]); err != nil || n != 1 || got[0] != s {
+		t.Fatalf("descriptor changed: %d %v", n, err)
+	}
+	l.x.detach(l.fd)
+	var other [1]span
+	if l.x.acquire(other[:]) != 1 || other[0].token == s.token {
+		t.Fatal("reused a live frame")
+	}
+	l.x.release(other[:])
+	if string(got[0].bytes()) != "abcdefg" {
+		t.Fatal("loan overwritten")
+	}
+	l.x.release(got[:])
+}
 func TestR1PacketFrames(t *testing.T) {
-	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
-	if err != nil {
+	l := fixture(t, false)
+	inject(t, l, []byte("abcdefg"), 3)
+	inject(t, l, nil, 0)
+	var b [16]byte
+	if _, err := l.readInto(b[:1]); err != io.ErrShortBuffer {
 		t.Fatal(err)
 	}
-	defer unix.Close(pair[0])
-	f := os.NewFile(uintptr(pair[1]), "test")
-	peer, err := net.FileConn(f)
-	f.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer peer.Close()
-	dst := M.SocksaddrFrom(netip.MustParseAddr("192.0.2.1"), 443)
-	p := &packets{c: peer.(*net.UnixConn), dst: dst}
-	if err = p.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	for _, frame := range [][]byte{{0, 3, 1, 2, 3, 4, 5, 6, 7}, {0, 0}} {
-		if err = unix.Send(pair[0], frame, unix.MSG_NOSIGNAL); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, want := range [][]byte{{1, 2, 3}, {4, 5, 6}, {7}, {}} {
-		b := buf.NewPacket()
-		got, err := p.ReadPacket(b)
-		if err != nil || got != dst || !bytes.Equal(b.Bytes(), want) {
-			t.Fatalf("read: %v %v %x", err, got, b.Bytes())
-		}
-		if err = p.WritePacket(b, dst); err != nil {
-			t.Fatal(err)
-		}
-		raw := make([]byte, 16)
-		n, err := unix.Read(pair[0], raw)
-		if err != nil || n < 1 || raw[0] != 1 || !bytes.Equal(raw[1:n], want) {
-			t.Fatalf("reply: %d %v", n, err)
+	for _, want := range []string{"abc", "def", "g", ""} {
+		n, err := l.readInto(b[:])
+		if err != nil || string(b[:n]) != want {
+			t.Fatalf("read %q %v", b[:n], err)
 		}
 	}
 }
-
-func TestR1Batch(t *testing.T) {
- pair,err:=unix.Socketpair(unix.AF_UNIX,unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK,0)
- if err!=nil{t.Fatal(err)}
- defer unix.Close(pair[0])
- f:=os.NewFile(uintptr(pair[1]),"batch")
- peer,err:=net.FileConn(f)
- f.Close()
- if err!=nil{t.Fatal(err)}
- dst:=M.SocksaddrFrom(netip.MustParseAddr("192.0.2.1"),443)
- p:=&packets{c:peer.(*net.UnixConn),dst:dst}
- _,wrapped:=canceler.NewPacketConn(context.Background(),p,2*time.Second)
- defer wrapped.Close()
- reader,ok:=bufio.CreatePacketBatchReadWaiter(wrapped)
- if !ok{t.Fatal("reader hidden by timeout")}
- writer,ok:=bufio.CreatePacketBatchWriter(wrapped)
- if !ok{t.Fatal("writer hidden by timeout")}
- reader.InitializeReadWaiter(N.ReadWaitOptions{BatchSize:2,FrontHeadroom:4,RearHeadroom:2})
- for _,data:=range [][]byte{{0,3,1,2,3,4,5,6,7},{0,0},{0,0,9}}{
-  if err:=unix.Send(pair[0],data,unix.MSG_NOSIGNAL);err!=nil{t.Fatal(err)}
- }
- want:=[][]byte{{1,2,3},{4,5,6},{7},{},{9}}
- for pos:=0;pos<len(want); {
-  bs,ds,err:=reader.WaitReadPackets()
-  if err!=nil||len(bs)<1||len(bs)>2||len(ds)!=len(bs){t.Fatalf("batch %v %d",err,len(bs))}
-  for i,b:=range bs {
-   if ds[i]!=dst||b.Start()<4||b.FreeLen()<2||!bytes.Equal(b.Bytes(),want[pos+i]){t.Fatal("batch payload or headroom")}
-  }
-  if err=writer.WritePacketBatch(bs,ds);err!=nil{t.Fatal(err)}
-  for range bs {
-   var v [16]byte
-   n,err:=unix.Read(pair[0],v[:])
-   if err!=nil||n<1||v[0]!=1||!bytes.Equal(v[1:n],want[pos]){t.Fatalf("reply %d: %v",pos,err)}
-   pos++
-  }
- }
- if err:=unix.Send(pair[0],[]byte{1},unix.MSG_NOSIGNAL);err!=nil{t.Fatal(err)}
- if _,_,err:=reader.WaitReadPackets();err==nil{t.Fatal("accepted malformed header")}
+func TestR1Window(t *testing.T) {
+	l := fixture(t, true)
+	for i := 0; i < len(l.in.slots); i++ {
+		inject(t, l, []byte{byte(i)}, 0)
+	}
+	if l.push([]span{{}}) != 0 || !l.credit {
+		t.Fatal("no backpressure")
+	}
+	var v [burst]span
+	n, err := l.take(v[:])
+	if err != nil || !l.woken || l.credit {
+		t.Fatal("no credit on drain")
+	}
+	l.x.release(v[:n])
+	for i := 0; i < burst; i++ {
+		inject(t, l, []byte{byte(i + 128)}, 0)
+	}
+	l.push(nil)
+	for i := 64; i < 192; i++ {
+		var b [1]byte
+		if _, err = l.readInto(b[:]); err != nil || b[0] != byte(i) {
+			t.Fatal(i, err)
+		}
+	}
+	if _, err = l.readInto(nil); err != io.EOF {
+		t.Fatal("lost half-close")
+	}
 }
-
-func TestR1BatchPressure(t *testing.T) {
- pair,err:=unix.Socketpair(unix.AF_UNIX,unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC,0)
- if err!=nil{t.Fatal(err)}
- defer unix.Close(pair[0])
- if err=unix.SetsockoptInt(pair[1],unix.SOL_SOCKET,unix.SO_SNDBUF,4096);err!=nil{t.Fatal(err)}
- f:=os.NewFile(uintptr(pair[1]),"pressure")
- peer,err:=net.FileConn(f)
- f.Close()
- if err!=nil{t.Fatal(err)}
- defer peer.Close()
- dst:=M.SocksaddrFrom(netip.MustParseAddr("192.0.2.1"),443)
- p:=&packets{c:peer.(*net.UnixConn),dst:dst}
- if err=p.SetWriteDeadline(time.Now().Add(2*time.Second));err!=nil{t.Fatal(err)}
- if err=unix.SetsockoptTimeval(pair[0],unix.SOL_SOCKET,unix.SO_RCVTIMEO,&unix.Timeval{Sec:3});err!=nil{t.Fatal(err)}
- bs:=make([]*buf.Buffer,97)
- ds:=make([]M.Socksaddr,len(bs))
- for i:=range bs {
-  bs[i]=buf.NewSize(800)
-  bs[i].Extend(800)[0]=byte(i)
-  ds[i]=dst
- }
- done:=make(chan error,1)
- go func(){ done<-p.WritePacketBatch(bs,ds) }()
- time.Sleep(10*time.Millisecond)
- var packet [802]byte
- for i:=range bs {
-  n,err:=unix.Read(pair[0],packet[:])
-  if err!=nil||n!=801||packet[0]!=1||packet[1]!=byte(i){t.Fatalf("out of order or lost: %d %d %v",i,n,err)}
- }
- if err=<-done;err!=nil{t.Fatal(err)}
+func TestR1BackpressureClose(t *testing.T) {
+	l := fixture(t, true)
+	for i := 0; i < len(l.out.slots); i++ {
+		var v [1]span
+		if l.x.acquire(v[:]) != 1 {
+			t.Fatal("reserve")
+		}
+		if _, err := l.send(v[:]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l.SetWriteDeadline(time.Now().Add(5 * time.Millisecond))
+	if _, err := (&stream{l}).Write([]byte("blocked")); err != os.ErrDeadlineExceeded {
+		t.Fatal("missing deadline", err)
+	}
+	l.SetWriteDeadline(time.Time{})
+	done := make(chan error, 1)
+	go func() { _, err := (&stream{l}).Write([]byte("blocked")); done <- err }()
+	l.x.detach(l.fd)
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("write after close")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("blocked")
+	}
+}
+func TestR1UDPSegments(t *testing.T) {
+	for _, raw := range []bool{false, true} {
+		l := fixture(t, false)
+		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(2 * time.Second))
+		w := sender{p: &packets{l}, dst: conn.LocalAddr(), remote: conn}
+		if raw {
+			w.batch = ipv4.NewPacketConn(conn)
+		}
+		data := append(append(bytes.Repeat([]byte{1}, 256), bytes.Repeat([]byte{2}, 256)...), bytes.Repeat([]byte{3}, 89)...)
+		inject(t, l, data, 256)
+		inject(t, l, nil, 0)
+		var v [2]span
+		n, err := l.take(v[:])
+		if err != nil || n != 2 {
+			t.Fatal(n, err)
+		}
+		if err = w.send(v[:n]); err != nil {
+			t.Fatal(err)
+		}
+		l.x.release(v[:n])
+		for i, want := range []int{256, 256, 89, 0} {
+			var b [1024]byte
+			n, _, err = conn.ReadFrom(b[:])
+			if err != nil || n != want || !bytes.Equal(b[:n], bytes.Repeat([]byte{byte(i + 1)}, want)) {
+				t.Fatal(i, n, err)
+			}
+		}
+		if l.x.copied.Load() != 0 {
+			t.Fatal("unexpected staging copy")
+		}
+	}
 }
