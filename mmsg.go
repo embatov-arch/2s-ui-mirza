@@ -55,11 +55,10 @@ func openBatch(c *net.UDPConn, dst netip.AddrPort) *batchSocket {
 			return
 		}
 		binary.BigEndian.PutUint16((*[2]byte)(unsafe.Pointer(&b.peer.Port))[:], dst.Port())
-		// Android VpnService cannot consume GRO. Receive separate frames
-		// together so the TUN writer never has to recopy a GRO superpacket.
-		if runtime.GOOS != "android" {
-			_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 1)
-		}
+		// Probe the outer UDP socket independently of TUN capabilities.
+		// The native UDP stack splits GRO spans for packet-only TUNs.
+		// On rejection this fresh socket still receives ordinary datagrams.
+		_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 1)
 	})
 	if err != nil || b.length == 0 {
 		return nil
