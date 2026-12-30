@@ -19,7 +19,21 @@ if sys.argv[1]=='native':
         lab_rx: u64 = 0,
         lab_tx: u64 = 0,
         lab_held: u64 = 0,
-        lab_hot: u64 = 0,
+        lab_busy: u64 = 0,
+        lab_overlap: u64 = 0,
+        lab_thread: ?std.Thread = null,
+        lab_state: std.atomic.Value(u32) = .init(0),
+        lab_job: ?*TxQueue = null,
+        lab_fd: sys.fd_t = sys.invalid_fd,
+        lab_n: usize = 0,
+        lab_sent: usize = 0,
+        lab_calls: u64 = 0,
+        lab_partial: u64 = 0,
+        lab_lost: u64 = 0,
+        lab_rb: RecvBatch = undefined,
+        lab_names: [1024]sys.Sockaddr = undefined,
+        lab_iov: [1024]sys.iovec_const = undefined,
+        lab_msgs: [1024]std.os.linux.mmsghdr = undefined,
         lab_age: u64 = 0,
         lab_max: u64 = 0,
         lab_batches: u64 = 0,
@@ -29,53 +43,37 @@ if sys.argv[1]=='native':
         lab_peak: usize = 0,
         lab_rx_peak: usize = 0,''')
     edit(p,'const tx_batch = 64;',r'''const tx_batch = 64;
-// Experiment: a tumbling 128-us arrival window per flow and direction.
-// Keep the previous window briefly to avoid oscillation at boundaries.
-const LabRate = struct {
-    start: u64 = 0,
-    count: u64 = 0,
-    previous: u64 = 0,
-
-    fn observe(rate: *LabRate, t: u64, n: usize) u64 {
-        const window: u64 = 128000;
-        const age = t -| rate.start;
-        if (age >= window) {
-            rate.previous = if (age < 2 * window) rate.count else 0;
-            rate.start = t;
-            rate.count = 0;
-        }
-        rate.count += n;
-        const recent = @max(rate.count,rate.previous);
-        if (recent >= tx_batch) return 0;
-        if (recent >= tx_batch/2) return 8000;
-        if (recent >= tx_batch/4) return 32000;
-        if (recent >= tx_batch/8) return 64000;
-        return window;
-    }
-};''')
+const lab_cap = 1024;
+const lab_max_ns: u64 = 128000;
+fn labDelay(n: usize) u64 {
+    const used: u64 = @min(lab_cap,@max(1,n));
+    return lab_max_ns * (lab_cap-used)/(lab_cap-1);
+}
+''')
     edit(p,'tx_queued: bool = false,',r'''tx_queued: bool = false,
         lab_first: u64 = 0,
         lab_due: u64 = 0,
         lab_seen: usize = 0,
-        lab_tx_rate: LabRate = .{},
-        lab_rx_rate: LabRate = .{},
+        lab_width: u32 = 64,
         lab_rx_next: ?*Self = null,
         lab_rx_due: u64 = 0,''')
     edit(p,'pub fn deinit(h: *Self) void {',r'''pub fn deinit(h: *Self) void {
             var lab_buf: [768]u8 = undefined;
-            const line = std.mem.print(&lab_buf, "NATIVE_DIM send_calls={d} recv_calls={d} tx={d} rx={d} held={d} age_ns_sum={d} age_ns_max={d} batches={d} full={d} rx_waits={d} over_128us={d} tx_peak={d} rx_peak={d} hot_flush={d}\n", .{h.lab_send,h.lab_recv,h.lab_tx,h.lab_rx,h.lab_held,h.lab_age,h.lab_max,h.lab_batches,h.lab_full,h.lab_rx_waits,h.lab_late,h.lab_peak,h.lab_rx_peak,h.lab_hot}) catch unreachable;
+            const line = std.mem.print(&lab_buf, "NATIVE_DIM send_calls={d} recv_calls={d} tx={d} rx={d} held={d} age_ns_sum={d} age_ns_max={d} batches={d} full={d} rx_waits={d} over_128us={d} tx_peak={d} rx_peak={d} overlap={d} sender_busy={d} partial={d} unsent={d}\n", .{h.lab_calls,h.lab_recv,h.lab_tx,h.lab_rx,h.lab_held,h.lab_age,h.lab_max,h.lab_batches,h.lab_full,h.lab_rx_waits,h.lab_late,h.lab_peak,h.lab_rx_peak,h.lab_overlap,h.lab_busy,h.lab_partial,h.lab_lost}) catch unreachable;
             _ = sys.write(2,line);''')
     edit(p,'s.tx_count += 1;',r'''if (s.tx_count == 0) {
+                if (h.lab_state.load(.acquire) == 1) h.lab_overlap += 1;
                 s.lab_first = sys.monotonicNs();
-                s.lab_due = s.lab_first + 128000;
+                s.lab_due = s.lab_first + lab_max_ns;
                 s.lab_seen = 0;
             }
             s.tx_count += 1;
-            if (s.tx_count == tx_batch) {
+            if (s.tx_count >= lab_limit or w.pool.available() <= w.pool.reserve + 1) {
                 h.flushTx(w, s);
                 return true;
             }''')
     edit(p,'var list = h.tx_head;',r'''h.lab_deadline = 0;
+            if (h.lab_state.load(.acquire) == 2) h.labReap(w);
             var rx_list = h.lab_rx_head;
             h.lab_rx_head = null;
             while (rx_list) |rs| {
@@ -95,12 +93,11 @@ const LabRate = struct {
                 if (s.tx_count > 0 and !s.closing) {
                     const stamp = sys.monotonicNs();
                     if (s.tx_count > s.lab_seen) {
-                        const delay = s.lab_tx_rate.observe(stamp, s.tx_count - s.lab_seen);
-                        if (delay == 0) h.lab_hot += 1;
+                        const delay = labDelay(s.tx_count);
                         s.lab_seen = s.tx_count;
                         s.lab_due = @min(s.lab_due, s.lab_first + delay);
                     }
-                    if (s.tx_count < tx_batch and stamp < s.lab_due) {
+                    if (s.tx_count < lab_cap and stamp < s.lab_due) {
                         s.tx_next = h.tx_head;
                         h.tx_head = s;
                         h.lab_held += 1;
@@ -112,26 +109,133 @@ const LabRate = struct {
     edit(p,'const n: usize = s.tx_count;',r'''const n: usize = s.tx_count;
             if (n != 0) {
                 const stamp = sys.monotonicNs();
-                if (n > s.lab_seen) _ = s.lab_tx_rate.observe(stamp,n-s.lab_seen);
                 const age = stamp -| s.lab_first;
                 h.lab_batches += 1;
                 h.lab_peak = @max(h.lab_peak,n);
-                if (n == tx_batch) h.lab_full += 1;
-                if (age > 128000) h.lab_late += 1;
+                if (n == lab_cap) h.lab_full += 1;
+                if (age > lab_max_ns) h.lab_late += 1;
                 h.lab_age += age;
                 h.lab_max = @max(h.lab_max, age);
             }''')
-    edit(p,'const recv_batch = 16;','const recv_batch = 64;')
+    # Retain the original 64-entry ABI for Go and the SOCKS fallback.
+    edit(p,'items: [tx_batch]TxItem,','items: [lab_cap]TxItem,')
+    edit(p,'tx_count: u8 = 0,','tx_count: u16 = 0,')
+    edit(p,'if (s.tx_count == tx_batch) h.flushTx(w, s);',r'''const lab_limit: u16 = if (s.box_peer == null and h.kind != .socks5) lab_cap else tx_batch;
+            if (s.tx_count >= lab_limit) h.flushTx(w, s);''')
+    edit(p,'pub fn flushTx(h: *Self, w: *W, s: *U) void {',r'''// One producer and one sender per worker. Only the producer recycles
+        // buffers. 0 = idle, 1 = occupied, 2 = complete, 3 = stop.
+        fn labSignal(h: *Self, state: u32) void {
+            h.lab_state.store(state,.release);
+            _ = std.os.linux.syscall6(.futex,@intFromPtr(&h.lab_state.raw),129,1,0,0,0);
+        }
+        fn labWait(h: *Self, state: u32) void {
+            _ = std.os.linux.syscall6(.futex,@intFromPtr(&h.lab_state.raw),128,state,0,0,0);
+        }
+        fn labSender(h: *Self) void {
+            const linux = std.os.linux;
+            while (true) {
+                const state = h.lab_state.load(.acquire);
+                if (state == 3) return;
+                if (state != 1) {
+                    h.labWait(state);
+                    continue;
+                }
+                const items = h.lab_job.?.items[0..h.lab_n];
+                for (items,0..) |it,i| {
+                    h.lab_iov[i] = .{.base=it.buf.ptr+it.off,.len=it.len};
+                    h.lab_names[i] = sys.Sockaddr.fromEndpoint(it.dst);
+                    h.lab_msgs[i] = .{.hdr=.{
+                        .name=@ptrCast(@alignCast(h.lab_names[i].mutPtr())),
+                        .namelen=h.lab_names[i].len,
+                        .iov=@ptrCast(@constCast(&h.lab_iov[i])),.iovlen=1,
+                        .control=null,.controllen=0,.flags=0,
+                    },.len=0};
+                }
+                var pos: usize = 0;
+                var stalled: usize = 0;
+                while (pos < items.len) {
+                    h.lab_calls += 1;
+                    const rc = sys.linuxResult(linux.sendmmsg(h.lab_fd,h.lab_msgs[pos..].ptr,@intCast(items.len-pos),linux.MSG.DONTWAIT|linux.MSG.NOSIGNAL));
+                    if (rc > 0) {
+                        pos += @intCast(rc);
+                        if (pos < items.len) h.lab_partial += 1;
+                        stalled = 0;
+                        continue;
+                    }
+                    if (rc == 0) break;
+                    const reason = sys.toErrno(rc);
+                    if (reason == .intr) continue;
+                    if ((reason == .again or reason == .nobufs) and stalled < 2) {
+                        stalled += 1;
+                        var pollfd = [2]i32{h.lab_fd,4};
+                        _ = linux.syscall6(.poll,@intFromPtr(&pollfd),1,1,0,0,0);
+                        continue;
+                    }
+                    break;
+                }
+                h.lab_sent = pos;
+                h.labSignal(2);
+            }
+        }
+        fn labReap(h: *Self,w: *W) void {
+            const q = h.lab_job orelse return;
+            if (h.lab_state.load(.acquire) == 1) {
+                h.lab_busy += 1;
+                while (h.lab_state.load(.acquire) == 1) h.labWait(1);
+            }
+            const items = q.items[0..h.lab_n];
+            for (items[0..h.lab_sent]) |it| w.counters.add(.upstream_tx_bytes,it.len);
+            const lost = items.len-h.lab_sent;
+            h.lab_lost += lost;
+            w.counters.add(.udp_dropped,lost);
+            for (items) |it| w.pool.put(it.buf);
+            h.tx_queues.put(q);
+            h.lab_job = null;
+        }
+        pub fn labJoin(h: *Self,w: *W) void {
+            h.labReap(w);
+            if (h.lab_thread) |thread| {
+                h.labSignal(3);
+                thread.join();
+                h.lab_thread = null;
+            }
+        }
+        pub fn flushTx(h: *Self, w: *W, s: *U) void {''')
+    edit(p,'defer h.tx_queues.put(q);',r'''if (s.box_peer == null and h.kind != .socks5 and n > 0) {
+                h.labReap(w);
+                if (!s.closing and s.fd != sys.invalid_fd) {
+                    if (h.lab_thread == null) {
+                        h.lab_thread = std.Thread.spawn(.{},Self.labSender,.{h}) catch @panic("native lab sender unavailable");
+                    }
+                    h.lab_job = q;
+                    h.lab_fd = s.fd;
+                    h.lab_n = n;
+                    h.lab_tx += n;
+                    h.labSignal(1);
+                } else {
+                    w.counters.add(.udp_dropped,n);
+                    for (q.items[0..n]) |it| w.pool.put(it.buf);
+                    h.tx_queues.put(q);
+                }
+                return;
+            }
+            defer h.tx_queues.put(q);''')
+    edit(p,'pub fn udpClose(h: *Self, w: *W, s: *U) void {','pub fn udpClose(h: *Self, w: *W, s: *U) void {\n            if (s.fd == h.lab_fd) h.labReap(w);')
+    edit('src/engine.zig','w.drainInbox();\n            switch (w.device)', 'w.handler.labJoin(w);\n            w.drainInbox();\n            switch (w.device)')
+    edit(p,'const recv_batch = 16;','const recv_batch = 1024;')
+    edit(p,'var rb: RecvBatch = undefined;\n            var budget: u32 = 64;', 'const rb = &h.lab_rb;\n            var budget: u32 = recv_batch;')
+    edit(p,'const want = @min(budget, recv_batch);','const want = @min(budget, s.lab_width, @max(1, (w.pool.available() -| w.pool.reserve) / 2));')
     edit(p,'const r = sys.linuxResult(linux.recvmmsg(','''h.lab_recv += 1;
                 const r = sys.linuxResult(linux.recvmmsg(''')
     edit(p,'h.deliverBatch(w, s, &rb, got);',r'''h.lab_rx += got;
                 h.lab_rx_peak = @max(h.lab_rx_peak,got);
-                h.deliverBatch(w, s, &rb, got);''')
+                s.lab_width = @intCast(@min(recv_batch,@max(8,got*2)));
+                h.deliverBatch(w, s, rb, got);''')
     edit(p,'if (!h.recvBatches(w, s)) {',r'''const rx_before = h.lab_rx;
                 if (!h.recvBatches(w, s)) {''')
     edit(p,'h.armRecv(w, s);\n                return .disarm;\n            }\n            var budget: u32 = 64;',r'''const delta = h.lab_rx - rx_before;
                 const stamp = sys.monotonicNs();
-                const delay = s.lab_rx_rate.observe(stamp,@intCast(delta));
+                const delay = labDelay(@intCast(delta));
                 if (delta > 0 and delay > 0 and !s.closing and !s.migrating) {
                     s.lab_rx_due = stamp + delay;
                     s.lab_rx_next = h.lab_rx_head;
@@ -202,7 +306,7 @@ else:
 if __name__=='__main__':
     failed=[]
     Path('rows.jsonl').write_text('')
-    Path('summary').write_text('Native DIM only: UDP -b 0, 1350 bytes, 3s/direction, no TUN offload, UDP GRO or GSO\npath mode dir TX RX Gbit/s loss% clientCPU proxyCPU iperfCPU tun cEth sEth sLo\n')
+    Path('summary').write_text('Double buffer 1024, linear timer: UDP -b 0, 1350 bytes, 3s/direction, no TUN offload, UDP GRO or GSO\npath mode dir TX RX Gbit/s loss% clientCPU proxyCPU iperfCPU tun cEth sEth sLo\n')
     bench('fast')
     print(Path('summary').read_text())
     if failed:sys.exit(str(failed))
