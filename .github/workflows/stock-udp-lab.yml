@@ -1,0 +1,72 @@
+name: Stock sing-tun UDP controller
+on:
+  push:
+    branches: [experiment/zeptun-r1-direct-quick]
+    paths: ['ci/stock_lab.go','ci/stock_lab.py','.github/workflows/stock-udp-lab.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  stock:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: pins
+        run: cat ci/versions.env >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: SagerNet/sing-box
+          ref: ${{ steps.pins.outputs.singbox }}
+          path: box
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: ${{ steps.pins.outputs.go }}
+          cache-dependency-path: box/go.sum
+      - name: Build upstream system stack with isolated Direct relay
+        run: |
+          python3 ci/stock_lab.py prepare
+          source ci/go.env
+          cd box
+          gofmt -w route/stock_lab_linux.go route/conn.go protocol/tun/inbound.go box.go
+          go build -ldflags '-checklinkname=0' -o ../sing-box ./cmd/sing-box
+          go version -m ../sing-box | grep 'github.com/sagernet/sing-tun'
+      - uses: actions/cache@v4
+        id: perf
+        with:
+          path: tools/iperf3
+          key: iperf-linux-ubuntu24-nossl-${{ steps.pins.outputs.iperf }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: steps.perf.outputs.cache-hit != 'true'
+        with:
+          repository: esnet/iperf
+          ref: ${{ steps.pins.outputs.iperf }}
+          path: iperf
+          persist-credentials: false
+      - if: steps.perf.outputs.cache-hit != 'true'
+        run: |
+          (cd iperf && ./configure --disable-shared --without-openssl && make -j"$(nproc)" -C src iperf3)
+          install -D -m755 iperf/src/iperf3 tools/iperf3
+      - name: Uncapped UDP without GSRO
+        run: |
+          if ! command -v ethtool; then sudo apt-get update && sudo apt-get install -y ethtool; fi
+          test -c /dev/net/tun || sudo modprobe tun
+          sudo timeout -k 5s 45s python3 -Bu ci/stock_lab.py "$GITHUB_WORKSPACE/tools/iperf3" stock
+      - if: always()
+        run: |
+          if test -f summary; then
+            sed 's/^/    /' summary >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stock-udp-only
+          retention-days: 7
+          path: |
+            summary
+            rows.jsonl
+            stock*.log
+            stock*.json
