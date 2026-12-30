@@ -21,11 +21,20 @@ import (
 )
 
 const labCap = 1024
-var stockMetrics struct{ tx, rx, calls, reads, batches, peak, busy, blocked, lost, age, batchReaders atomic.Uint64 }
+var stockMetrics struct{ tx, rx, calls, reads, batches, full, peak, busy, blocked, lost, age, batchReaders atomic.Uint64 }
 func StockReport(){
- fmt.Fprintf(os.Stderr,"STOCK_DIM tx=%d rx=%d send_calls=%d recv_calls=%d batches=%d peak=%d busy=%d blocked_ns=%d unsent=%d age_ns=%d batch_readers=%d\n",stockMetrics.tx.Load(),stockMetrics.rx.Load(),stockMetrics.calls.Load(),stockMetrics.reads.Load(),stockMetrics.batches.Load(),stockMetrics.peak.Load(),stockMetrics.busy.Load(),stockMetrics.blocked.Load(),stockMetrics.lost.Load(),stockMetrics.age.Load(),stockMetrics.batchReaders.Load())
+ fmt.Fprintf(os.Stderr,"STOCK_DIM tx=%d rx=%d send_calls=%d recv_calls=%d batches=%d full=%d peak=%d busy=%d blocked_ns=%d unsent=%d age_ns=%d batch_readers=%d\n",stockMetrics.tx.Load(),stockMetrics.rx.Load(),stockMetrics.calls.Load(),stockMetrics.reads.Load(),stockMetrics.batches.Load(),stockMetrics.full.Load(),stockMetrics.peak.Load(),stockMetrics.busy.Load(),stockMetrics.blocked.Load(),stockMetrics.lost.Load(),stockMetrics.age.Load(),stockMetrics.batchReaders.Load())
 }
 func labDelay(n int) time.Duration {
+ switch {
+ case n>=labCap:return 0
+ case n>=768:return 1280*time.Microsecond
+ case n>=512:return 1536*time.Microsecond
+ default:return 2048*time.Microsecond
+ }
+}
+// Keep the receive-side pacing identical to the previous run.
+func labReadDelay(n int) time.Duration {
  switch {
  case n>=1024:return 0
  case n>=512:return 128*time.Microsecond
@@ -117,6 +126,7 @@ func stockRelay(ctx context.Context, c N.PacketConn, remote net.PacketConn, dst 
    space.Broadcast();mu.Unlock()
    stockMetrics.age.Add(uint64(time.Since(b.first)))
    stockMetrics.batches.Add(1)
+   if b.n==labCap {stockMetrics.full.Add(1)}
    if uint64(b.n)>stockMetrics.peak.Load(){stockMetrics.peak.Store(uint64(b.n))}
    for i,p:=range b.packets[:b.n]{msgs[i].Buffers[0]=p.Bytes()}
    sent:=0
@@ -163,7 +173,7 @@ func stockRelay(ctx context.Context, c N.PacketConn, remote net.PacketConn, dst 
     if err:=c.WritePacket(b,dst);err!=nil{for _,other:=range v[i+1:n]{other.Release()};finish(err);return}
    }}
    width=min(labCap,max(8,n*2))
-   if left:=labDelay(n)-time.Since(start);left>0{ts:=unix.NsecToTimespec(left.Nanoseconds());_ = unix.Nanosleep(&ts,nil)}
+   if left:=labReadDelay(n)-time.Since(start);left>0{ts:=unix.NsecToTimespec(left.Nanoseconds());_ = unix.Nanosleep(&ts,nil)}
   }
  }()
 }
