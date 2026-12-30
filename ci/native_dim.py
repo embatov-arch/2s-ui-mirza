@@ -48,9 +48,7 @@ const lab_cap = 1024;
 const lab_max_ns: u64 = 256000;
 fn labDelay(n: usize) u64 {
     if (n >= lab_cap) return 0;
-    if (n >= 512) return lab_max_ns / 8;
-    if (n >= 256) return lab_max_ns / 4;
-    if (n >= 128) return lab_max_ns / 2;
+    if (n >= 512) return lab_max_ns / 2;
     return lab_max_ns;
 }
 ''')
@@ -292,6 +290,28 @@ else:
     lab['tun']['offload']=False
     Path('lab.json').write_text(json.dumps(lab))
     p='bench.py'
+    # Sample outside the iperf timing window. Kernel counters can overlap.
+    edit(p,'def counters(tag, down):',r'''def loss_snapshot():
+    out={}
+    for ns,side in [(C,'client'),(S,'server')]:
+        for dev in json.loads(ip(ns,'-j','-s','link','show')):
+            if dev['ifname'] not in ('eth0','tun0'):continue
+            stats=dev.get('stats64') or dev['stats']
+            for d in ('tx','rx'):
+                for k in ('packets','dropped','errors'):
+                    out[f"{side}.{dev['ifname']}.{d}.{k}"]=stats[d].get(k,0)
+        lines=[l.split()[1:] for l in run('ip','netns','exec',ns,'cat','/proc/net/snmp').splitlines() if l.startswith('Udp:')]
+        if len(lines)==2:
+            for k,v in zip(*lines):
+                out[side+'.udp.'+k]=int(v)
+    return out
+
+def counters(tag, down):''')
+    edit(p,'    before=counters(tag,down)','    initial=loss_snapshot()\n    before=counters(tag,down)')
+    edit(p,'        after=counters(tag,down)',r'''        after=counters(tag,down)
+        diff={k:v-initial.get(k,0) for k,v in loss_snapshot().items()}
+        with open('summary','a') as f:
+            print('Kernel deltas',direction,json.dumps(diff,sort_keys=True),file=f)''')
     edit(p,"ip(ns,'link','set','eth0','up')", """ip(ns,'link','set','eth0','up')
             run('ip','netns','exec',ns,'ethtool','-K','eth0','gro','off','gso','off')""")
     edit(p,"profile = cpu_run or sys.argv[2:] == ['throughput']","profile = True")
@@ -315,7 +335,7 @@ else:
 if __name__=='__main__':
     failed=[]
     Path('rows.jsonl').write_text('')
-    Path('summary').write_text('Double buffer 1024, stepped timer 256/128/64/32/0 us: UDP -b 0, 1350 bytes, 3s/direction, no TUN offload, UDP GRO or GSO\npath mode dir TX RX Gbit/s loss% clientCPU proxyCPU iperfCPU tun cEth sEth sLo\n')
+    Path('summary').write_text('Double buffer 1024, 256 us below 512, 128 us at 512, immediate at 1024: UDP -b 0, 1350 bytes, 3s/direction, no TUN offload, UDP GRO or GSO\npath mode dir TX RX Gbit/s loss% clientCPU proxyCPU iperfCPU tun cEth sEth sLo\n')
     bench('fast')
     print(Path('summary').read_text())
     if failed:sys.exit(str(failed))
