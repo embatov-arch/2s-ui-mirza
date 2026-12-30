@@ -71,30 +71,37 @@ def start_profiles(name):
         jobs.append((job,path))
     return jobs
 
-def finish_profiles(jobs):
-    import shutil
+profiles=[]
+
+def collect_profiles(jobs):
+    # Save the gzip payload under the workflow's artifact glob before analysis.
     for job,path in jobs:
         if job.wait()!=0 or not path.is_file():
             failed.append(str(path))
             continue
-        # sudo may omit the runner Go installation from PATH.
-        tools=sorted(Path('/opt/hostedtoolcache/go').glob('*/x64/pkg/tool/linux_amd64/pprof'))
-        tool=[str(tools[-1])] if tools else [shutil.which('go') or '/usr/local/go/bin/go','tool','pprof']
-        with path.with_suffix('.log').open('w') as log:
+        profiles.append(path.rename(str(path)+'.gz.log'))
+
+def analyze_profiles():
+    import shutil
+    tools=sorted(Path('/opt/hostedtoolcache/go').glob('*/x64/pkg/tool/linux_amd64/pprof'))
+    tool=[str(tools[-1])] if tools else [shutil.which('go') or '/usr/local/go/bin/go','tool','pprof']
+    for path in profiles:
+        name=path.name.removesuffix('.gz.log')
+        with Path(name+'.txt.log').open('w') as log:
             for order in ['-flat','-cum']:
-                result=sp.run([*tool,'-top',order,'-nodecount=30','./sing-box',str(path)],
-                              text=True,capture_output=True,timeout=12)
-                log.write(result.stdout+result.stderr)
-                if result.returncode:
-                    failed.append(str(path))
-                    print(result.stderr[-400:])
+                try:
+                    result=sp.run([*tool,'-top',order,'-nodecount=30','./sing-box',str(path)],
+                                  text=True,capture_output=True,timeout=60)
+                    log.write(result.stdout+result.stderr)
+                    result.check_returncode()
+                except (sp.SubprocessError,OSError) as exc:
+                    failed.append((name,order))
+                    with open('summary','a') as out:
+                        print('PROFILE ERROR',name,order,str(exc),file=out)
                     continue
                 with open('summary','a') as out:
-                    print(path,order,file=out)
+                    print(name,order,file=out)
                     print(*result.stdout.splitlines()[:12],sep='\\n',file=out)
-        # Existing artifact glob collects *.log. Keep the original binary
-        # profile as well, with an explicit gzip payload marker.
-        path.rename(str(path)+'.gz.log')
 
 def test(engine,peer,tag,kind,down,parallel=1,rate=0,seconds=3):
     direction='DN' if down else 'UP'
@@ -119,7 +126,7 @@ def test(engine,peer,tag,kind,down,parallel=1,rate=0,seconds=3):
         elapsed=time.monotonic()-start
         final_ticks=list(map(ticks,workers))
         after=counters(tag,down)
-        finish_profiles(jobs)
+        collect_profiles(jobs)
     cpu=[(t-n)*100/os.sysconf('SC_CLK_TCK')/elapsed for t,n in zip(final_ticks,base)]
     Path(name+'.json').write_bytes(res.stdout)
     if res.stderr:print(res.stderr.decode(errors='replace')[-350:])
@@ -338,6 +345,7 @@ if __name__=='__main__':
                 r=json.loads(line)
                 print(r['route'],r['mode'],r['direction'],*(round(r[k],3) for k in ('tx','rx','metric','client_cpu','proxy_cpu')),
                       round(r['client_cpu']/100/r['rx'],3) if r['rx'] else '-',file=out)
+        analyze_profiles()
     elif profile:compare()
     print(Path('summary').read_text())
     if failed:sys.exit('Incomplete: '+str(failed))
