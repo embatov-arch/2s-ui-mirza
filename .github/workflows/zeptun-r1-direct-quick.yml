@@ -242,7 +242,7 @@ jobs:
           retention-days: 7
 
   performance:
-    name: ${{ (inputs.mode == 'native-dim' || contains(github.event.head_commit.message, '[native-dim]')) && 'Native UDP · stepped 256 us · uncapped' || 'iperf3 bridge and router' }}
+    name: ${{ (inputs.mode == 'native-dim' || contains(github.event.head_commit.message, '[native-dim]')) && 'Native UDP · 512 threshold · uncapped' || 'iperf3 bridge and router' }}
     needs: [plan, binary]
     if: "!cancelled() && needs.binary.result == 'success' && needs.plan.outputs.perf == 'true'"
     runs-on: ubuntu-24.04
