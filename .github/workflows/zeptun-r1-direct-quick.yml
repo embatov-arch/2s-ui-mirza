@@ -242,7 +242,7 @@ jobs:
           retention-days: 7
 
   performance:
-    name: Manual · iperf3 bridge and router
+    name: ${{ (inputs.mode == 'native-dim' || contains(github.event.head_commit.message, '[native-dim]')) && 'Native UDP · adaptive timer · uncapped' || 'iperf3 bridge and router' }}
     needs: [plan, binary]
     if: "!cancelled() && needs.binary.result == 'success' && needs.plan.outputs.perf == 'true'"
     runs-on: ubuntu-24.04
@@ -268,7 +268,7 @@ jobs:
         run: |
           (cd iperf && ./configure --disable-shared --without-openssl && make -j"$(nproc)" -C src iperf3)
           install -D -m755 iperf/src/iperf3 tools/iperf3
-      - name: Measure selected paths
+      - name: Measure selected paths and report native batch timings
         working-directory: bin
         run: |
           if [[ ! -c /dev/net/tun ]]; then sudo modprobe tun; fi
