@@ -16,12 +16,38 @@ def stop(p):
     except sp.TimeoutExpired:
         p.kill()
         return p.wait()
-def link(d):
-    x=json.loads(ip(C,'-j','-s','link','show','tun0'))[0]
+def link(d,ns=C,dev='tun0'):
+    x=json.loads(ip(ns,'-j','-s','link','show',dev))[0]
     return (x.get('stats64') or x['stats'])[d]['bytes']
 def ticks(p):
     fields=Path('/proc',str(p.pid),'stat').read_text().rsplit(')',1)[1].split()
     return int(fields[11])+int(fields[12])
+# The two-route invocation is the workflow performance entry point.
+profile = sys.argv[2:] == ['bridge','router']
+tunnels = ('vless','ss')
+proxy = None
+def counters(tag, down):
+    d = 'rx' if down else 'tx'
+    values = dict(tun=link(d), client_eth=link(d,C,'eth0'),
+                  server_eth=link('tx' if down else 'rx',S,'eth0'))
+    if tag in tunnels:
+        values['server_lo'] = link('rx',S,'lo')
+    return values
+
+def configs(tag):
+    client=json.loads(Path('box.json').read_text())
+    remote=json.loads(Path('peer.json').read_text())
+    if tag=='ss':
+        import secrets
+        auth=dict(method='aes-128-gcm',password=secrets.token_urlsafe(24))
+        client['outbounds'].append(dict(type='shadowsocks',tag='cipher',server=server,server_port=19191,**auth))
+        remote['inbounds']=[dict(type='shadowsocks',tag='ss-in',listen=server,listen_port=19191,**auth)]
+    if tag in tunnels:
+        client['route']['rules'].insert(0,dict(port=5201,action='route',outbound='cipher' if tag=='ss' else 'peer'))
+    for cfg,path in [(client,'client-run.json'),(remote,'server-run.json')]:
+        Path(path).write_text(json.dumps(cfg))
+        run('./sing-box','check','-c',path)
+
 def test(engine,peer,tag,kind,down,parallel=1,rate=0,seconds=3):
     direction='DN' if down else 'UP'
     name=f'{tag}-{kind}-P{parallel}-{rate}M-{seconds}s-{direction}'
@@ -34,12 +60,13 @@ def test(engine,peer,tag,kind,down,parallel=1,rate=0,seconds=3):
     if tag!='raw':cmd+=['setpriv','--reuid=65534','--regid=65534','--clear-groups']
     cmd+=[I,'-c',server,'-t',str(seconds),'-J',*args]
     d='rx' if down else 'tx'
-    b=link(d)
-    base=ticks(engine),ticks(peer)
+    before=counters(tag,down)
+    workers=[engine,peer]+([proxy] if proxy else [])
+    base=list(map(ticks,workers))
     start=time.monotonic()
     res=sp.run(cmd,capture_output=True,timeout=seconds+12)
     elapsed=time.monotonic()-start
-    cpu=[(ticks(p)-n)*100/os.sysconf('SC_CLK_TCK')/elapsed for p,n in zip((engine,peer),base)]
+    cpu=[(ticks(p)-n)*100/os.sysconf('SC_CLK_TCK')/elapsed for p,n in zip(workers,base)]
     Path(name+'.json').write_bytes(res.stdout)
     if res.stderr:print(res.stderr.decode(errors='replace')[-350:])
     doc=json.loads(res.stdout)
@@ -47,7 +74,11 @@ def test(engine,peer,tag,kind,down,parallel=1,rate=0,seconds=3):
     e=doc['end']
     r=e.get('sum_received') or e['sum']
     tx=e['sum_sent']
-    delta=link(d)-b
+    after=counters(tag,down)
+    delta=after['tun']-before['tun']
+    rates={k:(after[k]-v)*8/elapsed/1e9 for k,v in before.items()}
+    if tag in tunnels and (after['server_lo']-before['server_lo'] < .85*r['bytes'] or rates['server_eth']<=0):
+        raise RuntimeError('missing tunnel traffic '+name)
     if not r['bytes'] or (tag!='raw' and delta<.9*r['bytes']) or (tag=='raw' and delta>65536):
         raise RuntimeError('TUN counter mismatch '+name)
     if kind=='TCP':metric=tx['retransmits']
@@ -56,8 +87,8 @@ def test(engine,peer,tag,kind,down,parallel=1,rate=0,seconds=3):
         if metric is None or metric<0: raise RuntimeError('No UDP loss metric')
     row=dict(route=tag,mode=kind,direction=direction,streams=parallel,mbps=rate,seconds=seconds,
              rx=r['bits_per_second']/1e9,tx=tx['bits_per_second']/1e9,client_cpu=cpu[0],
-             peer_cpu=cpu[1],metric=metric,tun_bytes=delta)
-    print(name,'RX %.3f TX %.3f CPU %.1f + %.1f metric %.5f'%(row['rx'],row['tx'],*cpu,metric),flush=True)
+             peer_cpu=cpu[1],iperf_server_cpu=cpu[1],proxy_cpu=cpu[2] if proxy else 0,interfaces_gbps=rates,elapsed=elapsed,metric=metric,tun_bytes=delta)
+    print(name,'RX %.3f TX %.3f CPU %.1f + %.1f metric %.5f'%(row['rx'],row['tx'],*cpu[:2],metric),flush=True)
     with open('rows.jsonl','a') as f:print(json.dumps(row),file=f)
     return row
 
@@ -84,6 +115,8 @@ def sweep(engine,peer,tag,kind,down):
     return rows
 
 def bench(tag):
+    global proxy
+    proxy=None
     os.environ['R1_LAB']='native' if tag=='raw' else tag
     created=[]
     children=[]
@@ -95,6 +128,7 @@ def bench(tag):
         children.append((p,name))
         return p
     try:
+        configs(tag)
         for ns in [C,S]:
             run('ip','netns','add',ns)
             created.append(ns)
@@ -107,10 +141,12 @@ def bench(tag):
         ip(C,'route','add','default','via',server)
         ip(C,'rule','add','pref','100','uidrange','65534-65534','lookup','200')
         peer=None if tag=='policy' else spawn(S,'iperf',I,'-s','-B',server,'-p','5201')
-        if tag in ('router','policy'):
-            spawn(S,'peer','./sing-box','run','-c','peer.json')
+        if tag in tunnels:
+            proxy=spawn(S,'peer','./sing-box','run','-c','server-run.json')
+        if tag=='policy' or (tag=='router' and not profile):
+            spawn(S,'peer','./sing-box','run','-c','server-run.json')
             spawn(S,'echo','python3','-B','-u','probe.py','server')
-        p=spawn(C,'engine','./sing-box','run','-c','box.json')
+        p=spawn(C,'engine','./sing-box','run','-c','client-run.json')
         time.sleep(1)
         for child,name in children:
             if child.poll()!=None:raise RuntimeError('startup: '+name)
@@ -119,6 +155,16 @@ def bench(tag):
             if 'dev '+dev not in ip(C,'route','get',server,'uid',uid):
                 raise RuntimeError('incorrect route')
         for down in (() if tag=='policy' else (False,True)):
+            if profile:
+                for kind in ('TCP','UDP','GSRO'):
+                    try:
+                        row=test(p,peer,tag,kind,down,seconds=3)
+                        rows.append(row)
+                        record(row)
+                    except (sp.TimeoutExpired,RuntimeError,ValueError,KeyError) as err:
+                        failed.append((tag,kind,down))
+                        with open('summary','a') as f: print('FAILED',tag,kind,down,str(err)[:160],file=f)
+                continue
             for streams in (1,4):
                 rows.append(test(p,peer,tag,'TCP',down,parallel=streams,seconds=4))
             for kind in ('UDP','GSRO'):
@@ -129,7 +175,7 @@ def bench(tag):
                     with open('summary','a') as f:print('INCOMPLETE',tag,kind,down,err,file=f)
                     failed.append(tag+'-'+kind+'-'+str(down))
         # A short functional check only. Keep protocol traffic out of iperf timings.
-        if tag in ('router','policy'):
+        if tag=='policy' or (tag=='router' and not profile):
             try:
                 sp.run(['ip','netns','exec',C,'setpriv','--reuid=65534','--regid=65534','--clear-groups',
                         'python3','-I','-u','-c',Path('probe.py').read_text(),'client'],check=True,timeout=15)
@@ -137,6 +183,8 @@ def bench(tag):
                 failed.append('router-probe')
                 with open('summary','a') as f:print('FAILED router probe',type(err).__name__,file=f)
     finally:
+        for path in ('client-run.json','server-run.json'):
+            Path(path).unlink(missing_ok=True)
         for child,name in reversed(children):
             status=stop(child)
             if name=='engine':
@@ -154,6 +202,10 @@ def bench(tag):
     elif tag=='policy':
         if not (direct and tcp and udp):raise RuntimeError('policy path mismatch')
         if '19203 (' in Path('policy-echo.log').read_text():raise RuntimeError('reject reached echo')
+    elif tag in tunnels:
+        if direct or not tcp or not udp:raise RuntimeError('proxy handoff mismatch')
+        expected='shadowsocks[cipher]' if tag=='ss' else 'vless[peer]'
+        if expected not in re.sub(r'\x1b\[[0-9;]*m','',output):raise RuntimeError('missing outbound '+expected)
     elif tag=='fast':
         if not direct or tcp or udp:raise RuntimeError('fast path mismatch')
     else:
@@ -166,7 +218,7 @@ def bench(tag):
     with open('summary','a') as f:
         print(tag,shared[0],file=f)
         print(tag,counts[0],m[0],file=f)
-        for down in ('UP','DN'):
+        for down in (() if profile else ('UP','DN')):
             for mode in ('TCP','UDP','GSRO'):
                 group=[r for r in rows if r['direction']==down and r['mode']==mode]
                 if not group:continue
@@ -181,17 +233,48 @@ def bench(tag):
         if missing:raise RuntimeError('shared path inactive: '+','.join(missing))
         if tag=='bridge' and stats['copied_bytes']:
             raise RuntimeError('scalar copy in bridge benchmark')
+paths=['raw','native','fast','bridge','router','vless','ss']
+def record(r):
+    net=r['interfaces_gbps']
+    with open('summary','a') as f:
+        print(f"{r['route']:7} {r['mode']:4} {r['direction']} {r['tx']:7.3f} {r['rx']:7.3f} {r['metric']:9.3f} "
+              f"{r['client_cpu']:6.1f} {r['proxy_cpu']:6.1f} {r['iperf_server_cpu']:6.1f} "
+              f"{net['tun']:7.3f} {net['client_eth']:7.3f} {net['server_eth']:7.3f} {net.get('server_lo',0):7.3f}",file=f)
+
+def compare():
+    data=[json.loads(line) for line in Path('rows.jsonl').read_text().splitlines()]
+    by={(r['route'],r['mode'],r['direction']):r for r in data}
+    with open('summary','a') as f:
+        print('\\nReceiver Gbit/s by path. Delta = 100*(new RX / previous RX - 1). Negative = slower.',file=f)
+        print('mode dir    raw  native   fast bridge router  vless     ss | native/raw bridge/native router/bridge vless/router ss/vless ss/raw',file=f)
+        for mode in ('TCP','UDP','GSRO'):
+            for d in ('UP','DN'):
+                rows=[by.get((tag,mode,d)) for tag in paths]
+                rx=[r['rx'] if r else None for r in rows]
+                def change(i,j):
+                    return f'{100*(rx[i]/rx[j]-1):+.1f}%' if rx[i] and rx[j] else '-'
+                print(f'{mode:4} {d}',*(f'{v:6.3f}' if v else '     -' for v in rx),'|',
+                      *(change(i,j) for i,j in [(1,0),(3,1),(4,3),(5,4),(6,5),(6,0)]),file=f)
+        print('UDP is uncapped load, not loss-free capacity. GSRO = iperf --gsro, not proof of offload at every hop.',file=f)
+        print('Interface rates include headers and setup time. Proxy CPU = server sing-box. VLESS vs SS includes framing differences.',file=f)
+
 if __name__=='__main__':
     Path('rows.jsonl').write_text('')
     Path('summary').write_text('Gbit/s: path mode dir peak_RX confirmed_5s_loss<=0.1% peak_retr_or_loss% engine_CPU%\n')
+    if profile:
+        Path('summary').write_text('Linux netns / 1 stream / uncapped 3 s / Shadowsocks AES-128-GCM / VLESS without TLS\\n'
+            'raw=Linux native=R1 fast=prepared Direct bridge=shared+conn manager router=full Direct vless/ss=two endpoints\\n'
+            'Gbit/s, metric=TCP retransmits or UDP loss %, CPU %=one core per 100, interfaces in client-to-server order (reverse for DN)\\n'
+            'path    mode    TX      RX      metric   CPUc   CPUs  iperfS     TUN    cEth    sEth     sLo\\n')
     failed=[]
-    for tag in (sys.argv[2:] or ['raw','native','fast','bridge','router']):
-        if tag not in ('raw','native','fast','bridge','router','policy'): sys.exit('invalid mode')
+    for tag in (paths if profile else sys.argv[2:] or paths[:5]):
+        if tag not in paths+['policy']: sys.exit('invalid mode')
         try:bench(tag)
         except Exception as e:
             import traceback
             traceback.print_exc()
             failed.append(tag)
             with open('summary','a') as f:print(tag,'FAILED',str(e)[:160],file=f)
+    if profile:compare()
     print(Path('summary').read_text())
     if failed:sys.exit('Incomplete: '+str(failed))
