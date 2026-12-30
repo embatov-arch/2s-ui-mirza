@@ -8,9 +8,10 @@ on:
       mode:
         type: choice
         description: Run selected checks or measure throughput
-        options: [quick, benchmark, all, dim]
+        options: [quick, benchmark, all, dim, native-dim]
         default: quick
 env:
+  NATIVE_DIM: ${{ inputs.mode == 'native-dim' || contains(github.event.head_commit.message, '[native-dim]') }}
   DIM_LAB: ${{ inputs.mode == 'dim' || contains(github.event.head_commit.message, '[r1-dim]') }}
 permissions:
   contents: read
@@ -42,7 +43,7 @@ jobs:
           BEFORE: ${{ github.event.before }}
           MODE: ${{ inputs.mode || 'push' }}
         run: |
-          if [[ "$DIM_LAB" == true ]]; then export MODE=benchmark; fi
+          if [[ "$DIM_LAB" == true || "$NATIVE_DIM" == true ]]; then export MODE=benchmark; fi
           bash ci/plan.sh >> "$GITHUB_OUTPUT"
 
   native:
@@ -58,7 +59,7 @@ jobs:
         id: lib
         with:
           path: native-out
-          key: ${{ needs.plan.outputs.native }}
+          key: ${{ env.NATIVE_DIM == 'true' && format('native-dim-{0}-', github.sha) || '' }}${{ needs.plan.outputs.native }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         if: steps.lib.outputs.cache-hit != 'true'
         with:
@@ -75,7 +76,11 @@ jobs:
         with:
           version: ${{ needs.plan.outputs.zig }}
       - if: steps.lib.outputs.cache-hit != 'true'
-        run: bash ci/native.sh
+        run: |
+          if [[ "$NATIVE_DIM" == true ]]; then
+            sed -i '/^zig build/i python3 ../ci/native_dim.py native' ci/native.sh
+          fi
+          bash ci/native.sh
       - id: abi
         run: echo "header=$(sha256sum native-out/zeptun.h | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -149,6 +154,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Select native-only uncapped UDP test
+        if: env.NATIVE_DIM == 'true'
+        run: python3 ci/native_dim.py bench
       - name: Apply disposable DIM experiment
         if: env.DIM_LAB == 'true'
         run: python3 ci/dim.py
@@ -156,7 +164,7 @@ jobs:
         id: box
         with:
           path: release
-          key: ${{ env.DIM_LAB == 'true' && format('lab-dim-{0}-', github.sha) || '' }}${{ needs.plan.outputs.binary }}-${{ needs.native.outputs.header }}
+          key: ${{ (env.DIM_LAB == 'true' || env.NATIVE_DIM == 'true') && format('lab-dim-{0}-', github.sha) || '' }}${{ needs.plan.outputs.binary }}-${{ needs.native.outputs.header }}
       - uses: actions/download-artifact@v4
         with:
           name: r1-native-linux
@@ -189,7 +197,7 @@ jobs:
           tar czf linux-amd64-v3.tar.gz bin
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ${{ env.DIM_LAB == 'true' && 'r1-dim-lab-only' || 'r1-shared-linux' }}
+          name: ${{ (env.DIM_LAB == 'true' || env.NATIVE_DIM == 'true') && 'r1-dim-lab-only' || 'r1-shared-linux' }}
           path: linux-amd64-v3.tar.gz
           if-no-files-found: error
           compression-level: 0
@@ -207,7 +215,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: ${{ env.DIM_LAB == 'true' && 'r1-dim-lab-only' || 'r1-shared-linux' }}
+          name: ${{ (env.DIM_LAB == 'true' || env.NATIVE_DIM == 'true') && 'r1-dim-lab-only' || 'r1-shared-linux' }}
       - name: Extract compiled components
         run: |
           tar xzf linux-amd64-v3.tar.gz
@@ -242,7 +250,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: ${{ env.DIM_LAB == 'true' && 'r1-dim-lab-only' || 'r1-shared-linux' }}
+          name: ${{ (env.DIM_LAB == 'true' || env.NATIVE_DIM == 'true') && 'r1-dim-lab-only' || 'r1-shared-linux' }}
       - run: tar xzf linux-amd64-v3.tar.gz
       - uses: actions/cache@v4
         id: perf
@@ -265,7 +273,10 @@ jobs:
         run: |
           if [[ ! -c /dev/net/tun ]]; then sudo modprobe tun; fi
           lscpu > cpu.txt
-          if [[ "$DIM_LAB" == true ]]; then
+          if [[ "$NATIVE_DIM" == true ]]; then
+            if ! command -v ethtool >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y ethtool; fi
+            sudo timeout -k 5s 45s python3 -Bu bench.py "$GITHUB_WORKSPACE/tools/iperf3" native-dim
+          elif [[ "$DIM_LAB" == true ]]; then
             sudo timeout -k 5s 110s python3 -Bu bench.py "$GITHUB_WORKSPACE/tools/iperf3" dim
           else
             sudo timeout -k 8s 780s python3 -Bu bench.py "$GITHUB_WORKSPACE/tools/iperf3" bridge router
