@@ -8,8 +8,10 @@ on:
       mode:
         type: choice
         description: Run selected checks or measure throughput
-        options: [quick, benchmark, all]
+        options: [quick, benchmark, all, dim]
         default: quick
+env:
+  DIM_LAB: ${{ inputs.mode == 'dim' || contains(github.event.head_commit.message, '[r1-dim]') }}
 permissions:
   contents: read
 jobs:
@@ -39,7 +41,9 @@ jobs:
           BENCH_REQUEST: ${{ contains(github.event.head_commit.message, '[r1-bench]') }}
           BEFORE: ${{ github.event.before }}
           MODE: ${{ inputs.mode || 'push' }}
-        run: bash ci/plan.sh >> "$GITHUB_OUTPUT"
+        run: |
+          if [[ "$DIM_LAB" == true ]]; then export MODE=benchmark; fi
+          bash ci/plan.sh >> "$GITHUB_OUTPUT"
 
   native:
     name: Zeptun · libzeptun.so
@@ -145,11 +149,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Apply disposable DIM experiment
+        if: env.DIM_LAB == 'true'
+        run: python3 ci/dim.py
       - uses: actions/cache@v4
         id: box
         with:
           path: release
-          key: ${{ needs.plan.outputs.binary }}-${{ needs.native.outputs.header }}
+          key: ${{ env.DIM_LAB == 'true' && format('lab-dim-{0}-', github.sha) || '' }}${{ needs.plan.outputs.binary }}-${{ needs.native.outputs.header }}
       - uses: actions/download-artifact@v4
         with:
           name: r1-native-linux
@@ -182,7 +189,7 @@ jobs:
           tar czf linux-amd64-v3.tar.gz bin
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: r1-shared-linux
+          name: ${{ env.DIM_LAB == 'true' && 'r1-dim-lab-only' || 'r1-shared-linux' }}
           path: linux-amd64-v3.tar.gz
           if-no-files-found: error
           compression-level: 0
@@ -200,7 +207,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: r1-shared-linux
+          name: ${{ env.DIM_LAB == 'true' && 'r1-dim-lab-only' || 'r1-shared-linux' }}
       - name: Extract compiled components
         run: |
           tar xzf linux-amd64-v3.tar.gz
@@ -235,7 +242,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: r1-shared-linux
+          name: ${{ env.DIM_LAB == 'true' && 'r1-dim-lab-only' || 'r1-shared-linux' }}
       - run: tar xzf linux-amd64-v3.tar.gz
       - uses: actions/cache@v4
         id: perf
@@ -253,12 +260,16 @@ jobs:
         run: |
           (cd iperf && ./configure --disable-shared --without-openssl && make -j"$(nproc)" -C src iperf3)
           install -D -m755 iperf/src/iperf3 tools/iperf3
-      - name: Measure both routes
+      - name: Measure selected paths
         working-directory: bin
         run: |
           if [[ ! -c /dev/net/tun ]]; then sudo modprobe tun; fi
           lscpu > cpu.txt
-          sudo timeout -k 8s 780s python3 -Bu bench.py "$GITHUB_WORKSPACE/tools/iperf3" bridge router
+          if [[ "$DIM_LAB" == true ]]; then
+            sudo timeout -k 5s 110s python3 -Bu bench.py "$GITHUB_WORKSPACE/tools/iperf3" dim
+          else
+            sudo timeout -k 8s 780s python3 -Bu bench.py "$GITHUB_WORKSPACE/tools/iperf3" bridge router
+          fi
       - if: always()
         run: |
           if [[ -s bin/summary ]]; then
