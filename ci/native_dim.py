@@ -38,16 +38,20 @@ if sys.argv[1]=='native':
         lab_max: u64 = 0,
         lab_batches: u64 = 0,
         lab_full: u64 = 0,
+        lab_bins: [4]u64 = .{0,0,0,0},
         lab_rx_waits: u64 = 0,
         lab_late: u64 = 0,
         lab_peak: usize = 0,
         lab_rx_peak: usize = 0,''')
     edit(p,'const tx_batch = 64;',r'''const tx_batch = 64;
 const lab_cap = 1024;
-const lab_max_ns: u64 = 128000;
+const lab_max_ns: u64 = 256000;
 fn labDelay(n: usize) u64 {
-    const used: u64 = @min(lab_cap,@max(1,n));
-    return lab_max_ns * (lab_cap-used)/(lab_cap-1);
+    if (n >= lab_cap) return 0;
+    if (n >= 512) return lab_max_ns / 8;
+    if (n >= 256) return lab_max_ns / 4;
+    if (n >= 128) return lab_max_ns / 2;
+    return lab_max_ns;
 }
 ''')
     edit(p,'tx_queued: bool = false,',r'''tx_queued: bool = false,
@@ -59,7 +63,7 @@ fn labDelay(n: usize) u64 {
         lab_rx_due: u64 = 0,''')
     edit(p,'pub fn deinit(h: *Self) void {',r'''pub fn deinit(h: *Self) void {
             var lab_buf: [768]u8 = undefined;
-            const line = std.mem.print(&lab_buf, "NATIVE_DIM send_calls={d} recv_calls={d} tx={d} rx={d} held={d} age_ns_sum={d} age_ns_max={d} batches={d} full={d} rx_waits={d} over_128us={d} tx_peak={d} rx_peak={d} overlap={d} sender_busy={d} partial={d} unsent={d}\n", .{h.lab_calls,h.lab_recv,h.lab_tx,h.lab_rx,h.lab_held,h.lab_age,h.lab_max,h.lab_batches,h.lab_full,h.lab_rx_waits,h.lab_late,h.lab_peak,h.lab_rx_peak,h.lab_overlap,h.lab_busy,h.lab_partial,h.lab_lost}) catch unreachable;
+            const line = std.mem.print(&lab_buf, "NATIVE_DIM send_calls={d} recv_calls={d} tx={d} rx={d} held={d} age_ns_sum={d} age_ns_max={d} batches={d} full={d} rx_waits={d} over_256us={d} tx_peak={d} rx_peak={d} overlap={d} sender_busy={d} partial={d} unsent={d} tx_1_127={d} tx_128_255={d} tx_256_511={d} tx_512_1023={d}\n", .{h.lab_calls,h.lab_recv,h.lab_tx,h.lab_rx,h.lab_held,h.lab_age,h.lab_max,h.lab_batches,h.lab_full,h.lab_rx_waits,h.lab_late,h.lab_peak,h.lab_rx_peak,h.lab_overlap,h.lab_busy,h.lab_partial,h.lab_lost,h.lab_bins[0],h.lab_bins[1],h.lab_bins[2],h.lab_bins[3]}) catch unreachable;
             _ = sys.write(2,line);''')
     edit(p,'s.tx_count += 1;',r'''if (s.tx_count == 0) {
                 if (h.lab_state.load(.acquire) == 1) h.lab_overlap += 1;
@@ -112,7 +116,12 @@ fn labDelay(n: usize) u64 {
                 const age = stamp -| s.lab_first;
                 h.lab_batches += 1;
                 h.lab_peak = @max(h.lab_peak,n);
-                if (n == lab_cap) h.lab_full += 1;
+                if (n == lab_cap) {
+                    h.lab_full += 1;
+                } else {
+                    const bucket: usize = if (n < 128) 0 else if (n < 256) 1 else if (n < 512) 2 else 3;
+                    h.lab_bins[bucket] += 1;
+                }
                 if (age > lab_max_ns) h.lab_late += 1;
                 h.lab_age += age;
                 h.lab_max = @max(h.lab_max, age);
@@ -306,7 +315,7 @@ else:
 if __name__=='__main__':
     failed=[]
     Path('rows.jsonl').write_text('')
-    Path('summary').write_text('Double buffer 1024, linear timer: UDP -b 0, 1350 bytes, 3s/direction, no TUN offload, UDP GRO or GSO\npath mode dir TX RX Gbit/s loss% clientCPU proxyCPU iperfCPU tun cEth sEth sLo\n')
+    Path('summary').write_text('Double buffer 1024, stepped timer 256/128/64/32/0 us: UDP -b 0, 1350 bytes, 3s/direction, no TUN offload, UDP GRO or GSO\npath mode dir TX RX Gbit/s loss% clientCPU proxyCPU iperfCPU tun cEth sEth sLo\n')
     bench('fast')
     print(Path('summary').read_text())
     if failed:sys.exit(str(failed))
