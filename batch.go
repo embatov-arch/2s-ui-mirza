@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"time"
 	"unsafe"
@@ -245,20 +246,77 @@ func (w *sender) plain(v []span) error {
 	_, err := w.flush(w.tx.msgs[:n])
 	return err
 }
+// The UDP relay is the sole reader after routing. Keep a second descriptor
+// vector posted even while the first one is in WriteTo/sendmmsg. push fills
+// the posted vector first; the ring holds only its FIFO overflow.
+func (p *packets) nextUpload(current, spare []span) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for {
+		if p.closed || p.detached {
+			return 0, net.ErrClosed
+		}
+		d := p.rd
+		if !d.IsZero() && !time.Now().Before(d) {
+			return 0, os.ErrDeadlineExceeded
+		}
+		n := p.offered
+		if n != 0 || p.in.count != 0 {
+			// Older descriptors must never be overtaken by a fresh offer.
+			if n < len(current) && p.in.count != 0 {
+				n += p.in.get(current[n:])
+			}
+			p.offer, p.offered = nil, 0
+			if p.in.count == 0 {
+				p.offer = spare
+			}
+			return n, nil
+		}
+		if p.readEOF {
+			return 0, io.EOF
+		}
+		p.offer = current
+		// No data under mu. Consume any old notification before parking.
+		select {
+		case <-p.ready:
+		default:
+		}
+		p.mu.Unlock()
+		err := p.wait(p.ready, d)
+		p.mu.Lock()
+		if err != nil {
+			return 0, err
+		}
+	}
+}
+
+// Close drains the ring, but only the reader owns a posted vector. Detach
+// under mu before releasing outstanding native loans on every exit path.
+func (p *packets) retireUpload() {
+	p.mu.Lock()
+	pending := p.offer[:p.offered]
+	p.offer, p.offered = nil, 0
+	p.mu.Unlock()
+	p.x.release(pending)
+}
+
 func (p *packets) upload(remote net.PacketConn, batch *batchSocket) error {
 	w := sender{p: p, remote: remote, batch: batch, dst: p.dst.UDPAddr()}
-	var spans [burst]span
+	var vectors [2][burst]span
+	current, spare := vectors[0][:], vectors[1][:]
+	defer p.retireUpload()
 	for {
-		n, err := p.take(spans[:])
+		n, err := p.nextUpload(current, spare)
 		if err != nil {
 			return err
 		}
-		err = w.send(spans[:n])
-		p.x.release(spans[:n])
+		err = w.send(current[:n])
+		p.x.release(current[:n])
 		if err != nil {
 			return err
 		}
 		p.x.udpUp.Add(uint64(n))
+		current, spare = spare, current
 	}
 }
 
