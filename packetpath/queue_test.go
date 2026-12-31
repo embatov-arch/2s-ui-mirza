@@ -164,3 +164,36 @@ func TestR1DatagramReceiveOwnership(t *testing.T) {
     result,err := q.receiveR1(context.Background(),batch)
     if err != nil || len(result) != 1 || result[0][0] != 42 || keep[0] != 10 {t.Fatal("payload reused early",err)}
 }
+
+
+type r1PartialBatchRecorder struct {
+	r1Recorder
+	batches int
+}
+func (r *r1PartialBatchRecorder) r1CanWriteReadyBatch()bool{return true}
+func (r *r1PartialBatchRecorder) r1WriteReadyBatch(payloads [][]byte, ecn protocol.ECN)int {
+	r.batches++
+	// Simulate a short sendmmsg: only the first entry reached the socket.
+	r.writes=append(r.writes,string(payloads[0]))
+	r.steps=append(r.steps,0)
+	r.marks=append(r.marks,ecn)
+	return 1
+}
+func TestR1ReadyBatchPartial(t *testing.T) {
+	r:=new(r1PartialBatchRecorder)
+	h:=&sendQueue{queue:make(chan queueEntry,sendQueueCapacity),conn:r,available:make(chan struct{},1)}
+	entry:=func(s string,step uint16,mark protocol.ECN)queueEntry {
+		b:=udp.GetLargePacketBuffer()
+		b.Data=append(b.Data[:0],s...)
+		return queueEntry{buf:b,gsoSize:step,ecn:mark}
+	}
+	h.queue<-entry("bb",0,1)
+	h.queue<-entry("ccc",0,1)
+	h.queue<-entry("dddd",0,2)
+	h.queue<-entry("eeee",1200,2)
+	if err:=h.writeR1Ready(entry("a",0,1));err!=nil {t.Fatal(err)}
+	want:=[]string{"a","bb","ccc","dddd","eeee"}
+	if r.batches!=1 || len(r.writes)!=len(want) || len(h.queue)!=0 {t.Fatal(r.batches,r.writes)}
+	for i,v:=range want {if r.writes[i]!=v {t.Fatal("replayed, reordered or lost packet",r.writes)}}
+	if r.marks[0]!=1 || r.marks[3]!=2 || r.steps[4]!=1200 {t.Fatal("metadata changed",r.marks,r.steps)}
+}

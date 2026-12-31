@@ -15,6 +15,8 @@ func R1Offloads() (uint64,uint64) {
 	return udp.R1GSOGroups.Load(),udp.R1GROGroups.Load()
 }
 
+func R1BatchWrites()(uint64,uint64) {return udp.R1MMSGGroups.Load(),udp.R1MMSGPackets.Load()}
+
 // Opt-in for codecs with fixed expansion on QUIC short-header datagrams.
 // Long-header and variable-chunk encodings always keep the scalar path.
 type shortCodec interface { R1ShortOverhead() int }

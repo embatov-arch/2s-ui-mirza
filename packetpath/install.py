@@ -53,10 +53,11 @@ udp = q/'internal/udp'
 save(q/'r1_queue.go',(src/'queue.go').read_text())
 save(q/'r1_codec.go',(src/'codec.go').read_text())
 save(udp/'r1_gro.go',(src/'gro.go').read_text())
+save(udp/'r1_txbatch_linux.go',(src/'txbatch_linux.go').read_text())
 
 # Only the socket reader created by quic-go itself is eligible for GRO.
 oob = udp/'conn_oob.go'
-replace(oob,'type oobConn struct {','type oobConn struct {\n\tr1 *groInput')
+replace(oob,'type oobConn struct {','type oobConn struct {\n\tr1 *groInput\n\tr1BatchDisabled atomic.Bool')
 text = oob.read_text()
 a,b,c = text.split('return oobConn, nil')
 save(oob, a+'''if _, custom := pc.(batchConn); !custom {
@@ -271,7 +272,8 @@ replace(report,'import (','import (\n\t"github.com/sagernet/quic-go"\n\t"github.
 replace(report,'func (x *exchange) report() {','''func (x *exchange) report() {
     gso,gro:=quic.R1Offloads()
     fmt.Fprintln(os.Stderr,r1stats.Summary(quic.R1QueueDrops()))
-    fmt.Fprintf(os.Stderr,"R1_TRANSPORT process_quic_gso=%d process_quic_gro=%d process_ss_gso=%d process_ss_gro=%d\\n",gso,gro,r1packet.CipherGSO.Load(),r1packet.CipherGRO.Load())''')
+    mmsgs,mmsgPackets:=quic.R1BatchWrites()
+    fmt.Fprintf(os.Stderr,"R1_TRANSPORT process_quic_gso=%d process_quic_gro=%d process_ss_gso=%d process_ss_gro=%d process_quic_mmsg_groups=%d process_quic_mmsg_packets=%d\\n",gso,gro,r1packet.CipherGSO.Load(),r1packet.CipherGRO.Load(),mmsgs,mmsgPackets)''')
 if Path('protocol/zeptun/mobile.go').exists():
     replace(report, 'gso,gro:=quic.R1Offloads()', '''gso,gro:=quic.R1Offloads()
     if z:=active.Load();z!=nil {
@@ -282,6 +284,6 @@ if Path('protocol/zeptun/mobile.go').exists():
             ", process SS GSO/GRO groups: ",r1packet.CipherGSO.Load(),"/",r1packet.CipherGRO.Load())
     }''')
 if Path('protocol/zeptun/r1udp_test.go').exists():
-    for source,dest in [('codec_test.go',q),('cipher_test.go',pkg),('queue_test.go',q),('gro_test.go',udp)]:
+    for source,dest in [('codec_test.go',q),('cipher_test.go',pkg),('queue_test.go',q),('gro_test.go',udp),('txbatch_linux_test.go',udp)]:
         save(dest/('r1_'+source),(src/source).read_text())
 sp.run(['gofmt','-w',*sorted(edits),'protocol/zeptun/r1udp.go','protocol/zeptun/batch.go'],check=True)

@@ -9,6 +9,7 @@ import (
 )
 
 var R1GSOGroups, R1GROGroups atomic.Uint64
+var R1MMSGGroups, R1MMSGPackets atomic.Uint64
 var errSkipR1 = errors.New("discard incomplete UDP aggregate")
 
 // A packet returned to QUIC can outlive the next ReadPacket call. The first
