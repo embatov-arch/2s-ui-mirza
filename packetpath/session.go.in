@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"math"
-	"net"
 	"os"
 
 	"github.com/sagernet/quic-go"
