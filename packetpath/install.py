@@ -117,6 +117,16 @@ replace(q/'packet_codec.go','err := c.codec.Encode(b, func(datagram []byte) erro
 
 save(sq/'r1stats/stats.go',(src/'receive_stats.go').read_text())
 replace(q/'datagram_queue.go','if !queued {','if !queued {\n\t\tr1QueueDrops.Add(1)')
+# The pinned wire parser already allocates and copies each DATAGRAM payload.
+# The connection logs metadata before handoff; qlog retains only its length.
+# Transfer that owned slice to the receive queue instead of copying it again.
+replace(q/'datagram_queue.go',
+        '// HandleDatagramFrame handles a received DATAGRAM frame.\nfunc (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {\n\tdata := make([]byte, len(f.Data))\n\tcopy(data, f.Data)',
+        '''// HandleDatagramFrame takes ownership of the independently allocated payload
+// from ParseDatagramFrame. The caller must not modify the bytes after handoff.
+func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
+    data := f.Data''')
+
 
 
 def receive_loop(path, client):

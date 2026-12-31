@@ -9,6 +9,7 @@ import (
 
 	"github.com/sagernet/quic-go/internal/protocol"
 	"github.com/sagernet/quic-go/internal/udp"
+	"github.com/sagernet/quic-go/internal/wire"
 )
 
 func TestR1QueueOwnership(t *testing.T) {
@@ -128,4 +129,38 @@ func TestR1TransientSize(t *testing.T) {
 	}
 	if c.gotGSOError.Load() || len(w.writes)!=5 || w.writes[1]!="aa" || w.writes[2]!="bb" ||
 		w.writes[3]!="c" || w.writes[4]!="ddeeff" {t.Fatal("permanent fallback",w.writes)}
+}
+
+
+// The parser owns a copy separate from the decrypted packet buffer.
+// Transfer that copy, not a second allocation, to the application queue.
+func TestR1DatagramReceiveOwnership(t *testing.T) {
+    q := newDatagramQueue(func(){},nil,nil)
+    parser := wire.NewFrameParser(true,false,false)
+    packet := []byte{3,10,20,30,99}
+    first, n, err := parser.ParseDatagramFrame(wire.FrameTypeDatagramWithLength,packet,protocol.Version1)
+    if err != nil || n != 4 {t.Fatal("length-bearing DATAGRAM",n,err)}
+    second, n, err := parser.ParseDatagramFrame(wire.FrameTypeDatagramNoLength,packet[1:4],protocol.Version1)
+    if err != nil || n != 3 {t.Fatal("lengthless DATAGRAM",n,err)}
+    if &first.Data[0] == &packet[1] || &second.Data[0] == &packet[1] || &first.Data[0] == &second.Data[0] {
+        t.Fatal("parser did not create independent payloads")
+    }
+    q.HandleDatagramFrame(first)
+    q.HandleDatagramFrame(second)
+    clear(packet)
+    batch, err := q.receiveR1(context.Background(),nil)
+    if err != nil || len(batch) != 2 {t.Fatal("receive batch",len(batch),err)}
+    if &batch[0][0] != &first.Data[0] || &batch[1][0] != &second.Data[0] {t.Fatal("redundant payload copy")}
+    if batch[0][0] != 10 || batch[0][2] != 30 || batch[1][0] != 10 || batch[1][2] != 30 {
+        t.Fatal("packet-buffer reuse damaged queued payload")
+    }
+    batch[0][0] = 77
+    if batch[1][0] != 10 {t.Fatal("different DATAGRAM payloads alias")}
+    // Receiving another group must not overwrite previously returned payloads.
+    next, _, err := parser.ParseDatagramFrame(wire.FrameTypeDatagramNoLength,[]byte{42},protocol.Version1)
+    if err != nil {t.Fatal(err)}
+    q.HandleDatagramFrame(next)
+    keep := batch[1]
+    result,err := q.receiveR1(context.Background(),batch)
+    if err != nil || len(result) != 1 || result[0][0] != 42 || keep[0] != 10 {t.Fatal("payload reused early",err)}
 }
