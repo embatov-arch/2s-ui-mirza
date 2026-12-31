@@ -9,7 +9,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -48,12 +48,26 @@ jobs:
           grep -F 8f876198ea59 ../out/versions.txt
           cd ../out
           sha256sum probe run.py > SHA256SUMS
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: embatov-arch/SFA-Mieru
+          ref: 55ddb98e0c32fbd11f3b8cb4fb03c9872940c7a8
+          path: native
+          persist-credentials: false
+      - name: Build pinned BoringSSL and ngtcp2
+        run: bash native/ci/native-build.sh linux
+      - name: Link native lab client and server
+        run: |
+          python3 transport-lab/peer.py
+          cc -O3 -Inative/modules/mirzaquic/transport $CGO_CFLAGS transport-lab/peer.c -o out/native-probe $CGO_LDFLAGS -lm
+          cd out
+          sha256sum native-probe >> SHA256SUMS
       - name: Measure GSRO on two logical CPUs
         run: |
           set -eo pipefail
           command -v ethtool || (sudo apt-get update -qq && sudo apt-get install -y ethtool)
           cpus=$(python3 -c 'import os; c=sorted(os.sched_getaffinity(0)); assert len(c)>=2; print(*c[:2],sep=",")')
-          sudo taskset -c "$cpus" python3 -u out/run.py 2>&1 | tee out/results.txt
+          sudo taskset -c "$cpus" python3 -u out/run.py ngtcp2 quic 2>&1 | tee out/results.txt
       - if: always()
         run: |
           if test -f out/results.txt; then sed 's/^/    /' out/results.txt >> "$GITHUB_STEP_SUMMARY"; fi
@@ -63,6 +77,7 @@ jobs:
           name: r1-quic-lab
           path: |
             out/results.txt
+            out/native-probe
             out/probe
             out/run.py
             out/versions.txt

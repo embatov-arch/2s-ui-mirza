@@ -10,9 +10,9 @@ v=["vc"+key,"vs"+key]
 def bench(mode,kind,direction,tmp):
     procs=[]
     try:
-        start=time.time_ns()+900000000
+        start=(time.monotonic_ns() if mode=="ngtcp2" else time.time_ns())+900000000
         for i in [1,0]:
-            args=["ip","netns","exec",ns[i],"./probe",mode,["client","server"][i],kind,direction,str(start),tmp+"/cert",tmp+"/key"]
+            args=["ip","netns","exec",ns[i],("./native-probe" if mode=="ngtcp2" else "./probe"),mode,["client","server"][i],kind,direction,str(start),tmp+"/cert",tmp+"/key"]
             p=sp.Popen(args,stdout=sp.PIPE,text=True)
             procs.append(p)
             if i:
@@ -32,7 +32,7 @@ def bench(mode,kind,direction,tmp):
         if not gs or not gr: raise RuntimeError(f"GSRO unconfirmed GSO={gs}/{outgoing} GRO={gr}/{incoming}")
         if not sent or not got:raise RuntimeError("no payload")
         loss=f"{100*(sent-got)/sent:.2f}%" if kind=="udp" else "-"
-        print(f"{mode:6} {kind:6} {direction} RX {got*8/3e9:6.3f} Gbps loss {loss:>7} CPU tx/rx {sc/3*100:.1f}/{rc/3*100:.1f}% alloc {sa/3e6:.1f}/{ra/3e6:.1f} MB/s GSO={gs}/{outgoing} GRO={gr}/{incoming}",flush=True)
+        print(f"{mode:6} {kind:6} {direction} RX {got*8/3e9:6.3f} Gbps loss {loss:>7} CPU tx/rx {sc/3*100:.1f}/{rc/3*100:.1f}% GSO={gs}/{outgoing} GRO={gr}/{incoming}",flush=True)
     finally:
         for p in procs:
             if p.poll() is None:p.kill()
@@ -54,7 +54,7 @@ try:
         retry = sys.argv[1:] == ["--retry-udp"]
         modes = ["hy2","sal","gecko","tuic"] if retry else sys.argv[1:]
         for mode in modes or ["udp","quic","hy2","sal","gecko","tuic"]:
-            if mode not in ("udp","quic","hy2","sal","gecko","tuic"):raise ValueError(mode)
+            if mode not in ("ngtcp2","udp","quic","hy2","sal","gecko","tuic"):raise ValueError(mode)
             for kind in (["udp"] if retry or mode=="udp" else ["udp","stream"]):
                 for direction in ["UP","DN"]:
                     try:bench(mode,kind,direction,tmp)
