@@ -22,10 +22,10 @@ type r1TXBatch struct {
 }
 var r1TXBatches = sync.Pool{New:func()any{return new(r1TXBatch)}}
 
-// Restrict the initial implementation to native IPv4 sockets. Do not bypass
+// Native IPv4, IPv6 and dual-stack sockets share this path. Do not bypass
 // user-supplied batch readers or codec wrappers; use their existing I/O path.
 func (c *oobConn) R1CanWriteBatch() bool {
-	if !c.ipv4Socket || c.r1BatchDisabled.Load() {return false}
+	if c.r1BatchDisabled.Load() {return false}
 	if _,custom:=c.PacketConn.(batchConn);custom {return false}
 	if cc,ok:=c.PacketConn.(*connectedCompatConn);ok {
 		if _,custom:=cc.Conn.(batchConn);custom{return false}
@@ -39,18 +39,29 @@ func (c *oobConn) R1WriteBatch(payloads [][]byte, addr net.Addr, packetInfoOOB [
 		return 0,errors.ErrUnsupported
 	}
 	var destination net.Addr
+	var remoteIsIPv4 bool
 	if c.remoteAddr==nil {
-		a,ok:=addr.(*net.UDPAddr)
-		if !ok || !normalizedAddrPort(a).Addr().Is4() {return 0,errors.ErrUnsupported}
-		destination=a
-	} else if addr!=c.remoteAddr && normalizedAddrPort(addr)!=c.remoteAddrPort {
-		return 0,errors.ErrUnsupported
+		ap:=normalizedAddrPort(addr)
+		if !ap.IsValid() || (c.ipv4Socket && !ap.Addr().Is4()) {return 0,errors.ErrUnsupported}
+		remoteIsIPv4=ap.Addr().Is4()
+		if a,ok:=addr.(*net.UDPAddr);ok {
+			destination=a
+		} else {
+			destination=net.UDPAddrFromAddrPort(ap)
+		}
+	} else {
+		if addr!=c.remoteAddr && normalizedAddrPort(addr)!=c.remoteAddrPort {
+			return 0,errors.ErrUnsupported
+		}
+		remoteIsIPv4=c.ipv4Socket || c.remoteAddrPort.Addr().Is4()
 	}
 	if ecn!=protocol.ECNUnsupported && !c.cap.ECN {return 0,errors.ErrUnsupported}
 	batch:=r1TXBatches.Get().(*r1TXBatch)
 	defer r1TXBatches.Put(batch)
 	control:=append(batch.oob[:0],packetInfoOOB...)
-	if ecn!=protocol.ECNUnsupported {control=appendIPv4ECNMsg(control,ecn)}
+	if ecn!=protocol.ECNUnsupported {
+		if remoteIsIPv4 {control=appendIPv4ECNMsg(control,ecn)} else {control=appendIPv6ECNMsg(control,ecn)}
+	}
 	for i,p:=range payloads {
 		batch.vecs[i][0]=p
 		batch.msgs[i]=ipv4.Message{Buffers:batch.vecs[i][:],OOB:control,Addr:destination}
