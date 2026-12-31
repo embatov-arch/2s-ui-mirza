@@ -7,6 +7,8 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	R "github.com/sagernet/sing-box/route/rule"
 	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/bufio"
+	N "github.com/sagernet/sing/common/network"
 )
 
 // A nil rule is a real decision (the default outbound). Keep it distinct
@@ -43,4 +45,16 @@ func (r *Router) PrepareR1(ctx context.Context, m *adapter.InboundContext) (adap
 		}
 	}
 	return rule, nil, nil
+}
+
+// Inspect only sing's sniff cache. An arbitrary wrapper can carry policy,
+// translation or counters. Leave those on the standard copy path.
+func r1UnderCache(conn N.PacketConn) N.PacketConn {
+	for {
+		cached, ok := conn.(*bufio.CachedPacketConn)
+		if !ok {
+			return conn
+		}
+		conn = cached.PacketConn
+	}
 }

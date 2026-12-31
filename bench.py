@@ -41,6 +41,31 @@ def configs(tag):
     if cpu_run:
         for cfg in (client,remote):
             cfg['experimental']={'debug':{'listen':'127.0.0.1:16060'}}
+    if tag=='policy':
+        import secrets, uuid
+        run('openssl','req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:prime256v1',
+            '-nodes','-days','1','-subj','/CN=r1.test','-addext','subjectAltName=DNS:r1.test',
+            '-keyout','lab.key','-out','lab.crt')
+        for index, proto in enumerate(['shadowsocks','hysteria2','tuic','trojan']):
+            port = 19194 + index
+            name = 'batch-' + proto
+            password = secrets.token_urlsafe(24)
+            out = dict(type=proto, tag=name, server=server, server_port=port, password=password)
+            inc = dict(type=proto, tag=name+'-in', listen=server, listen_port=port)
+            if proto == 'shadowsocks':
+                out['method']='aes-128-gcm'
+                inc.update(method=out['method'],password=password)
+            else:
+                user=dict(name='test', password=password)
+                if proto=='tuic':
+                    user['uuid']=out['uuid']=str(uuid.uuid4())
+                if proto=='hysteria2':
+                    inc['obfs']=out['obfs']=dict(type='salamander',password=secrets.token_urlsafe(24))
+                inc.update(users=[user], tls=dict(enabled=True,certificate_path='lab.crt',key_path='lab.key'))
+                out['tls']=dict(enabled=True,server_name='r1.test',certificate_path='lab.crt')
+            client['outbounds'].append(out)
+            remote['inbounds'].append(inc)
+            client['route']['rules'].insert(0,dict(port=19204+index,action='route',outbound=name))
     if tag=='hy2':
         import secrets
         password=secrets.token_urlsafe(24)
@@ -238,7 +263,7 @@ def bench(tag):
         if tag=='policy' or (tag=='router' and not profile):
             try:
                 sp.run(['ip','netns','exec',C,'setpriv','--reuid=65534','--regid=65534','--clear-groups',
-                        'python3','-I','-u','-c',Path('probe.py').read_text(),'client'],check=True,timeout=15)
+                        'python3','-I','-u','-c',Path('probe.py').read_text(),'client',tag],check=True,timeout=15)
             except sp.SubprocessError as err:
                 failed.append('router-probe')
                 with open('summary','a') as f:print('FAILED router probe',type(err).__name__,file=f)
@@ -261,6 +286,11 @@ def bench(tag):
         if any((direct,tcp,udp,int(m[1]),int(m[2]))):raise RuntimeError('unexpected Go traffic')
     elif tag=='policy':
         if not (direct and tcp and udp):raise RuntimeError('policy path mismatch')
+        proto = re.search(r'R1_PROTOCOL writes=(\d+) sent=(\d+) reads=(\d+) received=(\d+)', output)
+        if not proto or int(proto[2]) <= int(proto[1]) or not int(proto[4]):
+            raise RuntimeError('missing real multi-datagram handoff or reply')
+        for kind in ['shadowsocks','hysteria2','tuic','trojan']:
+            if 'batch-'+kind not in output:raise RuntimeError('missing '+kind)
         if '19203 (' in Path('policy-echo.log').read_text():raise RuntimeError('reject reached echo')
     elif tag in tunnels:
         if direct or not tcp or not udp:raise RuntimeError('proxy handoff mismatch')
@@ -277,6 +307,8 @@ def bench(tag):
     stats={k:int(v) for k,v in re.findall(r'(\w+)=(\d+)',shared[0])}
     with open('summary','a') as f:
         print(tag,shared[0],file=f)
+        for line in output.splitlines():
+            if 'R1_TRANSPORT ' in line or 'R1_PROTOCOL ' in line: print(tag,line,file=f)
         print(tag,counts[0],m[0],file=f)
         for down in (() if profile else ('UP','DN')):
             for mode in ('TCP','UDP','GSRO'):

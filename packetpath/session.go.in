@@ -1,0 +1,84 @@
+package @PACKAGE@
+
+import (
+	"io"
+	"math"
+	"net"
+	"os"
+
+	"github.com/sagernet/quic-go"
+	@IMPORT@
+	"github.com/sagernet/sing/common/buf"
+	M "github.com/sagernet/sing/common/metadata"
+)
+
+// Reuse the protocol's own packer, IDs, address codec and fragment rules.
+// QUIC gets durable Go memory. The native payload is only borrowed here.
+func (c *udpPacketConn) R1WriteBatch(data [][]byte, dst M.Socksaddr) error {
+	if len(data) == 0 { return nil }
+	if !dst.IsValid() || (!dst.IsIP() && len(dst.Fqdn) > 255) { return os.ErrInvalid }
+	@STREAM@
+	target := @TARGET@
+	limit := min(c.udpMTU, c.quicConn.R1DatagramLimit())
+	var pending [32][]byte
+	n := 0
+	flush := func() error {
+		if n == 0 { return nil }
+		err := c.quicConn.R1QueueDatagrams(c.ctx, pending[:n])
+		clear(pending[:n])
+		n = 0
+		return err
+	}
+	add := func(m *udpMessage) error {
+		b := buf.With(make([]byte, m.headerSize()+m.data.Len()))
+		m.r1PackInto(b)
+		pending[n] = b.Bytes()
+		n++
+		if n == len(pending) { return flush() }
+		return nil
+	}
+	for _, data := range data {
+		if c.ctx.Err() != nil { return net.ErrClosed }
+		if len(data) > @MAX@ { return &quic.DatagramTooLargeError{MaxDatagramPayloadSize:@MAX@} }
+		m := udpMessage{sessionID:c.sessionID, destination:target, fragmentTotal:1,
+			packetID:uint16(c.packetId.Add(1)%math.MaxUint16), data:buf.As(data), referenced:true}
+		room := limit-m.headerSize()
+		if room <= 0 || len(data) > room*255 { return io.ErrShortBuffer }
+		if len(data) <= room {
+			if err := add(&m); err != nil { return err }
+			continue
+		}
+		parts := fragUDPMessage(&m, limit)
+		for _, part := range parts {
+			if err := add(part); err != nil {
+				releaseMessages(parts)
+				return err
+			}
+		}
+		releaseMessages(parts)
+	}
+	return flush()
+}
+
+// Block only for the first packet. Never wait for a batch to fill.
+func (c *udpPacketConn) WaitReadPackets() ([]*buf.Buffer, []M.Socksaddr, error) {
+	b, dst, err := c.WaitReadPacket()
+	if err != nil { return nil,nil,err }
+	width := min(64,max(1,c.readWaitOptions.BatchSize),1+len(c.data))
+	buffers := make([]*buf.Buffer,1,width)
+	targets := make([]M.Socksaddr,1,width)
+	buffers[0],targets[0] = b,dst
+	for len(buffers) < width {
+		select {
+		case pkt := <-c.data:
+			from := @FROM@
+			payload := pkt.data
+			pkt.release()
+			buffers = append(buffers,c.readWaitOptions.Copy(payload))
+			targets = append(targets,from)
+		default:
+			return buffers,targets,nil
+		}
+	}
+	return buffers,targets,nil
+}

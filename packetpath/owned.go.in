@@ -1,0 +1,27 @@
+package @PACKAGE@
+
+import (
+	"os"
+
+	"github.com/sagernet/sing/common/buf"
+	M "github.com/sagernet/sing/common/metadata"
+)
+
+// NAT and accounting wrappers can use the standard sing batch contract.
+// Only adjacent datagrams with identical destinations share a submission.
+func (c *@TYPE@) WritePacketBatch(buffers []*buf.Buffer, targets []M.Socksaddr) error {
+	defer buf.ReleaseMulti(buffers)
+	if len(buffers) != len(targets) { return os.ErrInvalid }
+	var views [64][]byte
+	for i:=0; i<len(buffers); {
+		dst := targets[i]
+		n := 0
+		for i<len(buffers) && n<len(views) && targets[i]==dst {
+			views[n] = buffers[i].Bytes()
+			i++
+			n++
+		}
+		if err := c.R1WriteBatch(views[:n],dst); err != nil { return err }
+	}
+	return nil
+}

@@ -3,7 +3,7 @@ import os,selectors,socket,struct,sys
 host="10.88.0.1"
 def serve():
     sel=selectors.DefaultSelector()
-    for port in (19201,19202,19203):
+    for port in range(19201,19208):
         for kind in (socket.SOCK_STREAM,socket.SOCK_DGRAM):
             s=socket.socket(socket.AF_INET,kind)
             s.bind((host,port))
@@ -93,6 +93,25 @@ def check():
         got=[s.recv(2048) for _ in chunks]
         assert sorted(got)==sorted(socket.inet_aton(host)+b for b in chunks)
         print("PASS UDP GSO, three distinct datagrams including short tail",flush=True)
+    if sys.argv[2:]==['policy']:
+        for port,proto in enumerate(('shadowsocks','hysteria2','tuic','trojan'),19204):
+            with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:
+                s.settimeout(3)
+                s.connect((host,port))
+                # Warm the session, then send a single GSO train, including
+                # an incomplete tail. Each reply must come from the proxy.
+                warm=os.urandom(48)
+                s.send(warm)
+                assert s.recv(2048)==socket.inet_aton(host)+warm,proto
+                chunks=[os.urandom(n) for n in (900,900,900,111)]
+                s.sendmsg([b''.join(chunks)],[(socket.IPPROTO_UDP,103,struct.pack("=H",900))])
+                got=[s.recv(2048) for _ in chunks]
+                assert sorted(got)==sorted(socket.inet_aton(host)+b for b in chunks),proto
+                if proto in ('tuic','hysteria2'):
+                    large=os.urandom(1350)
+                    s.send(large)
+                    assert s.recv(2048)==socket.inet_aton(host)+large,proto
+                print('PASS R1 UDP round trip',proto,flush=True)
     dns_checks()
     for kind in (socket.SOCK_STREAM,socket.SOCK_DGRAM):
         with socket.socket(socket.AF_INET,kind) as s:

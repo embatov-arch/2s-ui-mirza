@@ -2,7 +2,7 @@ name: R1 · Linux components
 on:
   push:
     branches: [experiment/zeptun-r1-direct-quick]
-    paths: ['*.go','*.c','*.json','*.py','*.patch','build.sh','ci/*.sh','ci/*.env','.github/workflows/zeptun-r1-direct-quick.yml']
+    paths: ['*.go','*.c','*.json','*.py','packetpath/**','*.patch','build.sh','ci/*.sh','ci/*.env','.github/workflows/zeptun-r1-direct-quick.yml']
   workflow_dispatch:
     inputs:
       mode:
@@ -226,7 +226,7 @@ jobs:
         run: |
           ./sing-box check -c box.json
           R1_LAB=router python3 -B fd_test.py ./sing-box
-      - name: Direct, VLESS, GSO tail, DNS and reject with prepared rules
+      - name: Direct, proxied UDP, GSO tails, DNS and reject
         if: needs.plan.outputs.policy == 'true'
         working-directory: bin
         run: |

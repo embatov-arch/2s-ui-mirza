@@ -40,6 +40,7 @@ func (s span) bytes() []byte { return unsafe.Slice((*byte)(s.data), int(s.size))
 func abi(v []span) *C.R1Span { return (*C.R1Span)(unsafe.Pointer(unsafe.SliceData(v))) }
 
 type exchange struct {
+	protocolWrites, protocolReads, protocolSent, protocolReceived atomic.Uint64
 	links                                                                            sync.Map
 	pool                                                                             unsafe.Pointer
 	gate                                                                             sync.Mutex
@@ -88,6 +89,7 @@ func (x *exchange) acquire(v []span) int {
 	return n
 }
 func (x *exchange) report() {
+	fmt.Fprintf(os.Stderr, "R1_PROTOCOL writes=%d sent=%d reads=%d received=%d\n", x.protocolWrites.Load(), x.protocolSent.Load(), x.protocolReads.Load(), x.protocolReceived.Load())
 	fmt.Fprintf(os.Stderr, "SHARED pushes=%d spans=%d grouped=%d replies=%d full=%d gso=%d gro=%d views=%d copied_bytes=%d tcp_up=%d tcp_down=%d udp_up=%d udp_down=%d send_multi=%d recv_multi=%d held=%d peak=%d\n", x.pushed.Load(), x.frames.Load(), x.grouped.Load(), x.returned.Load(), x.full.Load(), x.gso.Load(), x.gro.Load(), x.views.Load(), x.copied.Load(), x.tcpUp.Load(), x.tcpDown.Load(), x.udpUp.Load(), x.udpDown.Load(), x.txBatches.Load(), x.rxBatches.Load(), x.held.Load(), x.high.Load())
 }
 

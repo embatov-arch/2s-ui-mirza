@@ -50,13 +50,17 @@ func (p *packets) WritePacket(b *buf.Buffer, from M.Socksaddr) error {
 
 // Only the already selected, unmodified direct UDP socket may use offload.
 // Every other outbound keeps its own framing, encryption and address mapping.
-func (p *packets) R1Relay(ctx context.Context, remote net.PacketConn, raw *net.UDPConn, timeout time.Duration, onClose N.CloseHandlerFunc) {
+func (p *packets) R1Relay(ctx context.Context, remote net.PacketConn, raw *net.UDPConn, timeout time.Duration, onClose N.CloseHandlerFunc, original ...N.PacketConn) {
 	batch := openBatch(raw, p.dst.AddrPort())
 	p.setIdle(timeout)
 	var once sync.Once
 	end := func(err error) {
 		once.Do(func() {
-			p.Close()
+			if len(original) > 0 {
+				original[0].Close()
+			} else {
+				p.Close()
+			}
 			remote.Close()
 			if onClose != nil {
 				onClose(err)
@@ -71,7 +75,15 @@ func (p *packets) R1Relay(ctx context.Context, remote net.PacketConn, raw *net.U
 			end(net.ErrClosed)
 		}
 	}()
-	go func() { end(p.upload(remote, batch)) }()
+	go func() {
+		if len(original) > 0 {
+			if err := replaySniffed(original[0], remote); err != nil {
+				end(err)
+				return
+			}
+		}
+		end(p.upload(remote, batch))
+	}()
 	go func() { end(p.download(remote, batch)) }()
 }
 
@@ -147,6 +159,7 @@ type sender struct {
 	batch  *batchSocket
 	tx     *batchWriter
 	noGSO  bool
+	protocol *protocolSender
 }
 type batchWriter struct {
 	batchIO
@@ -158,6 +171,12 @@ type batchWriter struct {
 // the remaining frames into iovecs and keep using sendmmsg.
 func (w *sender) send(v []span) error {
 	if w.batch == nil {
+		if w.protocol == nil {
+			w.protocol = newProtocolSender(w.remote)
+		}
+		if w.protocol.enabled() {
+			return w.protocol.write(w.p, v)
+		}
 		for _, s := range v {
 			if err := w.p.writeViews(w.remote, w.dst, s); err != nil {
 				return err
@@ -381,6 +400,11 @@ func (r *batchReader) read(p *packets, b *batchSocket, v []span) (int, int, erro
 
 func (p *packets) download(remote net.PacketConn, batch *batchSocket) error {
 	var v [readWidth]span
+	if batch == nil {
+		if r, ok := packetReader(remote); ok {
+			return p.readProtocol(r)
+		}
+	}
 	var rx *batchReader
 	if batch != nil {
 		rx = new(batchReader)

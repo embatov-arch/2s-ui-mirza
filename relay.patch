@@ -13,8 +13,8 @@ diff --git a/route/conn.go b/route/conn.go
  	} else if metadata.RouteOriginalDestination.IsValid() && metadata.RouteOriginalDestination != metadata.Destination {
  		remotePacketConn = bufio.NewDestinationNATPacketConn(bufio.NewPacketConn(remotePacketConn), metadata.Destination, metadata.RouteOriginalDestination)
  	}
-+	if shared, ok := conn.(interface {
-+		R1Relay(context.Context, net.PacketConn, *net.UDPConn, time.Duration, N.CloseHandlerFunc)
++	if shared, ok := r1UnderCache(conn).(interface {
++		R1Relay(context.Context, net.PacketConn, *net.UDPConn, time.Duration, N.CloseHandlerFunc, ...N.PacketConn)
 +	}); ok {
 +		var raw *net.UDPConn
 +		// Use offload only for a plain IP socket from the selected Direct
@@ -30,7 +30,7 @@ diff --git a/route/conn.go b/route/conn.go
 +				}
 +			}
 +		}
-+		shared.R1Relay(ctx, remotePacketConn, raw, udpTimeout, onClose)
++		shared.R1Relay(ctx, remotePacketConn, raw, udpTimeout, onClose, conn)
 +		return
 +	}
  	if udpTimeout > 0 {

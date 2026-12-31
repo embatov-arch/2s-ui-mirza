@@ -13,16 +13,21 @@ case "$mode" in
 esac
 pkg=protocol/zeptun
 mkdir "$pkg"
-cp ../{inbound,router,exchange,batch,mmsg,stream}.go ../bind.c ../native-out/zeptun.h "$pkg/"
+cp ../{inbound,router,exchange,batch,mmsg,stream,r1udp}.go ../bind.c ../native-out/zeptun.h "$pkg/"
 cp ../native-out/libzeptun.so.1 "$pkg/libzeptun.so"
 if [[ $mode == unit ]]; then
  for test in ../*_test.go; do
    if [[ $test != ../doh_test.go ]]; then cp "$test" "$pkg/"; fi
  done
- exec go test -count=1 -timeout 30s -ldflags '-checklinkname=0' "./$pkg" -run '^TestR1' -v
 fi
 git apply ../core.patch ../dns.patch ../relay.patch
 cp ../selection.go route/r1_selection.go
+python3 ../packetpath/install.py
+if [[ $mode == unit ]]; then
+ go test -count=1 -timeout 30s -ldflags '-checklinkname=0' "./$pkg" ./common/r1packet -run '^TestR1' -v
+ cd .r1-deps/quic-go
+ exec go test -mod=mod -count=1 -timeout 30s . ./internal/udp -run '^TestR1' -v
+fi
 mkdir -p ../release
  python3 - <<'PY'
 from pathlib import Path
