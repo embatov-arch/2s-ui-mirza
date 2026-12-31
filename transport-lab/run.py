@@ -48,9 +48,11 @@ try:
         ip("-n",name,"link","set",v[i],"mtu","1500","up")
     with tempfile.TemporaryDirectory() as tmp:
         call("openssl","req","-x509","-newkey","ec","-pkeyopt","ec_paramgen_curve:P-256","-nodes","-days","1","-subj","/CN=lab.test","-addext","subjectAltName=DNS:lab.test","-keyout",tmp+"/key","-out",tmp+"/cert")
-        for mode in sys.argv[1:] or ["udp","quic","hy2","sal","gecko","tuic"]:
+        retry = sys.argv[1:] == ["--retry-udp"]
+        modes = ["hy2","sal","gecko","tuic"] if retry else sys.argv[1:]
+        for mode in modes or ["udp","quic","hy2","sal","gecko","tuic"]:
             if mode not in ("udp","quic","hy2","sal","gecko","tuic"):raise ValueError(mode)
-            for kind in (["udp"] if mode=="udp" else ["udp","stream"]):
+            for kind in (["udp"] if retry or mode=="udp" else ["udp","stream"]):
                 for direction in ["UP","DN"]:
                     try:bench(mode,kind,direction,tmp)
                     except Exception as e:

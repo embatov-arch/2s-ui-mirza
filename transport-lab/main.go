@@ -15,6 +15,7 @@ import (
  q "github.com/sagernet/quic-go"
  h "github.com/sagernet/sing-quic/hysteria2"
  u "github.com/sagernet/sing-quic/tuic"
+ "github.com/sagernet/sing/common/buf"
  "github.com/sagernet/sing/common/logger"
  M "github.com/sagernet/sing/common/metadata"
  N "github.com/sagernet/sing/common/network"
@@ -81,7 +82,15 @@ func packets(p net.PacketConn,a net.Addr){
 }
 type handler struct{}
 func(handler)NewConnectionEx(_ context.Context,c net.Conn,_,_ M.Socksaddr,_ N.CloseHandlerFunc){rw(c)}
-func(handler)NewPacketConnectionEx(_ context.Context,c N.PacketConn,_,d M.Socksaddr,_ N.CloseHandlerFunc){packets(c.(net.PacketConn),d.UDPAddr())}
+func(handler)NewPacketConnectionEx(_ context.Context,c N.PacketConn,_,d M.Socksaddr,_ N.CloseHandlerFunc){
+ run(func(b []byte) error {
+  return c.WritePacket(buf.As(b),d)
+ },func(b []byte)(int,error){
+  packet:=buf.With(b)
+  _,err:=c.ReadPacket(packet)
+  return packet.Len(),err
+ })
+}
 type client interface{
  DialConn(context.Context,M.Socksaddr)(net.Conn,error)
  ListenPacket(context.Context)(net.PacketConn,error)
