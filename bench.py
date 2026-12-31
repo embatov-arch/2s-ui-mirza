@@ -46,9 +46,10 @@ def configs(tag):
         run('openssl','req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:prime256v1',
             '-nodes','-days','1','-subj','/CN=r1.test','-addext','subjectAltName=DNS:r1.test',
             '-keyout','lab.key','-out','lab.crt')
-        for index, proto in enumerate(['shadowsocks','hysteria2','tuic','trojan']):
+        for index, variant in enumerate(['shadowsocks','hysteria2','tuic','trojan','gecko']):
+            proto = 'hysteria2' if variant=='gecko' else variant
             port = 19194 + index
-            name = 'batch-' + proto
+            name = 'batch-' + variant
             password = secrets.token_urlsafe(24)
             out = dict(type=proto, tag=name, server=server, server_port=port, password=password)
             inc = dict(type=proto, tag=name+'-in', listen=server, listen_port=port)
@@ -60,7 +61,7 @@ def configs(tag):
                 if proto=='tuic':
                     user['uuid']=out['uuid']=str(uuid.uuid4())
                 if proto=='hysteria2':
-                    inc['obfs']=out['obfs']=dict(type='salamander',password=secrets.token_urlsafe(24))
+                    inc['obfs']=out['obfs']=dict(type='gecko' if variant=='gecko' else 'salamander',password=secrets.token_urlsafe(24))
                 inc.update(users=[user], tls=dict(enabled=True,certificate_path='lab.crt',key_path='lab.key'))
                 out['tls']=dict(enabled=True,server_name='r1.test',certificate_path='lab.crt')
             client['outbounds'].append(out)
@@ -289,7 +290,15 @@ def bench(tag):
         proto = re.search(r'R1_PROTOCOL writes=(\d+) sent=(\d+) reads=(\d+) received=(\d+)', output)
         if not proto or int(proto[2]) <= int(proto[1]) or not int(proto[4]):
             raise RuntimeError('missing real multi-datagram handoff or reply')
-        for kind in ['shadowsocks','hysteria2','tuic','trojan']:
+        rx=re.search(r'R1_QUIC_RX [^\n]+',output)
+        if not rx:raise RuntimeError('missing QUIC receive counters')
+        totals={k:int(v) for k,v in re.findall(r'(\w+)=(\d+)',rx[0])}
+        for family in ('hy2','tuic'):
+            if not 0 < totals[family+'_reads'] <= totals[family+'_frames']:
+                raise RuntimeError('missing '+family+' receive path')
+        if any(totals[k] for k in ('hy2_session_drops','tuic_session_drops','queue_drops')):
+            raise RuntimeError('unexpected QUIC queue drops: '+rx[0])
+        for kind in ['shadowsocks','hysteria2','tuic','trojan','gecko']:
             if 'batch-'+kind not in output:raise RuntimeError('missing '+kind)
         if '19203 (' in Path('policy-echo.log').read_text():raise RuntimeError('reject reached echo')
     elif tag in tunnels:
@@ -308,7 +317,7 @@ def bench(tag):
     with open('summary','a') as f:
         print(tag,shared[0],file=f)
         for line in output.splitlines():
-            if 'R1_TRANSPORT ' in line or 'R1_PROTOCOL ' in line: print(tag,line,file=f)
+            if 'R1_TRANSPORT ' in line or 'R1_PROTOCOL ' in line or 'R1_QUIC_RX ' in line: print(tag,line,file=f)
         print(tag,counts[0],m[0],file=f)
         for down in (() if profile else ('UP','DN')):
             for mode in ('TCP','UDP','GSRO'):

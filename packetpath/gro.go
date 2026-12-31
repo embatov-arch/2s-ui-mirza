@@ -69,7 +69,9 @@ func (c *oobConn) r1Split(p Packet,msg ipv4.Message,step int)(Packet,error) {
 	g.pending.Buffer=nil
 	g.pending.Data=tmp[step:msg.N:msg.N]
 	g.step=step
-	p.Data=p.Data[:step:step]
+	// The remaining segments now live in spill. A decoder such as Gecko
+	// can expand the first segment in its own packet buffer during reassembly.
+	p.Data=p.Data[:step:c.maxReceivePacketSize]
 	R1GROGroups.Add(1)
 	return p,nil
 }

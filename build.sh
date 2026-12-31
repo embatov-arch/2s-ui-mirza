@@ -24,7 +24,8 @@ git apply ../core.patch ../dns.patch ../relay.patch
 cp ../selection.go route/r1_selection.go
 python3 ../packetpath/install.py
 if [[ $mode == unit ]]; then
- go test -count=1 -timeout 30s -ldflags '-checklinkname=0' "./$pkg" ./common/r1packet -run '^TestR1' -v
+ go test -mod=mod -count=1 -timeout 30s -ldflags '-checklinkname=0' "./$pkg" ./common/r1packet \
+   github.com/sagernet/sing-quic/hysteria2 github.com/sagernet/sing-quic/tuic -run '^TestR1' -v
  cd .r1-deps/quic-go
  exec go test -mod=mod -count=1 -timeout 30s . ./internal/udp -run '^TestR1' -v
 fi

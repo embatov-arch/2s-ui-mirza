@@ -3,7 +3,7 @@ import os,selectors,socket,struct,sys
 host="10.88.0.1"
 def serve():
     sel=selectors.DefaultSelector()
-    for port in range(19201,19208):
+    for port in range(19201,19209):
         for kind in (socket.SOCK_STREAM,socket.SOCK_DGRAM):
             s=socket.socket(socket.AF_INET,kind)
             s.bind((host,port))
@@ -94,24 +94,39 @@ def check():
         assert sorted(got)==sorted(socket.inet_aton(host)+b for b in chunks)
         print("PASS UDP GSO, three distinct datagrams including short tail",flush=True)
     if sys.argv[2:]==['policy']:
-        for port,proto in enumerate(('shadowsocks','hysteria2','tuic','trojan'),19204):
-            with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:
-                s.settimeout(3)
-                s.connect((host,port))
-                # Warm the session, then send a single GSO train, including
-                # an incomplete tail. Each reply must come from the proxy.
-                warm=os.urandom(48)
-                s.send(warm)
-                assert s.recv(2048)==socket.inet_aton(host)+warm,proto
-                chunks=[os.urandom(n) for n in (900,900,900,111)]
-                s.sendmsg([b''.join(chunks)],[(socket.IPPROTO_UDP,103,struct.pack("=H",900))])
-                got=[s.recv(2048) for _ in chunks]
-                assert sorted(got)==sorted(socket.inet_aton(host)+b for b in chunks),proto
-                if proto in ('tuic','hysteria2'):
-                    large=os.urandom(1350)
-                    s.send(large)
-                    assert s.recv(2048)==socket.inet_aton(host)+large,proto
-                print('PASS R1 UDP round trip',proto,flush=True)
+        import time
+        for port,proto in enumerate(('shadowsocks','hysteria2','tuic','trojan','gecko'),19204):
+            # Two independent sessions to the same destination. Responses
+            # must arrive at the right socket even when they share QUIC.
+            with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as a, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as b:
+                sockets=(a,b)
+                source=socket.inet_aton(host)
+                for s in sockets:
+                    s.settimeout(3)
+                    s.connect((host,port))
+                    warm=os.urandom(48)
+                    s.send(warm)
+                    assert s.recv(2048)==source+warm,proto
+                latencies=[]
+                verified=0
+                for run in range(8):
+                    batches=[[os.urandom(n) for n in (900,)*8+(111,)] for _ in sockets]
+                    started=time.monotonic_ns()
+                    for s,chunks in zip(sockets,batches):
+                        s.sendmsg([b''.join(chunks)],[(socket.IPPROTO_UDP,103,struct.pack("=H",900))])
+                    for s,chunks in zip(sockets,batches):
+                        got=[s.recv(2048) for _ in chunks]
+                        assert sorted(got)==sorted(source+chunk for chunk in chunks),(proto,run)
+                        verified+=len(got)
+                    latencies.append((time.monotonic_ns()-started)/1e6)
+                if proto in ('tuic','hysteria2','gecko'):
+                    large=[os.urandom(1350) for _ in sockets]
+                    for s,payload in zip(sockets,large):
+                        s.send(payload)
+                    for s,payload in zip(sockets,large):
+                        assert s.recv(2048)==source+payload,proto
+                print('PASS R1 UDP round trip',proto,'sessions=2 verified=%d mean_18_reply_ms=%.3f' %
+                      (verified,sum(latencies)/len(latencies)),flush=True)
     dns_checks()
     for kind in (socket.SOCK_STREAM,socket.SOCK_DGRAM):
         with socket.socket(socket.AF_INET,kind) as s:

@@ -17,7 +17,8 @@ func TestR1GROOwnership(t *testing.T) {
 	copy(c.r1.spill[0][1500:],raw[1500:])
 	first,err:=c.r1Split(p,ipv4.Message{N:len(raw)},1200)
 	if err!=nil || !bytes.Equal(first.Data,raw[:1200]){t.Fatal("wrong first segment",err)}
-	clear(first.Data)
+	if cap(first.Data)<1500 { t.Fatal("decoder cannot reassemble a larger packet") }
+	clear(first.Data[:1500])
 	first.Buffer.Release()
 	for _,want:=range [][]byte{raw[1200:2400],raw[2400:]}{
 		if c.r1.step==0{t.Fatal("lost segment")}

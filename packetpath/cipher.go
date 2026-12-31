@@ -43,7 +43,10 @@ type cipherPackets struct {
 type cipherWire struct {
 	net.Conn
 	raw *net.UDPConn
-	batch *ipv4.PacketConn
+	batch interface {
+		ReadBatch([]ipv4.Message,int)(int,error)
+		WriteBatch([]ipv4.Message,int)(int,error)
+	}
 	collect bool
 	encoded []*buf.Buffer
 	noGSO,scalar bool
@@ -139,6 +142,7 @@ type cipherVector struct {
 var vectors=sync.Pool{New:func()any{return new(cipherVector)}}
 func (w *cipherWire) send(v []*buf.Buffer) error {
 	var vec *cipherVector
+	plainLeft:=0
 	for len(v)>0 {
 		if w.scalar || len(v)==1 {
 			n,err:=w.Conn.Write(v[0].Bytes())
@@ -148,6 +152,7 @@ func (w *cipherWire) send(v []*buf.Buffer) error {
 			continue
 		}
 		n:=min(64,len(v))
+		if plainLeft>0 { n=min(n,plainLeft) }
 		if vec==nil {
 			vec=vectors.Get().(*cipherVector)
 			defer func(){clear(vec.views[:]);clear(vec.msgs[:]);vectors.Put(vec)}()
@@ -158,7 +163,7 @@ func (w *cipherWire) send(v []*buf.Buffer) error {
 		ends,control:=&vec.ends,&vec.control
 		for i:=0;i<n;{
 			end:=i+1
-			if !w.noGSO { end=runEnd(v[:n],i) }
+			if !w.noGSO && plainLeft==0 { end=runEnd(v[:n],i) }
 			m:=ipv4.Message{Buffers:views[i:end:end]}
 			if end>i+1 { m.OOB=cmsg(control[len(msgs)][:],len(views[i])) }
 			ends[len(msgs)]=end
@@ -166,13 +171,22 @@ func (w *cipherWire) send(v []*buf.Buffer) error {
 			i=end
 		}
 		sent,err:=w.batch.WriteBatch(msgs,0)
+		committed:=0
 		if sent>0 {
 			for _,m:=range msgs[:sent] { if len(m.OOB)>0 {CipherGSO.Add(1)} }
-			v=v[ends[sent-1]:]
+			committed=ends[sent-1]
+			v=v[committed:]
+			plainLeft=max(0,plainLeft-committed)
 		}
 		if err!=nil {
 			if !offloadError(err) || sent>=len(msgs) {return err}
-			if len(msgs[max(0,sent)].OOB)>0 {w.noGSO=true} else {w.scalar=true}
+			i:=max(0,sent)
+			if errors.Is(err,unix.EMSGSIZE) {
+				// Only the rejected aggregate is suspect. A single oversized
+				// ciphertext can't be split without breaking its authentication.
+				if len(msgs[i].OOB)==0 {return err}
+				plainLeft=ends[i]-committed
+			} else if len(msgs[i].OOB)>0 {w.noGSO=true} else {w.scalar=true}
 			continue
 		}
 		if sent<=0 {return io.ErrNoProgress}

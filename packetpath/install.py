@@ -82,15 +82,69 @@ replace(oob,'if hdr.Level == unix.IPPROTO_IP {','''if hdr.Level==unix.IPPROTO_UD
 replace(oob,'return p, nil','if c.r1!=nil {return c.r1Split(p,msg,stride)}\n\treturn p,nil')
 replace(oob,'if c.onWrite != nil && n > 0 {',
         'if err==nil && n==len(b) && segmentSize>0 && c.segmentWriter==nil {R1GSOGroups.Add(1)}\n\tif c.onWrite != nil && n > 0 {')
-replace(q/'send_conn.go','if err != nil && udp.IsGSOError(err) {',
-        'if err != nil && gsoSize>0 && len(p)>int(gsoSize) && udp.IsGSOError(err) {')
+save(q/'r1_ready.go',(src/'ready.go').read_text())
+sender=q/'send_conn.go'
+replace(sender,'gotGSOError bool','gotGSOError atomic.Bool')
+replace(sender,'!c.gotGSOError','!c.gotGSOError.Load()')
+text=sender.read_text()
+start=text.index('err := c.writePacket(p, ai.addr, ai.oob, gsoSize, ecn)')
+end=text.index('\n\treturn err\n}',start)
+save(sender,text[:start]+'''grouped:=gsoSize>0 && len(p)>int(gsoSize)
+    if grouped && c.gotGSOError.Load() {return c.writeR1Segments(p,ai,int(gsoSize),ecn)}
+    err := c.writePacket(p, ai.addr, ai.oob, gsoSize, ecn)
+    if err!=nil && grouped && (udp.IsGSOError(err) || udp.IsSendMsgSizeErr(err)) {
+        if !udp.IsSendMsgSizeErr(err) {
+            c.gotGSOError.Store(true)
+            if c.logger.Debug() {c.logger.Debugf("GSO failed when sending to %s",ai.addr)}
+        }
+        return c.writeR1Segments(p,ai,int(gsoSize),ecn)
+    }'''+text[end:])
+# Preserve the pinned version's nonfatal error handling for every write.
+sendq=q/'send_queue.go'
+text=sendq.read_text()
+start=text.index('if err := h.conn.Write(e.buf.Data, e.gsoSize, e.ecn);')
+end=text.index('e.buf.Release()',start)
+save(sendq,text[:start]+'''if err:=h.writeR1Ready(e);err!=nil {return err}'''+
+    text[end+len('e.buf.Release()'):]+'\nfunc (h *sendQueue) writeR1One(e queueEntry) error {\n'+
+    text[start:end]+'return nil\n}\n')
 replace(udp/'conn_linux.go','return serr.Err == unix.EIO || serr.Err == unix.EINVAL',
-        '''return serr.Err == unix.EIO || serr.Err == unix.EINVAL || serr.Err==unix.EMSGSIZE ||
+        '''return serr.Err == unix.EIO || serr.Err == unix.EINVAL ||
             serr.Err==unix.EOPNOTSUPP || serr.Err==unix.ENOPROTOOPT || serr.Err==unix.EPERM || serr.Err==unix.ENOSYS''')
 replace(q/'packet_codec.go','capabilities.GSO = false','_, fixed := c.codec.(shortCodec)\n\t\tcapabilities.GSO = capabilities.GSO && fixed')
 replace(q/'packet_codec.go','err := c.codec.Encode(b, func(datagram []byte) error {',
         '''if gsoSize>0 && len(b)>int(gsoSize) {return c.writeR1Group(b,addr,packetInfoOOB,gsoSize,ecn)}
         err := c.codec.Encode(b, func(datagram []byte) error {''')
+
+save(sq/'r1stats/stats.go',(src/'receive_stats.go').read_text())
+replace(q/'datagram_queue.go','if !queued {','if !queued {\n\t\tr1QueueDrops.Add(1)')
+
+
+def receive_loop(path, client):
+    # Keep TUIC's authentication gate, heartbeat handling, per-session
+    # lookup and both protocols' reassembly. Only replace the receive loop.
+    text = path.read_text()
+    owner, ctx, handler = ('conn','c.ctx','c.handleMessage(conn, message)') if client else ('s','s.ctx','s.handleMessage(message)')
+    start = text.index('\tfor {\n\t\tmessage, err := '+owner+'.quicConn.ReceiveDatagram('+ctx+')')
+    end = text.index('\n}', start)
+    if handler not in text[start:end] or text.count('ReceiveDatagram(')!=1:
+        raise ValueError(f'Unexpected DATAGRAM loop in {path}')
+    save(path,text[:start]+f'''
+    for {{
+        messages, err := {owner}.quicConn.R1ReceiveDatagrams({ctx})
+        if err != nil {{
+            {owner}.closeWithError(E.Cause(err,"receive message"))
+            return
+        }}
+        r1Datagrams.Received(len(messages))
+        for _,message := range messages {{
+            if err := {handler}; err != nil {{
+                {owner}.closeWithError(E.Cause(err,"handle message"))
+                return
+            }}
+        }}
+        clear(messages)
+    }}'''+text[end:])
+
 
 for proto in ('tuic','hysteria2'):
     directory = sq/proto
@@ -98,6 +152,11 @@ for proto in ('tuic','hysteria2'):
     owned(directory,proto,'udpPacketConn')
     # Share the existing wire serializer with the batch path.
     packet=directory/'packet.go'
+    receive_loop(directory/'client_packet.go',True)
+    receive_loop(directory/'service_packet.go',False)
+    for name in ('message','newMessage'):
+        tail = 'default:\n' + ('\t'* (3 if name=='message' else 4)) + name+'.releaseMessage()'
+        replace(packet,tail,tail.replace('default:','default:\n r1Datagrams.SessionDrops.Add(1)'))
     replace(packet,'buffer := buf.NewSize(m.headerSize() + m.data.Len())',
         '''buffer := buf.NewSize(m.headerSize() + m.data.Len())
         m.r1PackInto(buffer)
@@ -108,6 +167,7 @@ for proto in ('tuic','hysteria2'):
     s=(src/'session.go.in').read_text()
     for key,value in {
         'PACKAGE':proto,
+        'STATS':'HY2' if hy else 'TUIC',
         'IMPORT':'"github.com/sagernet/sing-quic/hysteria2/internal/protocol"' if hy else '',
         'TARGET':'dst.String()' if hy else 'dst',
         'MAX':'protocol.MaxUDPSize' if hy else '0xffff',
@@ -121,6 +181,9 @@ for proto in ('tuic','hysteria2'):
     }.items():
         s=s.replace('@'+key+'@',value)
     save(directory/'r1_session.go',s)
+    if Path('protocol/zeptun/r1udp_test.go').exists():
+        test=(src/'session_test.go.in').read_text()
+        save(directory/'r1_session_test.go',test.replace('@PACKAGE@',proto).replace('@OFFSET@','0' if hy else '2'))
 
 save(sq/'hysteria2/r1_codec.go','''package hysteria2
 // Gecko maps short headers through Salamander. The long-header fragment
@@ -187,13 +250,15 @@ func (h *vlessDialer) r1Open(conn net.Conn, destination M.Socksaddr)(net.PacketC
 
 report=Path('protocol/zeptun/exchange.go')
 path_import(report)
-replace(report,'import (','import (\n\t"github.com/sagernet/quic-go"')
+replace(report,'import (','import (\n\t"github.com/sagernet/quic-go"\n\t"github.com/sagernet/sing-quic/r1stats"')
 replace(report,'func (x *exchange) report() {','''func (x *exchange) report() {
     gso,gro:=quic.R1Offloads()
+    fmt.Fprintln(os.Stderr,r1stats.Summary(quic.R1QueueDrops()))
     fmt.Fprintf(os.Stderr,"R1_TRANSPORT process_quic_gso=%d process_quic_gro=%d process_ss_gso=%d process_ss_gro=%d\\n",gso,gro,r1packet.CipherGSO.Load(),r1packet.CipherGRO.Load())''')
 if Path('protocol/zeptun/mobile.go').exists():
     replace(report, 'gso,gro:=quic.R1Offloads()', '''gso,gro:=quic.R1Offloads()
     if z:=active.Load();z!=nil {
+        z.logger.Info(r1stats.Summary(quic.R1QueueDrops()))
         z.logger.Info("R1 UDP relay batches sent/received: ",x.protocolWrites.Load(),"/",x.protocolReads.Load(),
             ", datagrams: ",x.protocolSent.Load(),"/",x.protocolReceived.Load(),
             ", process QUIC GSO/GRO groups: ",gso,"/",gro,

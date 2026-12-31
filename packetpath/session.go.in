@@ -1,16 +1,20 @@
 package @PACKAGE@
 
 import (
+	"context"
 	"io"
 	"math"
 	"net"
 	"os"
 
 	"github.com/sagernet/quic-go"
+	"github.com/sagernet/sing-quic/r1stats"
 	@IMPORT@
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 )
+
+var r1Datagrams=&r1stats.@STATS@
 
 // Reuse the protocol's own packer, IDs, address codec and fragment rules.
 // QUIC gets durable Go memory. The native payload is only borrowed here.
@@ -18,46 +22,56 @@ func (c *udpPacketConn) R1WriteBatch(data [][]byte, dst M.Socksaddr) error {
 	if len(data) == 0 { return nil }
 	if !dst.IsValid() || (!dst.IsIP() && len(dst.Fqdn) > 255) { return os.ErrInvalid }
 	@STREAM@
+	return c.r1WriteBatch(data,dst,min(c.udpMTU,c.quicConn.R1DatagramLimit()),c.quicConn.R1QueueDatagrams)
+}
+
+// Group complete input messages. If the path shrinks before admission,
+// only the as-yet uncommitted group is rebuilt using the smaller MTU.
+func (c *udpPacketConn) r1WriteBatch(data [][]byte, dst M.Socksaddr, limit int,
+	submit func(context.Context,[][]byte)(int,error)) error {
 	target := @TARGET@
-	limit := min(c.udpMTU, c.quicConn.R1DatagramLimit())
-	var pending [32][]byte
-	n := 0
-	flush := func() error {
-		if n == 0 { return nil }
-		err := c.quicConn.R1QueueDatagrams(c.ctx, pending[:n])
-		clear(pending[:n])
-		n = 0
-		return err
-	}
-	add := func(m *udpMessage) error {
-		b := buf.With(make([]byte, m.headerSize()+m.data.Len()))
+	header:=(&udpMessage{destination:target}).headerSize()
+	frames:=make([][]byte,0,min(32,len(data)))
+	add:=func(m *udpMessage) {
+		b:=buf.With(make([]byte,m.headerSize()+m.data.Len()))
 		m.r1PackInto(b)
-		pending[n] = b.Bytes()
-		n++
-		if n == len(pending) { return flush() }
-		return nil
+		frames=append(frames,b.Bytes())
 	}
-	for _, data := range data {
-		if c.ctx.Err() != nil { return net.ErrClosed }
-		if len(data) > @MAX@ { return &quic.DatagramTooLargeError{MaxDatagramPayloadSize:@MAX@} }
-		m := udpMessage{sessionID:c.sessionID, destination:target, fragmentTotal:1,
-			packetID:uint16(c.packetId.Add(1)%math.MaxUint16), data:buf.As(data), referenced:true}
-		room := limit-m.headerSize()
-		if room <= 0 || len(data) > room*255 { return io.ErrShortBuffer }
-		if len(data) <= room {
-			if err := add(&m); err != nil { return err }
+	for len(data)>0 {
+		room:=limit-header
+		if room<=0 {return io.ErrShortBuffer}
+		used:=0
+		for _,payload:=range data {
+			if c.ctx.Err()!=nil {return net.ErrClosed}
+			if len(payload)>@MAX@ {return &quic.DatagramTooLargeError{MaxDatagramPayloadSize:@MAX@}}
+			count:=max(1,(len(payload)+room-1)/room)
+			if count>255 {return io.ErrShortBuffer}
+			// A single large UDP message can span several QUIC queue fills.
+			if used>0 && len(frames)+count>32 {break}
+			m:=udpMessage{sessionID:c.sessionID,destination:target,fragmentTotal:1,
+				packetID:uint16(c.packetId.Add(1)%math.MaxUint16),data:buf.As(payload),referenced:true}
+			if count==1 {
+				add(&m)
+			} else {
+				parts:=fragUDPMessage(&m,limit)
+				for _,part:=range parts {add(part)}
+				releaseMessages(parts)
+			}
+			used++
+			if len(frames)>=32 {break}
+		}
+		smaller,err:=submit(c.ctx,frames)
+		if err!=nil {return err}
+		clear(frames)
+		frames=frames[:0]
+		if smaller>0 {
+			if smaller>=limit {return io.ErrShortBuffer}
+			limit=smaller
 			continue
 		}
-		parts := fragUDPMessage(&m, limit)
-		for _, part := range parts {
-			if err := add(part); err != nil {
-				releaseMessages(parts)
-				return err
-			}
-		}
-		releaseMessages(parts)
+		data=data[used:]
 	}
-	return flush()
+	return nil
 }
 
 // Block only for the first packet. Never wait for a batch to fill.

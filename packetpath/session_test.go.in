@@ -1,0 +1,67 @@
+package @PACKAGE@
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/sagernet/sing/common/buf"
+	M "github.com/sagernet/sing/common/metadata"
+)
+
+func TestR1RepackUncommittedOnly(t *testing.T) {
+	c:=udpPacketConn{ctx:context.Background(),sessionID:37}
+	dst:=M.ParseSocksaddr("192.0.2.3:443")
+	data:=make([][]byte,32)
+	for i:=range data[:31] {data[i]=[]byte{byte(i)}}
+	data[31]=bytes.Repeat([]byte{77},1350)
+	call:=0
+	var got []byte
+	err:=c.r1WriteBatch(data,dst,1197,func(_ context.Context,v [][]byte)(int,error){
+		call++
+		switch call {
+		case 1:
+			if len(v)!=31 {t.Fatal("split a message across the retry boundary",len(v))}
+		case 2:
+			if len(v)!=2 {t.Fatal("unexpected initial fragments",len(v))}
+			return 600,nil
+		case 3:
+			if len(v)!=3 {t.Fatal("did not refragment",len(v))}
+		default:
+			t.Fatal("duplicate submission")
+		}
+		for i,b:=range v {
+			if call==3 && len(b)>600 {t.Fatal("exceeds MTU")}
+			var m udpMessage
+			if err:=decodeUDPMessage(&m,b[@OFFSET@:]);err!=nil {t.Fatal(err)}
+			if m.sessionID!=37 {t.Fatal("wrong session")}
+			if call==3 && (int(m.fragmentID)!=i || m.fragmentTotal!=3) {t.Fatal("fragment metadata")}
+			got=append(got,m.data.Bytes()...)
+		}
+		return 0,nil
+	})
+	if err!=nil || call!=3 || !bytes.Equal(got,bytes.Join(data,nil)) {t.Fatal("replayed or lost data",call,err)}
+	stop:=errors.New("partially enqueued")
+	call=0
+	err=c.r1WriteBatch(data[31:],dst,1197,func(_ context.Context,v [][]byte)(int,error){
+		call++
+		return 0,stop
+	})
+	if !errors.Is(err,stop) || call!=1 {t.Fatal("retried a committed write",call,err)}
+}
+
+func TestR1FullSession(t *testing.T) {
+	c:=udpPacketConn{data:make(chan *udpMessage,1)}
+	before:=r1Datagrams.SessionDrops.Load()
+	for i:=0;i<2;i++ {
+		m:=allocMessage()
+		m.fragmentTotal=1
+		m.data=buf.As([]byte{byte(i)})
+		c.inputPacket(m)
+	}
+	if len(c.data)!=1 || r1Datagrams.SessionDrops.Load()!=before+1 {t.Fatal("missing session drop")}
+	m:=<-c.data
+	defer m.releaseMessage()
+	if !bytes.Equal(m.data.Bytes(),[]byte{0}) {t.Fatal("replaced a queued message")}
+}
