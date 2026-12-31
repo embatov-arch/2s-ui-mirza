@@ -25,12 +25,14 @@ def bench(mode,kind,direction,tmp):
             out=p.communicate(timeout=9)[0]
             m=re.search(r"RESULT (\d+) ([\d.]+) (\d+)",out)
             if p.returncode or not m: raise RuntimeError(out)
-            results.append(tuple(map(float,m.groups())))
+            counts=re.search(r"GROUPS (\d+) (\d+) (\d+) (\d+)",out)
+            results.append((*map(float,m.groups()),*map(int,counts.groups())))
         if direction=="UP":results.reverse()
-        (sent,sc,sa),(got,rc,ra)=results
+        (sent,sc,sa,gs,_,outgoing,_),(got,rc,ra,_,gr,_,incoming)=results
+        if not gs or not gr: raise RuntimeError(f"GSRO unconfirmed GSO={gs}/{outgoing} GRO={gr}/{incoming}")
         if not sent or not got:raise RuntimeError("no payload")
         loss=f"{100*(sent-got)/sent:.2f}%" if kind=="udp" else "-"
-        print(f"{mode:6} {kind:6} {direction} RX {got*8/3e9:6.3f} Gbps loss {loss:>7} CPU tx/rx {sc/3*100:.1f}/{rc/3*100:.1f}% alloc {sa/3e6:.1f}/{ra/3e6:.1f} MB/s",flush=True)
+        print(f"{mode:6} {kind:6} {direction} RX {got*8/3e9:6.3f} Gbps loss {loss:>7} CPU tx/rx {sc/3*100:.1f}/{rc/3*100:.1f}% alloc {sa/3e6:.1f}/{ra/3e6:.1f} MB/s GSO={gs}/{outgoing} GRO={gr}/{incoming}",flush=True)
     finally:
         for p in procs:
             if p.poll() is None:p.kill()
@@ -46,6 +48,7 @@ try:
         ip("-n",name,"link","set","lo","up")
         ip("-n",name,"addr","add",f"10.202.0.{i+1}/24","dev",v[i])
         ip("-n",name,"link","set",v[i],"mtu","1500","up")
+        ip("netns","exec",name,"ethtool","-K",v[i],"gro","on","gso","on","tx-udp-segmentation","on")
     with tempfile.TemporaryDirectory() as tmp:
         call("openssl","req","-x509","-newkey","ec","-pkeyopt","ec_paramgen_curve:P-256","-nodes","-days","1","-subj","/CN=lab.test","-addext","subjectAltName=DNS:lab.test","-keyout",tmp+"/key","-out",tmp+"/cert")
         retry = sys.argv[1:] == ["--retry-udp"]

@@ -33,17 +33,36 @@ jobs:
           cp transport-lab/run.py out/
           python3 -m py_compile out/run.py
           cd box
-          gofmt -w cmd/transportlab/main.go
+          mod=github.com/sagernet/quic-go
+          go mod download "$mod"
+          src=$(go list -m -f '{{.Dir}}' "$mod")
+          [[ "$src" == *65dfae751cb1 ]]
+          cp -r "$src" ../lab-quic
+          chmod -R u+w ../lab-quic
+          python3 ../transport-lab/patch.py
+          go mod edit -replace="$mod=../lab-quic"
+          gofmt -w cmd/transportlab/main.go ../lab-quic/{connection,packet_codec,packet_packer,internal/udp/conn_oob}.go
           CGO_ENABLED=0 go build -mod=readonly -tags=with_quic,with_utls -ldflags '-checklinkname=0' -o ../out/probe ./cmd/transportlab
           go version -m ../out/probe | tee ../out/versions.txt
           grep -F 65dfae751cb1 ../out/versions.txt
           grep -F 8f876198ea59 ../out/versions.txt
           cd ../out
           sha256sum probe run.py > SHA256SUMS
+      - name: Measure GSRO on two logical CPUs
+        run: |
+          set -eo pipefail
+          command -v ethtool || (sudo apt-get update -qq && sudo apt-get install -y ethtool)
+          cpus=$(python3 -c 'import os; c=sorted(os.sched_getaffinity(0)); assert len(c)>=2; print(*c[:2],sep=",")')
+          sudo taskset -c "$cpus" python3 -u out/run.py 2>&1 | tee out/results.txt
+      - if: always()
+        run: |
+          if test -f out/results.txt; then sed 's/^/    /' out/results.txt >> "$GITHUB_STEP_SUMMARY"; fi
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: r1-quic-lab
           path: |
+            out/results.txt
             out/probe
             out/run.py
             out/versions.txt

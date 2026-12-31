@@ -12,6 +12,8 @@ import (
  "syscall"
  "runtime"
  "sync/atomic"
+ "encoding/binary"
+ "golang.org/x/sys/unix"
  q "github.com/sagernet/quic-go"
  h "github.com/sagernet/sing-quic/hysteria2"
  u "github.com/sagernet/sing-quic/tuic"
@@ -49,14 +51,44 @@ func stats()(float64,uint64){
 }
 type send func([]byte)error
 type recv func([]byte)(int,error)
+var raw bool
+var gt,gr,ot,ir atomic.Uint64
+func counts()(uint64,uint64,uint64,uint64){
+ if raw{return gt.Load(),gr.Load(),ot.Load(),ir.Load()}
+ return q.LabCounts()
+}
+func rawBench(c *net.UDPConn,a *net.UDPAddr){
+ raw=true
+ fd,e:=c.SyscallConn();check(e)
+ check(fd.Control(func(f uintptr){
+  if tx{check(unix.SetsockoptInt(int(f),unix.IPPROTO_UDP,unix.UDP_SEGMENT,1100))}else{check(unix.SetsockoptInt(int(f),unix.IPPROTO_UDP,unix.UDP_GRO,1))}
+ }))
+ oob:=make([]byte,128)
+ run(func(b []byte)error{
+  n,e:=c.WriteToUDP(b,a)
+  if e==nil{ot.Add(1);if n>1100{gt.Add(1)}}
+  return e
+ },func(b []byte)(int,error){
+  n,k,flags,x,e:=c.ReadMsgUDP(b,oob)
+  if e!=nil{return 0,e}
+  if flags&(unix.MSG_TRUNC|unix.MSG_CTRUNC)!=0{panic("truncated raw UDP")}
+  if server&&tx{a=x}
+  ir.Add(1)
+  if n>1100{
+   ms,e:=unix.ParseSocketControlMessage(oob[:k]);check(e)
+   for _,m:=range ms{if m.Header.Level==unix.IPPROTO_UDP&&m.Header.Type==unix.UDP_GRO&&binary.NativeEndian.Uint32(m.Data)==1100{gr.Add(1);break}}
+  }
+  return n,nil
+ })
+}
 func run(w send,r recv){
  b:=make([]byte,65536)
  size:=1100
- if stream{size=32768}
+ if stream{size=32768};if raw&&tx{size=1100*48}
  if server {n,e:=r(b[:1]);check(e);if n!=1{panic("bad trigger")}} else {check(w([]byte{1}))}
  if time.Now().After(start){panic("late setup")}
  time.Sleep(time.Until(start))
- cpu,alloc:=stats()
+ g0,r0,o0,i0:=counts();cpu,alloc:=stats()
  end:=start.Add(3*time.Second)
  var bytes int64
  if tx{
@@ -64,12 +96,12 @@ func run(w send,r recv){
  }else{
   var total atomic.Int64
   go func(){
-   for {n,e:=r(b);if e!=nil{panic(e)};if !stream&&n!=size{panic("bad datagram")};total.Add(int64(n))}
+   for {n,e:=r(b);if e!=nil{panic(e)};if !stream&&n%size!=0{panic("bad datagram")};total.Add(int64(n))}
   }()
   time.Sleep(time.Until(end.Add(150*time.Millisecond)))
   bytes=total.Load()
  }
- c,a:=stats()
+ c,a:=stats();g,rn,o,i:=counts();fmt.Printf("GROUPS %d %d %d %d\n",g-g0,rn-r0,o-o0,i-i0)
  fmt.Printf("RESULT %d %.5f %d\n",bytes,c-cpu,a-alloc)
  time.Sleep(time.Second)
  os.Exit(0)
@@ -110,7 +142,7 @@ func main(){
  addr:=M.ParseSocksaddr(address)
  if mode=="udp"{
   if !server{pc,e=net.ListenPacket("udp4","10.202.0.1:0");check(e)}
-  packets(pc,addr.UDPAddr());return
+  rawBench(pc.(*net.UDPConn),addr.UDPAddr());return
  }
  if mode=="quic"{
   qc:=&q.Config{EnableDatagrams:true}
