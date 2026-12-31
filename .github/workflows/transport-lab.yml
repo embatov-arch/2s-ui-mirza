@@ -6,8 +6,10 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   build:
+    if: ${{ github.event_name != 'push' || !contains(github.event.head_commit.message, '[r1-udp-ab]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -82,4 +84,61 @@ jobs:
             out/run.py
             out/versions.txt
             out/SHA256SUMS
+          retention-days: 7
+
+  udp-ab:
+    name: Paired TUIC UDP CPU measurement without GSO
+    if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[r1-udp-ab]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Fetch baseline binary (33f3398)
+        uses: actions/download-artifact@v4
+        with:
+          name: r1-shared-linux
+          path: ab/before
+          run-id: 52990982005
+          github-token: ${{ github.token }}
+      - name: Fetch optimized binary (967ab3c)
+        uses: actions/download-artifact@v4
+        with:
+          name: r1-shared-linux
+          path: ab/after
+          run-id: 52999380058
+          github-token: ${{ github.token }}
+      - name: Verify and measure ready binaries
+        run: |
+          set -eo pipefail
+          for variant in before after; do
+            tar -xzf "ab/$variant/linux-amd64-v3.tar.gz" -C "ab/$variant"
+            (cd "ab/$variant/bin" && sha256sum -c SHA256SUMS && test ! -f tuic-ab.txt)
+          done
+          cmp ab/before/bin/libzeptun.so.1 ab/after/bin/libzeptun.so.1
+          cmp ab/before/bin/bench.py ab/after/bin/bench.py
+          command -v iperf3 || (sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iperf3)
+          if [[ ! -c /dev/net/tun ]]; then sudo modprobe tun; fi
+          lscpu > ab/cpu.txt
+          iperf3 --version > ab/iperf.txt
+          cpus=$(python3 -c 'import os; c=sorted(os.sched_getaffinity(0)); assert len(c)>=2; print(*c[:2],sep=",")')
+          echo "CPU affinity: $cpus" | tee ab/results.txt
+          sudo timeout -k 5s 120s taskset -c "$cpus" python3 -u transport-lab/ab_udp.py ab/before/bin ab/after/bin 2>&1 | tee -a ab/results.txt
+      - if: always()
+        run: |
+          if test -f ab/results.txt; then sed 's/^/    /' ab/results.txt >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r1-udp-paired-comparison
+          path: |
+            ab/results.txt
+            ab/cpu.txt
+            ab/iperf.txt
+            ab/*/bin/rows.jsonl
+            ab/*/bin/summary
+            ab/*/bin/*.log
+            ab/*/bin/*-UP.json
+            ab/*/bin/*-DN.json
           retention-days: 7
