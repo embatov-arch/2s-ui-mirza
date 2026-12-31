@@ -78,7 +78,10 @@ func (c *udpPacketConn) r1WriteBatch(data [][]byte, dst M.Socksaddr, limit int,
 func (c *udpPacketConn) WaitReadPackets() ([]*buf.Buffer, []M.Socksaddr, error) {
 	b, dst, err := c.WaitReadPacket()
 	if err != nil { return nil,nil,err }
-	width := min(64,max(1,c.readWaitOptions.BatchSize),1+len(c.data))
+	// Follow database64128/shadowsocks-go (service/udp_session_mmsg.go):
+	// wait for the first item, then take ready items without blocking.
+	// Use the caller's available space and the ready count on this session.
+	width := min(max(1,c.readWaitOptions.BatchSize),1+len(c.data))
 	buffers := make([]*buf.Buffer,1,width)
 	targets := make([]M.Socksaddr,1,width)
 	buffers[0],targets[0] = b,dst

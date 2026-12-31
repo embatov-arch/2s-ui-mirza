@@ -147,7 +147,7 @@ p='bench.py'
 edit(p,"profile = cpu_run or sys.argv[2:] == ['throughput']","profile = True")
 edit(p,"for down in (() if tag=='policy' else (False,True)):","for down in [reverse]:")
 edit(p,"for kind in (('UDP','GSRO') if cpu_run else ('TCP','UDP','GSRO')):","for kind in [mode_name]:")
-edit(p,"seconds=4 if cpu_run else 3,rate=500 if cpu_run else 0","seconds=3 if kind=='TCP' else 4,rate=0 if kind=='TCP' else 500")
+edit(p,"seconds=4 if cpu_run else 3,rate=0","seconds=3 if kind=='TCP' else 4,rate=0")
 edit(p,"if direct or not tcp or not udp:raise RuntimeError('handoff mismatch')","if direct or not tcp or (mode_name!='TCP' and not udp):raise RuntimeError('handoff mismatch')")
 edit(p,"for kind in ('Connection','PacketConnection'):","for kind in (['Connection'] if mode_name=='TCP' else ['Connection','PacketConnection']):")
 edit(p,"print(tag,shared[0],file=f)",r"""print(tag,shared[0],file=f)
@@ -166,7 +166,7 @@ b.write_text(s+r"""
 if __name__=='__main__':
     failed=[]
     Path('rows.jsonl').write_text('')
-    Path('summary').write_text('DIM lab only / TCP uncapped 3s / UDP and GSRO 500 Mbps 4s / single stream\n'
+    Path('summary').write_text('DIM lab only / TCP uncapped 3s / UDP and GSRO uncapped 4s / single stream\n'
         'dir 0=UP 1=DN; arms us [1 8 64 128 256]; delayed signal age histogram us <=8 16 32 64 128 256 512 1024 2048 >2048\n'
         'socket attempts include retries; TCP uses stream writes; eventfd counts notifications\n'
         'path mode dir TX RX Gbit/s retr-or-loss% CPUclient CPUproxy CPUiperf TUN cEth sEth sLo\n')

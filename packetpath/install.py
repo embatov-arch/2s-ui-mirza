@@ -129,8 +129,10 @@ def receive_loop(path, client):
     if handler not in text[start:end] or text.count('ReceiveDatagram(')!=1:
         raise ValueError(f'Unexpected DATAGRAM loop in {path}')
     save(path,text[:start]+f'''
+    var messages [][]byte
+    var err error
     for {{
-        messages, err := {owner}.quicConn.R1ReceiveDatagrams({ctx})
+        messages, err = {owner}.quicConn.R1ReceiveDatagrams({ctx},messages)
         if err != nil {{
             {owner}.closeWithError(E.Cause(err,"receive message"))
             return
@@ -142,7 +144,6 @@ def receive_loop(path, client):
                 return
             }}
         }}
-        clear(messages)
     }}'''+text[end:])
 
 
@@ -183,6 +184,7 @@ for proto in ('tuic','hysteria2'):
     save(directory/'r1_session.go',s)
     if Path('protocol/zeptun/r1udp_test.go').exists():
         test=(src/'session_test.go.in').read_text()
+        test=test.replace('@FLAGS@','' if hy else 'false,false,').replace('@ADDR@','dst.String()' if hy else 'dst')
         save(directory/'r1_session_test.go',test.replace('@PACKAGE@',proto).replace('@OFFSET@','0' if hy else '2'))
 
 save(sq/'hysteria2/r1_codec.go','''package hysteria2

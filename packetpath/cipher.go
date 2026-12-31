@@ -294,7 +294,7 @@ func (c *cipherPackets) ReadPacket(b *buf.Buffer)(M.Socksaddr,error){
 	return c.NetPacketConn.ReadPacket(b)
 }
 func (c *cipherPackets) InitializeReadWaiter(o N.ReadWaitOptions)bool{
-	c.width=min(64,max(1,o.BatchSize))
+	c.width=max(1,o.BatchSize)
 	c.options=o
 	return false
 }

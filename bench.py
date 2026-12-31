@@ -25,7 +25,8 @@ def ticks(p):
 # The two-route invocation is the workflow performance entry point.
 cpu_run = sys.argv[2:] == ['bridge','router']
 profile = cpu_run or sys.argv[2:] == ['throughput']
-tunnels = ('vless','ss','hy2')
+variants={'ss':'shadowsocks','hy2':'hysteria2','tuic':'tuic','trojan':'trojan','gecko':'gecko'}
+tunnels = ('vless',*variants)
 proxy = None
 def counters(tag, down):
     d = 'rx' if down else 'tx'
@@ -41,12 +42,14 @@ def configs(tag):
     if cpu_run:
         for cfg in (client,remote):
             cfg['experimental']={'debug':{'listen':'127.0.0.1:16060'}}
-    if tag=='policy':
+    if tag=='policy' or tag in variants:
         import secrets, uuid
         run('openssl','req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:prime256v1',
             '-nodes','-days','1','-subj','/CN=r1.test','-addext','subjectAltName=DNS:r1.test',
             '-keyout','lab.key','-out','lab.crt')
-        for index, variant in enumerate(['shadowsocks','hysteria2','tuic','trojan','gecko']):
+        # Reuse the same protocol settings as the two-session integrity check.
+        selected=variants.values() if tag=='policy' else [variants[tag]]
+        for index, variant in enumerate(selected):
             proto = 'hysteria2' if variant=='gecko' else variant
             port = 19194 + index
             name = 'batch-' + variant
@@ -66,24 +69,10 @@ def configs(tag):
                 out['tls']=dict(enabled=True,server_name='r1.test',certificate_path='lab.crt')
             client['outbounds'].append(out)
             remote['inbounds'].append(inc)
-            client['route']['rules'].insert(0,dict(port=19204+index,action='route',outbound=name))
-    if tag=='hy2':
-        import secrets
-        password=secrets.token_urlsafe(24)
-        run('openssl','req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:prime256v1',
-            '-nodes','-days','1','-subj','/CN=r1.test','-addext','subjectAltName=DNS:r1.test',
-            '-keyout','lab.key','-out','lab.crt')
-        client['outbounds'].append(dict(type='hysteria2',tag='hy',server=server,server_port=19192,
-            password=password,tls=dict(enabled=True,server_name='r1.test',certificate_path='lab.crt')))
-        remote['inbounds']=[dict(type='hysteria2',tag='hy-in',listen=server,listen_port=19192,
-            users=[dict(name='test',password=password)],tls=dict(enabled=True,certificate_path='lab.crt',key_path='lab.key'))]
-    if tag=='ss':
-        import secrets
-        auth=dict(method='aes-128-gcm',password=secrets.token_urlsafe(24))
-        client['outbounds'].append(dict(type='shadowsocks',tag='cipher',server=server,server_port=19191,**auth))
-        remote['inbounds']=[dict(type='shadowsocks',tag='ss-in',listen=server,listen_port=19191,**auth)]
-    if tag in tunnels:
-        client['route']['rules'].insert(0,dict(port=5201,action='route',outbound={'ss':'cipher','hy2':'hy','vless':'peer'}[tag]))
+            port=19204+index if tag=='policy' else 5201
+            client['route']['rules'].insert(0,dict(port=port,action='route',outbound=name))
+    if tag=='vless':
+        client['route']['rules'].insert(0,dict(port=5201,action='route',outbound='peer'))
     for cfg,path in [(client,'client-run.json'),(remote,'server-run.json')]:
         Path(path).write_text(json.dumps(cfg))
         run('./sing-box','check','-c',path)
@@ -135,7 +124,8 @@ def test(engine,peer,tag,kind,down,parallel=1,rate=0,seconds=3):
     args=['-p','5201','-P',str(parallel)]
     if down: args+=['-R']
     if kind!='TCP':
-        args+=['-u','-b',f'{rate}M' if rate else '0','-l','1350','--pacing-timer','100']
+        args+=['-u','-b',f'{rate}M' if rate else '0','-l','1350']
+        if rate:args+=['--pacing-timer','100']
         if kind=='GSRO':args+=['--gsro']
     cmd=['ip','netns','exec',C]
     if tag!='raw':cmd+=['setpriv','--reuid=65534','--regid=65534','--clear-groups']
@@ -174,6 +164,11 @@ def test(engine,peer,tag,kind,down,parallel=1,rate=0,seconds=3):
     row=dict(route=tag,mode=kind,direction=direction,streams=parallel,mbps=rate,seconds=seconds,
              rx=r['bits_per_second']/1e9,tx=tx['bits_per_second']/1e9,client_cpu=cpu[0],
              peer_cpu=cpu[1],iperf_server_cpu=cpu[1],proxy_cpu=cpu[2] if proxy else 0,interfaces_gbps=rates,elapsed=elapsed,metric=metric,tun_bytes=delta)
+    if kind!='TCP':
+        # iperf's receiver packet sequence counter can include gaps.
+        # Payload bytes give delivered datagrams for this fixed-length run.
+        row.update(sent_datagrams=tx['packets'],received_datagrams=r['bytes']//1350,
+                   receiver_bytes=r['bytes'],iperf_lost=r['lost_packets'],jitter_ms=r['jitter_ms'])
     print(name,'RX %.3f TX %.3f CPU %.1f + %.1f metric %.5f'%(row['rx'],row['tx'],*cpu[:2],metric),flush=True)
     with open('rows.jsonl','a') as f:print(json.dumps(row),file=f)
     return row
@@ -200,9 +195,10 @@ def sweep(engine,peer,tag,kind,down):
     if lo:rows.append(test(engine,peer,tag,kind,down,rate=lo,seconds=5))
     return rows
 
-def bench(tag):
+def bench(tag,case=None):
     global proxy
     proxy=None
+    label=tag if case is None else tag+'-'+case[0]+('-DN' if case[1] else '-UP')
     os.environ['R1_LAB']='native' if tag=='raw' else tag
     created=[]
     children=[]
@@ -210,7 +206,7 @@ def bench(tag):
     for sig in (signal.SIGTERM,signal.SIGHUP):
         signal.signal(sig,lambda *args:sys.exit(130))
     def spawn(ns,name,*cmd):
-        p=proc(ns,tag+'-'+name+'.log',*cmd)
+        p=proc(ns,label+'-'+name+'.log',*cmd)
         children.append((p,name))
         return p
     try:
@@ -228,7 +224,7 @@ def bench(tag):
         ip(C,'rule','add','pref','100','uidrange','65534-65534','lookup','200')
         peer=None if tag=='policy' else spawn(S,'iperf',I,'-s','-B',server,'-p','5201')
         if tag in tunnels:
-            proxy=spawn(S,'peer','./sing-box','run','-c','server-run.json')
+            proxy=spawn(S,'peer','env','R1_LAB=peer','./sing-box','run','-c','server-run.json')
         if tag=='policy' or (tag=='router' and not profile):
             spawn(S,'peer','./sing-box','run','-c','server-run.json')
             spawn(S,'echo','python3','-B','-u','probe.py','server')
@@ -244,7 +240,8 @@ def bench(tag):
             if profile:
                 for kind in (('UDP','GSRO') if cpu_run else ('TCP','UDP','GSRO')):
                     try:
-                        row=test(p,peer,tag,kind,down,seconds=4 if cpu_run else 3,rate=500 if cpu_run else 0)
+                        if case is not None and (kind,down)!=case:continue
+                        row=test(p,peer,tag,kind,down,seconds=4 if cpu_run else 3,rate=0)
                         rows.append(row)
                         record(row)
                     except (sp.TimeoutExpired,RuntimeError,ValueError,KeyError) as err:
@@ -274,10 +271,32 @@ def bench(tag):
         for child,name in reversed(children):
             status=stop(child)
             if name=='engine':
-                print(name,status,Path(tag+'-'+name+'.log').read_text(errors='replace')[-1600:])
+                print(name,status,Path(label+'-'+name+'.log').read_text(errors='replace')[-1600:])
             if name=='engine':rc=status
         for ns in reversed(created):sp.run(['ip','netns','del',ns],check=False)
-    output=Path(tag+'-engine.log').read_text(errors='replace')
+    output=Path(label+'-engine.log').read_text(errors='replace')
+    if case is not None:
+        peer_output=Path(label+'-peer.log').read_text(errors='replace')
+        if tag in ('hy2','tuic','gecko'):
+            family='tuic' if tag=='tuic' else 'hy2'
+            with open('summary','a') as f:
+                # UP is received by the server, DN by the R1 client.
+                for side,log in [('client',output),('server',peer_output)]:
+                    peak=re.search(r'R1_QUIC_RX [^\n]+',log)
+                    socket=re.search(r'R1_TRANSPORT [^\n]+',log)
+                    if socket and side=='server':print(label,side,socket[0],file=f)
+                    if not peak:
+                        failed.append((label,side,'no receive counters'))
+                        print(label,side,'missing receive counters',file=f)
+                        continue
+                    totals={k:int(v) for k,v in re.findall(r'(\w+)=(\d+)',peak[0])}
+                    reads=totals[family+'_reads']
+                    frames=totals[family+'_frames']
+                    if side==('client' if case[1] else 'server') and not frames:
+                        failed.append((label,side,'no DATAGRAM frames'))
+                    print(label,side,'frames',frames,'reads',reads,'mean',round(frames/reads,3) if reads else '-',
+                          'peak',totals[family+'_peak'],'batches_gt16',totals[family+'_over16'],
+                          'queue_drops',totals['queue_drops'],'session_drops',totals[family+'_session_drops'],file=f)
     m=re.search(r'BRIDGE tcp=(\d+) udp=(\d+) errors=(\d+) pending=(\d+)',output)
     counts=re.search(r'ROUTER direct=(\d+) routed_tcp=(\d+) routed_udp=(\d+)',output)
     if rc or not m or int(m[3]) or int(m[4]) or not counts:
@@ -303,7 +322,7 @@ def bench(tag):
         if '19203 (' in Path('policy-echo.log').read_text():raise RuntimeError('reject reached echo')
     elif tag in tunnels:
         if direct or not tcp or not udp:raise RuntimeError('proxy handoff mismatch')
-        expected={'ss':'shadowsocks[cipher]','hy2':'hysteria2[hy]','vless':'vless[peer]'}[tag]
+        expected='vless[peer]' if tag=='vless' else 'batch-'+variants[tag]
         if expected not in re.sub(r'\x1b\[[0-9;]*m','',output):raise RuntimeError('missing outbound '+expected)
     elif tag=='fast':
         if not direct or tcp or udp:raise RuntimeError('fast path mismatch')
@@ -317,8 +336,8 @@ def bench(tag):
     with open('summary','a') as f:
         print(tag,shared[0],file=f)
         for line in output.splitlines():
-            if 'R1_TRANSPORT ' in line or 'R1_PROTOCOL ' in line or 'R1_QUIC_RX ' in line: print(tag,line,file=f)
-        print(tag,counts[0],m[0],file=f)
+            if 'R1_TRANSPORT ' in line or 'R1_PROTOCOL ' in line or 'R1_QUIC_RX ' in line: print(label,line,file=f)
+        print(label,counts[0],m[0],file=f)
         for down in (() if profile else ('UP','DN')):
             for mode in ('TCP','UDP','GSRO'):
                 group=[r for r in rows if r['direction']==down and r['mode']==mode]
@@ -368,23 +387,30 @@ if __name__=='__main__':
             'Gbit/s, metric=TCP retransmits or UDP loss %, CPU %=one core per 100, interfaces in client-to-server order (reverse for DN)\\n'
             'path    mode    TX      RX      metric   CPUc   CPUs  iperfS     TUN    cEth    sEth     sLo\\n')
     if cpu_run:
-        paths=['bridge','router','ss','hy2']
-        Path('summary').write_text('Linux UDP 500 Mbit/s, 4s per direction, 3s CPU samples. GSRO on iperf endpoints only.\\n')
+        paths=['bridge','router',*variants]
+        Path('summary').write_text('Linux netns / iperf3 -u -b 0 / 1350 bytes / 4 s per case / 1 stream / both directions\n'
+            'GSRO is an iperf endpoint option. Socket group counters are separate. RX is delivered payload under overload.\n'
+            'path mode dir TX_Gbps RX_Gbps loss_pct clientCPU proxyCPU iperfCPU TUN clientEth serverEth serverLo\n')
     failed=[]
     for tag in (paths if profile else sys.argv[2:] or paths[:5]):
         if tag not in paths+['policy']: sys.exit('invalid mode')
-        try:bench(tag)
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            failed.append(tag)
-            with open('summary','a') as f:print(tag,'FAILED',str(e)[:160],file=f)
+        # One process pair per protocol/mode/direction keeps queue and
+        # socket counts attributable to exactly one uncapped iperf run.
+        cases=[(kind,down) for down in (False,True) for kind in ('UDP','GSRO')] if cpu_run and tag in variants else [None]
+        for case in cases:
+            try:bench(tag,case)
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                failed.append((tag,case))
+                with open('summary','a') as f:print(tag,case,'FAILED',str(e)[:160],file=f)
     if cpu_run:
         with open('summary','a') as out:
-            print('path mode dir TX/RX Gbit/s loss% clientCPU% proxyCPU% clientCPU-sec/Gbit',file=out)
+            print('path mode dir sent received iperf_lost loss_pct TX_Gbps RX_Gbps clientCPU proxyCPU clientCPU_sec_per_Gbit',file=out)
             for line in Path('rows.jsonl').read_text().splitlines():
                 r=json.loads(line)
-                print(r['route'],r['mode'],r['direction'],*(round(r[k],3) for k in ('tx','rx','metric','client_cpu','proxy_cpu')),
+                print(r['route'],r['mode'],r['direction'],r['sent_datagrams'],r['received_datagrams'],r['iperf_lost'],
+                      *(round(r[k],4) for k in ('metric','tx','rx','client_cpu','proxy_cpu')),
                       round(r['client_cpu']/100/r['rx'],3) if r['rx'] else '-',file=out)
         analyze_profiles()
     elif profile:compare()

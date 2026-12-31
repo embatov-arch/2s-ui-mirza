@@ -71,8 +71,23 @@ s=s[:idx]+'''		if os.Getenv("R1_LAB") == "router" && metadata.Destination.Port =
 		}
 '''+s[idx:]
 p.write_text(s)
+# The benchmark peer has no R1 inbound. Emit its own receive and socket
+# counters on shutdown, separately from the client-side R1 report.
+p=Path("box.go")
+s=p.read_text()
+entry="func (s *Box) Close() error {"
+assert s.count(entry)==1
+s=s.replace('import (','import (\n\t"os"\n\t"fmt"\n\t"github.com/sagernet/quic-go"\n\t"github.com/sagernet/sing-quic/r1stats"',1)
+p.write_text(s.replace(entry,entry+'''
+    if os.Getenv("R1_LAB")=="peer" {
+        defer func(){
+            gso,gro:=quic.R1Offloads()
+            fmt.Fprintln(os.Stderr,r1stats.Summary(quic.R1QueueDrops()))
+            fmt.Fprintf(os.Stderr,"R1_TRANSPORT process_quic_gso=%d process_quic_gro=%d\\n",gso,gro)
+        }()
+    }'''))
 PY
-gofmt -w route/route.go
+gofmt -w route/route.go box.go
 go list -deps -f '{{.ImportPath}} {{join .Imports " "}}' ./cmd/sing-box > ../release/imports.txt
 cut -d' ' -f1 ../release/imports.txt > ../release/go-deps.txt
 grep -Fx github.com/sagernet/sing-box/protocol/zeptun ../release/go-deps.txt

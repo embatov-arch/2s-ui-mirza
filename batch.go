@@ -339,7 +339,9 @@ func (p *packets) upload(remote net.PacketConn, batch *batchSocket) error {
 	}
 }
 
-const readWidth = 16
+// The return ring already defines the available descriptor space. This
+// is a capacity, never a request to wait for the ring to fill.
+const readWidth = len(queue{}.slots)
 
 type batchReader struct {
 	batchIO

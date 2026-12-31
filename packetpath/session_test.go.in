@@ -8,6 +8,7 @@ import (
 
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 )
 
 func TestR1RepackUncommittedOnly(t *testing.T) {
@@ -64,4 +65,26 @@ func TestR1FullSession(t *testing.T) {
 	m:=<-c.data
 	defer m.releaseMessage()
 	if !bytes.Equal(m.data.Bytes(),[]byte{0}) {t.Fatal("replaced a queued message")}
+}
+
+func TestR1DrainSession(t *testing.T) {
+	c:=newUDPPacketConn(context.Background(),nil,@FLAGS@func(){})
+	defer c.cancel(nil)
+	dst:=M.ParseSocksaddr("192.0.2.3:443")
+	for i:=0;i<cap(c.data);i++ {
+		m:=allocMessage()
+		m.destination=@ADDR@
+		m.fragmentTotal=1
+		m.data=buf.As([]byte{byte(i)})
+		c.inputPacket(m)
+	}
+	c.InitializeReadWaiter(N.ReadWaitOptions{BatchSize:cap(c.data)})
+	buffers,addresses,err:=c.WaitReadPackets()
+	defer buf.ReleaseMulti(buffers)
+	if err!=nil || len(buffers)!=cap(c.data) || len(addresses)!=len(buffers) || len(c.data)!=0 {
+		t.Fatal("partial session drain",len(buffers),err)
+	}
+	for i,b:=range buffers {
+		if !bytes.Equal(b.Bytes(),[]byte{byte(i)}) || addresses[i].Unwrap()!=dst.Unwrap() {t.Fatal("bad delivery",i)}
+	}
 }

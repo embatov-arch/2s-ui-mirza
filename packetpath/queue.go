@@ -65,29 +65,32 @@ func (h *datagramQueue) addR1(ctx context.Context, data [][]byte, currentLimit f
 	return 0,nil
 }
 
-// Hysteria2 and TUIC each have one DATAGRAM reader per QUIC connection.
-// Take a capped prefix of the already-owned queue. Later appends can never
-// overwrite it, and each decoded payload can live past the next receive.
-func (c *Conn) R1ReceiveDatagrams(ctx context.Context) ([][]byte,error) {
+// As in Linux UDP __skb_recv_udp (net/ipv4/udp.c), move the whole
+// ready queue to the sole reader. No payload copy, timer or fill target.
+// Recycle the descriptor slice after processing, as in NATS ipQueue
+// (nats-io/nats-server, server/ipqueue.go, pop/recycle). With one reader
+// the previous vector is available directly without a shared pool.
+func (c *Conn) R1ReceiveDatagrams(ctx context.Context, reuse [][]byte) ([][]byte,error) {
 	if !c.config.EnableDatagrams {return nil,errors.New("datagram support disabled")}
-	return c.datagramQueue.receiveR1(ctx)
+	return c.datagramQueue.receiveR1(ctx,reuse)
 }
 
-func (h *datagramQueue) receiveR1(ctx context.Context) ([][]byte,error) {
+func (h *datagramQueue) receiveR1(ctx context.Context, reuse [][]byte) ([][]byte,error) {
+	clear(reuse)
 	for {
 		if err:=context.Cause(ctx);err!=nil {return nil,err}
 		h.rcvMx.Lock()
-		if n:=min(16,len(h.rcvQueue));n>0 {
-			batch:=h.rcvQueue[:n:n]
-			h.rcvQueue=h.rcvQueue[n:]
+		if len(h.rcvQueue)>0 {
+			ready:=h.rcvQueue
+			h.rcvQueue=reuse[:0]
 			h.rcvMx.Unlock()
-			return batch,nil
+			return ready,nil
 		}
 		h.rcvMx.Unlock()
 		select {
 		case <-h.rcvd:
 		case <-h.closed: return nil,h.closeErr
-		case <-ctx.Done():return nil,context.Cause(ctx)
+		case <-ctx.Done(): return nil,context.Cause(ctx)
 		}
 	}
 }

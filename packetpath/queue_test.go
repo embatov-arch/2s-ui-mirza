@@ -48,20 +48,32 @@ func TestR1AdmissionBeforeCommit(t *testing.T) {
 
 func TestR1ReceiveReady(t *testing.T) {
 	q:=newDatagramQueue(func(){},nil,nil)
-	v:=make([][]byte,19)
+	v:=make([][]byte,maxDatagramRcvQueueLen)
 	for i:=range v {v[i]=[]byte{byte(i)}}
 	q.rcvQueue=v
 	ctx,cancel:=context.WithCancel(context.Background())
 	cancel()
-	if _,err:=q.receiveR1(ctx);!errors.Is(err,context.Canceled){t.Fatal(err)}
-	first,err:=q.receiveR1(context.Background())
-	if err!=nil || len(first)!=16 || cap(first)!=16 || &first[0][0]!=&v[0][0] {t.Fatal("bad batch",err)}
-	first=append(first,[]byte{99})
-	last,err:=q.receiveR1(context.Background())
-	if err!=nil || len(last)!=3 || last[0][0]!=16 || last[2][0]!=18 || first[0][0]!=0 {t.Fatal("reordered tail",err)}
+	if _,err:=q.receiveR1(ctx,nil);!errors.Is(err,context.Canceled){t.Fatal(err)}
+	first,err:=q.receiveR1(context.Background(),nil)
+	if err!=nil || len(first)!=len(v) || len(q.rcvQueue)!=0 {t.Fatal("did not take the entire queue",len(first),err)}
+	for i,frame:=range first {
+		if &frame[0]!=&v[i][0] || frame[0]!=byte(i){t.Fatal("copied or reordered",i)}
+	}
+	// The producer can append immediately without touching the old vector.
+	tail:=first[len(first)-1]
+	q.rcvQueue=append(q.rcvQueue,[]byte{99})
+	if first[0][0]!=0 {t.Fatal("active batch overwritten")}
+	storage:=&first[0]
+	second,err:=q.receiveR1(context.Background(),first)
+	if err!=nil || len(second)!=1 || second[0][0]!=99 || tail[0]!=byte(len(v)-1) {t.Fatal("damaged payload",err)}
+	if cap(q.rcvQueue)==0 || &q.rcvQueue[:1][0]!=storage || q.rcvQueue[:1][0]!=nil {t.Fatal("descriptor storage not recycled")}
+	q.rcvQueue=append(q.rcvQueue,[]byte{42})
+	if second[0][0]!=99 {t.Fatal("producer aliased reader")}
+	third,err:=q.receiveR1(context.Background(),second)
+	if err!=nil || len(third)!=1 || third[0][0]!=42 {t.Fatal("lost next delivery",err)}
 	stop:=errors.New("closed")
 	q.CloseWithError(stop)
-	if _,err:=q.receiveR1(context.Background());!errors.Is(err,stop){t.Fatal(err)}
+	if _,err:=q.receiveR1(context.Background(),third);!errors.Is(err,stop){t.Fatal(err)}
 }
 
 type r1Recorder struct {
