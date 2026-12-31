@@ -1,0 +1,86 @@
+//go:build with_ngtcp2 && cgo
+
+package transport
+
+/*
+#include "engine.h"
+*/
+import "C"
+
+import (
+    "bytes"
+    "context"
+    "errors"
+    "runtime"
+    "unsafe"
+)
+
+// DatagramBatch borrows payloads until Reset. Only headers and the scatter
+// vector live in the reusable Go storage. Never copy a nonempty batch.
+type DatagramBatch struct {
+    parts []C.mq_part
+    heads []byte
+    pins runtime.Pinner
+}
+
+func (v *DatagramBatch) Add(headerBytes int, body []byte) []byte {
+    part := C.mq_part{head:C.size_t(headerBytes), body:C.size_t(len(body))}
+    if len(body) != 0 {
+        v.pins.Pin(&body[0])
+        part.base = ptr(body)
+    }
+    v.parts = append(v.parts,part)
+    begin := len(v.heads)
+    v.heads = append(v.heads,make([]byte,headerBytes)...)
+    return v.heads[begin:len(v.heads):len(v.heads)]
+}
+
+func (v *DatagramBatch) Reset() {
+    clear(v.parts)
+    v.parts = v.parts[:0]
+    v.heads = v.heads[:0]
+    v.pins.Unpin()
+}
+
+func (c *EventConn) SendDatagrams(ctx context.Context, v *DatagramBatch) error {
+    c.mu.Lock()
+    defer c.mu.Unlock()
+    parts, heads := v.parts,v.heads
+    for len(parts)>0 {
+        if err:=c.stateLocked(ctx); err!=nil { return err }
+        n:=int(C.mq_sendv(c.raw.engine,&parts[0],C.size_t(len(parts)),ptr(heads),C.size_t(len(heads))))
+        if n<0 { return errors.New("mirzaquic: invalid vector or reduced path DATAGRAM capacity") }
+        if n==0 {
+            if err:=c.waitLocked(ctx); err!=nil {return err}
+            continue
+        }
+        c.signalLocked()
+        if n==len(parts) {return c.err}
+        for _,p:=range parts[:n] { heads=heads[int(p.head):] }
+        parts=parts[n:]
+    }
+    return nil
+}
+
+// Transfer each received frame into independently owned Go memory once.
+// No native reference escapes the lock or survives a concurrent Close.
+// Parsing and demultiplexing happen after releasing the engine lock.
+func (c *EventConn) ReceiveDatagrams(ctx context.Context, dst [][]byte) ([][]byte,error) {
+    c.mu.Lock()
+    defer c.mu.Unlock()
+    for {
+        if err:=c.stateLocked(ctx); err!=nil {return nil,err}
+        first:=C.mq_take_rx(c.raw.engine)
+        if first==nil {
+            if err:=c.waitLocked(ctx); err!=nil {return nil,err}
+            continue
+        }
+        dst = dst[:0]
+        for d:=first; d!=nil; d=d.next {
+            dst=append(dst,bytes.Clone(unsafe.Slice((*byte)(unsafe.Pointer(&d.data[0])),int(d.len))))
+        }
+        C.mq_return_rx(c.raw.engine,first)
+        c.cond.Broadcast()
+        return dst,nil
+    }
+}

@@ -1,0 +1,147 @@
+//go:build with_ngtcp2 && cgo
+
+package tuic
+
+import (
+    "bytes"
+    "encoding/binary"
+    "errors"
+    "net"
+    "os"
+
+    T "github.com/sagernet/sing-quic/tuic"
+    "github.com/sagernet/sing/common/buf"
+    M "github.com/sagernet/sing/common/metadata"
+    N "github.com/sagernet/sing/common/network"
+    mq "mirzaquic/ngtcp2/transport"
+)
+
+type r1MirzaIO struct {
+    vector mq.DatagramBatch // protected by wmu
+    options N.ReadWaitOptions // protected by mu
+}
+
+func (p *mirzaPacketConn) WriteTo(data []byte, addr net.Addr) (int,error) {
+    if err:=p.R1WriteBatch([][]byte{data},M.SocksaddrFromNet(addr)); err!=nil { return 0,err }
+    return len(data),nil
+}
+
+// Keep one TUIC sequence number per original UDP datagram. The first
+// fragment carries the destination. Subsequent fragments use AddressNone.
+func (p *mirzaPacketConn) encodeR1(payloads [][]byte, dst M.Socksaddr, capacity int) error {
+    if !dst.IsValid() {return errors.New("invalid UDP address")}
+    var first,empty bytes.Buffer
+    if err:=T.AddressSerializer.WriteAddrPort(&first,dst); err!=nil {return err}
+    if err:=T.AddressSerializer.WriteAddrPort(&empty,M.Socksaddr{}); err!=nil {return err}
+    chunk:=capacity-10-max(first.Len(),empty.Len())
+    if chunk<=0 {return errors.New("QUIC peer/path has no DATAGRAM capacity")}
+    seq:=p.seq
+    for _,data:=range payloads {
+        if len(data)>65535 {return errors.New("TUIC UDP payload exceeds protocol limit")}
+        total:=max(1,(len(data)+chunk-1)/chunk)
+        if total>255 {return errors.New("TUIC fragment count exceeds wire limit")}
+        seq++
+        addr:=first.Bytes()
+        for i:=0; i<total; i++ {
+            n:=min(chunk,len(data))
+            h:=p.vector.Add(10+len(addr),data[:n:n])
+            h[0],h[1]=5,2
+            binary.BigEndian.PutUint16(h[2:4],p.id)
+            binary.BigEndian.PutUint16(h[4:6],seq)
+            h[6],h[7]=byte(total),byte(i)
+            binary.BigEndian.PutUint16(h[8:10],uint16(n))
+            copy(h[10:],addr)
+            addr=empty.Bytes()
+            data=data[n:]
+        }
+    }
+    p.seq=seq
+    return nil
+}
+
+// One deadline, one path-size lookup, no fill timer. The caller retains
+// ownership until SendDatagrams has copied the accepted prefix to native slabs.
+func (p *mirzaPacketConn) R1WriteBatch(payloads [][]byte, dst M.Socksaddr) error {
+    if len(payloads)==0 {return nil}
+    p.wmu.Lock()
+    defer p.wmu.Unlock()
+    ctx,done:=p.wd.begin(p.ctx)
+    defer done()
+    if err:=ctx.Err(); err!=nil {return mirzaOperationError(ctx,err)}
+    defer p.vector.Reset()
+    if err:=p.encodeR1(payloads,dst,p.s.conn.MaxDatagramSize()); err!=nil {return err}
+    return mirzaOperationError(ctx,p.s.conn.SendDatagrams(ctx,&p.vector))
+}
+
+func (p *mirzaPacketConn) WritePacketBatch(buffers []*buf.Buffer, targets []M.Socksaddr) error {
+    defer buf.ReleaseMulti(buffers)
+    if len(buffers)!=len(targets) {return os.ErrInvalid}
+    views:=make([][]byte,len(buffers))
+    for i:=0; i<len(buffers); {
+        j:=i
+        for j<len(buffers) && targets[j]==targets[i] {
+            views[j]=buffers[j].Bytes()
+            j++
+        }
+        if err:=p.R1WriteBatch(views[i:j],targets[i]); err!=nil {return err}
+        i=j
+    }
+    return nil
+}
+
+func (p *mirzaPacketConn) InitializeReadWaiter(o N.ReadWaitOptions) bool {
+    p.mu.Lock()
+    p.options=o
+    p.mu.Unlock()
+    return false
+}
+
+func (p *mirzaPacketConn) WaitReadPackets() ([]*buf.Buffer,[]M.Socksaddr,error) {
+    ctx,done:=p.rd.begin(p.ctx)
+    defer done()
+    for {
+        if err:=ctx.Err(); err!=nil {return nil,nil,mirzaOperationError(ctx,err)}
+        p.mu.Lock()
+        if p.closed {p.mu.Unlock(); return nil,nil,net.ErrClosed}
+        head:=p.first
+        if head==nil {
+            p.mu.Unlock()
+            select {
+            case <-ctx.Done(): return nil,nil,mirzaOperationError(ctx,ctx.Err())
+            case <-p.ready:
+            }
+            continue
+        }
+        o:=p.options
+        end,n:=head,1
+        for end.next!=nil && (o.BatchSize<=0 || n<o.BatchSize) {
+            end=end.next
+            n++
+        }
+        p.first,end.next=end.next,nil
+        if p.first==nil {p.last=nil} else {p.notify()}
+        p.mu.Unlock()
+
+        out:=make([]*buf.Buffer,0,n)
+        from:=make([]M.Socksaddr,0,n)
+        var charge int64
+        for m:=head; m!=nil; m=m.next {
+            var b *buf.Buffer
+            if len(m.parts)==1 {
+                b=o.Copy(buf.As(m.parts[0]))
+            } else {
+                b=o.NewBufferSize(m.size)
+                for _,part:=range m.parts {copy(b.Extend(len(part)),part)}
+                o.PostReturn(b)
+            }
+            out=append(out,b)
+            from=append(from,m.addr.Unwrap())
+            charge+=m.charge
+        }
+        p.s.freeUDP(charge)
+        return out,from,nil
+    }
+}
+
+var _ N.PacketBatchReadWaiter = (*mirzaPacketConn)(nil)
+var _ N.PacketBatchWriter = (*mirzaPacketConn)(nil)

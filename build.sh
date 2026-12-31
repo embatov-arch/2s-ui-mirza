@@ -30,6 +30,12 @@ if [[ $mode == unit ]]; then
  exec go test -mod=mod -count=1 -timeout 30s . ./internal/udp -run '^TestR1' -v
 fi
 mkdir -p ../release
+source ../ci/tuic-ab.sh
+if tuic_ab_enabled; then
+  tuic_ab_install
+else
+  rm -f ../release/tuic-ab.txt
+fi
  python3 - <<'PY'
 from pathlib import Path
 p=Path("route/route.go")

@@ -26,6 +26,9 @@ def ticks(p):
 cpu_run = sys.argv[2:] == ['bridge','router']
 profile = cpu_run or sys.argv[2:] == ['throughput']
 variants={'ss':'shadowsocks','hy2':'hysteria2','tuic':'tuic','trojan':'trojan','gecko':'gecko'}
+tuic_ab = Path('tuic-ab.txt').is_file()
+if tuic_ab and cpu_run:
+    variants['ngtcp2']='tuic'
 tunnels = ('vless',*variants)
 proxy = None
 def counters(tag, down):
@@ -67,6 +70,10 @@ def configs(tag):
                     inc['obfs']=out['obfs']=dict(type='gecko' if variant=='gecko' else 'salamander',password=secrets.token_urlsafe(24))
                 inc.update(users=[user], tls=dict(enabled=True,certificate_path='lab.crt',key_path='lab.key'))
                 out['tls']=dict(enabled=True,server_name='r1.test',certificate_path='lab.crt')
+            if tuic_ab and proto=='tuic':
+                inc['tls']['alpn']=out['tls']['alpn']=['h3']
+                inc['congestion_control']=out['congestion_control']='bbr'
+                out['udp_relay_mode']='native'
             client['outbounds'].append(out)
             remote['inbounds'].append(inc)
             port=19204+index if tag=='policy' else 5201
@@ -195,11 +202,41 @@ def sweep(engine,peer,tag,kind,down):
     if lo:rows.append(test(engine,peer,tag,kind,down,rate=lo,seconds=5))
     return rows
 
+def report_native(label,log,case):
+    # A client may redial. Sum all sessions and retain maxima for peak widths.
+    stats={}
+    for key,value in re.findall(r'^([A-Z][A-Z_0-9]+)=(\d+)$',log,re.M):
+        n=int(value)
+        stats[key]=max(stats.get(key,0),n) if key.endswith('_PEAK') else stats.get(key,0)+n
+    if 'MIRZAQUIC_NATIVE_SESSION=OK' not in log or not stats.get('IO_AGGREGATE'):
+        raise RuntimeError('missing ngtcp2 session or native aggregation')
+    with open('summary','a') as f:
+        for key in ('VTX','VRX'):
+            n=stats.get(key+'_FRAMES',0)
+            batches=stats.get(key+'_BATCHES',0)
+            print(label,'client',key,'frames',n,'batches',batches,
+                  'mean',round(n/batches,3) if batches else '-','peak',stats.get(key+'_PEAK'),
+                  'attempts',stats.get(key+'_CALLS'),file=f)
+        print(label,'native',*(f'{k}={v}' for k,v in sorted(stats.items()) if not k.startswith(('VTX_','VRX_'))),
+              'VTX_PARTIAL='+str(stats.get('VTX_PARTIAL')),file=f)
+    if not stats.get('TX_PACKETS') or not stats.get('RX_PACKETS'):
+        raise RuntimeError('missing native socket counters')
+    for key in (('VTX','VRX') if case is None else (('VRX',) if case[1] else ('VTX',))):
+        if not stats.get(key+'_FRAMES'):
+            raise RuntimeError('missing native '+key+' frames')
+    if case is None:
+        if stats['VTX_PEAK']<=1:raise RuntimeError('no multi-frame admission')
+        if stats.get('NATIVE_RX_DROPS') or stats.get('MIRZAQUIC_UDP_DEMUX_DROPS'):
+            raise RuntimeError('dropped echo datagrams')
+
 def bench(tag,case=None):
     global proxy
     proxy=None
     label=tag if case is None else tag+'-'+case[0]+('-DN' if case[1] else '-UP')
-    os.environ['R1_LAB']='native' if tag=='raw' else tag
+    native_client=tuic_ab and tag in ('ngtcp2','policy')
+    os.environ['R1_LAB']='ngtcp2' if native_client else ('native' if tag=='raw' else tag)
+    if native_client:
+        os.environ.update(MQ_IO='batch',MQ_IO_REPORT='1')
     created=[]
     children=[]
     rows=[]
@@ -275,13 +312,28 @@ def bench(tag,case=None):
             if name=='engine':rc=status
         for ns in reversed(created):sp.run(['ip','netns','del',ns],check=False)
     output=Path(label+'-engine.log').read_text(errors='replace')
+    if native_client:
+        report_native(label,output,case)
+    elif tuic_ab and 'MIRZAQUIC_NATIVE_SESSION=OK' in output:
+        raise RuntimeError('unexpected native session in control group')
     if case is not None:
         peer_output=Path(label+'-peer.log').read_text(errors='replace')
-        if tag in ('hy2','tuic','gecko'):
-            family='tuic' if tag=='tuic' else 'hy2'
+        if tuic_ab:
+            handoff=re.search(r'R1_PROTOCOL writes=(\d+) sent=(\d+) reads=(\d+) received=(\d+)',output)
+            if not handoff:raise RuntimeError('missing R1 handoff counters')
+            writes,sent,reads,received=map(int,handoff.groups())
+            ops,packets=(reads,received) if case[1] else (writes,sent)
+            if not ops or packets<=ops:
+                failed.append((label,'no multi-datagram R1 handoff'))
+            with open('summary','a') as f:
+                print(label,'R1 datagrams',packets,'R1 batches',ops,
+                      'datagrams per batch',round(packets/ops,3) if ops else '-',file=f)
+        if tag in ('hy2','tuic','ngtcp2','gecko'):
+            family='tuic' if tag in ('tuic','ngtcp2') else 'hy2'
             with open('summary','a') as f:
                 # UP is received by the server, DN by the R1 client.
                 for side,log in [('client',output),('server',peer_output)]:
+                    if native_client and side=='client':continue
                     peak=re.search(r'R1_QUIC_RX [^\n]+',log)
                     socket=re.search(r'R1_TRANSPORT [^\n]+',log)
                     if socket and side=='server':print(label,side,socket[0],file=f)
@@ -312,7 +364,7 @@ def bench(tag,case=None):
         rx=re.search(r'R1_QUIC_RX [^\n]+',output)
         if not rx:raise RuntimeError('missing QUIC receive counters')
         totals={k:int(v) for k,v in re.findall(r'(\w+)=(\d+)',rx[0])}
-        for family in ('hy2','tuic'):
+        for family in (('hy2',) if native_client else ('hy2','tuic')):
             if not 0 < totals[family+'_reads'] <= totals[family+'_frames']:
                 raise RuntimeError('missing '+family+' receive path')
         if any(totals[k] for k in ('hy2_session_drops','tuic_session_drops','queue_drops')):
@@ -387,10 +439,14 @@ if __name__=='__main__':
             'Gbit/s, metric=TCP retransmits or UDP loss %, CPU %=one core per 100, interfaces in client-to-server order (reverse for DN)\\n'
             'path    mode    TX      RX      metric   CPUc   CPUs  iperfS     TUN    cEth    sEth     sLo\\n')
     if cpu_run:
-        paths=['bridge','router',*variants]
+        paths=['tuic','ngtcp2'] if tuic_ab else ['bridge','router',*variants]
         Path('summary').write_text('Linux netns / iperf3 -u -b 0 / 1350 bytes / 4 s per case / 1 stream / both directions\n'
             'GSRO is an iperf endpoint option. Socket group counters are separate. RX is delivered payload under overload.\n'
             'path mode dir TX_Gbps RX_Gbps loss_pct clientCPU proxyCPU iperfCPU TUN clientEth serverEth serverLo\n')
+    if tuic_ab and cpu_run:
+        with open('summary','a') as out:
+            print('TUIC v5 / BBR / h3 / native DATAGRAM / server quic-go for both clients',file=out)
+            print('tuic=R1 quic-go client, ngtcp2=MirzaQUIC client',Path('tuic-ab.txt').read_text().strip(),file=out)
     failed=[]
     for tag in (paths if profile else sys.argv[2:] or paths[:5]):
         if tag not in paths+['policy']: sys.exit('invalid mode')
@@ -412,6 +468,19 @@ if __name__=='__main__':
                 print(r['route'],r['mode'],r['direction'],r['sent_datagrams'],r['received_datagrams'],r['iperf_lost'],
                       *(round(r[k],4) for k in ('metric','tx','rx','client_cpu','proxy_cpu')),
                       round(r['client_cpu']/100/r['rx'],3) if r['rx'] else '-',file=out)
+            if tuic_ab:
+                results=[json.loads(line) for line in Path('rows.jsonl').read_text().splitlines()]
+                by={(r['route'],r['mode'],r['direction']):r for r in results}
+                print('mode dir RX_quicgo RX_ngtcp2 delta_RX_pct loss_quicgo loss_ngtcp2 client_CPU_s/Gbit_quicgo client_CPU_s/Gbit_ngtcp2',file=out)
+                for mode in ('UDP','GSRO'):
+                    for direction in ('UP','DN'):
+                        pair=[by.get((tag,mode,direction)) for tag in ('tuic','ngtcp2')]
+                        if not all(pair):
+                            failed.append(('incomplete TUIC comparison',mode,direction))
+                            continue
+                        q,n=pair
+                        print(mode,direction,*(round(v,4) for v in (q['rx'],n['rx'],100*(n['rx']/q['rx']-1),
+                              q['metric'],n['metric'],q['client_cpu']/100/q['rx'],n['client_cpu']/100/n['rx'])),file=out)
         analyze_profiles()
     elif profile:compare()
     print(Path('summary').read_text())

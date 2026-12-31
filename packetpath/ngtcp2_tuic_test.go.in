@@ -1,0 +1,72 @@
+//go:build with_ngtcp2 && cgo
+
+package tuic
+
+import (
+    "bytes"
+    "context"
+    "encoding/binary"
+    "errors"
+    "os"
+    "testing"
+    "time"
+
+    T "github.com/sagernet/sing-quic/tuic"
+    "github.com/sagernet/sing/common/buf"
+    M "github.com/sagernet/sing/common/metadata"
+    N "github.com/sagernet/sing/common/network"
+)
+
+func TestR1MirzaEncoder(t *testing.T) {
+    dst:=M.ParseSocksaddr("192.0.2.3:443")
+    p:=mirzaPacketConn{id:37,seq:65534}
+    defer p.vector.Reset()
+    if err:=p.encodeR1([][]byte{nil,bytes.Repeat([]byte{7},1350),{8}},dst,1197); err!=nil || p.seq!=1 {
+        t.Fatal("sequence must advance per datagram including zero length",p.seq,err)
+    }
+    p.vector.Reset()
+    if err:=p.encodeR1([][]byte{{1},make([]byte,65536)},dst,1197); err==nil || p.seq!=1 {
+        t.Fatal("invalid group committed")
+    }
+    p.vector.Reset()
+    if err:=p.encodeR1([][]byte{{2}},dst,10); err==nil {t.Fatal("no room for headers")}
+}
+
+func TestR1MirzaReassemblyAndOwnership(t *testing.T) {
+    s:=&mirzaSession{owner:&mirzaClient{udpBudget:1<<20}}
+    ctx,cancel:=context.WithTimeout(context.Background(),2*time.Second)
+    p:=&mirzaPacketConn{s:s,ctx:ctx,cancel:cancel,id:37,ready:make(chan struct{},1),fragments:make(map[uint16]*mirzaPacket)}
+    defer p.closeLocal()
+    dst:=M.ParseSocksaddr("192.0.2.3:443")
+    feed:=func(seq uint16,total,index byte,data []byte) {
+        b:=[]byte{5,2,0,37,0,0,total,index,0,0}
+        binary.BigEndian.PutUint16(b[4:6],seq)
+        binary.BigEndian.PutUint16(b[8:10],uint16(len(data)))
+        a:=dst
+        if index>0 {a=M.Socksaddr{}}
+        w:=bytes.NewBuffer(b)
+        if err:=T.AddressSerializer.WriteAddrPort(w,a);err!=nil {t.Fatal(err)}
+        w.Write(data)
+        p.input(w.Bytes())
+    }
+    p.InitializeReadWaiter(N.ReadWaitOptions{BatchSize:2})
+    feed(1,2,1,[]byte("tail"))
+    feed(1,2,1,[]byte("tail"))
+    feed(1,2,0,[]byte("head"))
+    feed(2,1,0,nil)
+    feed(3,1,0,[]byte("next"))
+    check:=func(want ...string) {
+        t.Helper()
+        b,from,err:=p.WaitReadPackets()
+        defer buf.ReleaseMulti(b)
+        if err!=nil || len(b)!=len(want) || len(from)!=len(want) {t.Fatal("batch size",len(b),err)}
+        for i,v:=range want {
+            if string(b[i].Bytes())!=v || from[i]!=dst {t.Fatal("misdelivery",i)}
+        }
+    }
+    check("headtail","")
+    check("next")
+    if s.udpMem.Load()!=0 || s.udpDrops.Load()!=0 {t.Fatal("association accounting")}
+    p.SetReadDeadline(time.Now().Add(-time.Second))
+    if _,_,err:=p.WaitReadPackets(); !errors.Is(err,os.ErrDeadlineExceeded) {t.Fatal("read deadline",err)}
+}
