@@ -67,7 +67,7 @@ jobs:
           set -eo pipefail
           command -v ethtool || (sudo apt-get update -qq && sudo apt-get install -y ethtool)
           cpus=$(python3 -c 'import os; c=sorted(os.sched_getaffinity(0)); assert len(c)>=2; print(*c[:2],sep=",")')
-          sudo taskset -c "$cpus" python3 -u out/run.py ngtcp2 quic 2>&1 | tee out/results.txt
+          sudo taskset -c "$cpus" python3 -u out/run.py --15g udp ngtcp2 quic 2>&1 | tee out/results.txt
       - if: always()
         run: |
           if test -f out/results.txt; then sed 's/^/    /' out/results.txt >> "$GITHUB_STEP_SUMMARY"; fi

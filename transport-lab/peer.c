@@ -43,15 +43,28 @@ int main(int argc,char **argv){
  while(mq_now()<start)REQUIRE(mq_step(p,1)>=0);
  uint64_t bytes=0,queued=p->dgram_id,gs=p->gso_calls,gr=p->gro_batches;
  uint64_t out=p->tx_packets-p->gso_packets+gs,in=p->rx_packets-p->gro_packets+gr;
+ const char *rate=getenv("R1_LAB_GBPS");
+ const int paced=tx && rate && !strcmp(rate,"15");
  double cpu=cpu_time();
  while(mq_now()<end+(tx?0:150000000ULL)){
+   uint64_t budget=UINT64_MAX;
+   if(paced){
+     uint64_t now=mq_now();
+     if(now>=end)break;
+     budget=(now-start)*15/8;
+     if(budget<bytes+(stream?32768:1100) && !p->pending_packet &&
+        (stream ? p->streams->tx_len==p->streams->tx_sent : !p->tx_dhead)){
+       struct timespec pause={0,15000};
+       nanosleep(&pause,NULL);
+     }
+   }
    if(tx && stream){
     mq_stream *s=p->streams;
-    while(s->tx_len-s->tx_sent<262144){
+    while(bytes+32768<=budget && s->tx_len-s->tx_sent<262144){
       int64_t n=mq_write_some(p,0,data,32768,0);REQUIRE(n>=0);if(!n)break;bytes+=n;
     }
    }else if(tx){
-    while(queued-p->dgram_id<32){int ok=mq_send_datagram(p,data,1100);REQUIRE(ok==1);queued++;bytes+=1100;}
+    while(bytes+1100<=budget && queued-p->dgram_id<32){int ok=mq_send_datagram(p,data,1100);REQUIRE(ok==1);queued++;bytes+=1100;}
    }
    REQUIRE(mq_step(p,tx?0:1)>=0);
    if(!tx){

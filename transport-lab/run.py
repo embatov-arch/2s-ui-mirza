@@ -4,6 +4,10 @@ def call(*args):
     sp.run(args,check=True)
 def ip(*args):
     call("ip",*args)
+if "--15g" in sys.argv:
+    sys.argv.remove("--15g")
+    os.environ["R1_LAB_GBPS"]="15"
+    print("Sender payload cap 15 Gbit/s, three-second average",flush=True)
 key=str(os.getpid())
 ns=["qc"+key,"qs"+key]
 v=["vc"+key,"vs"+key]
@@ -32,7 +36,7 @@ def bench(mode,kind,direction,tmp):
         if not gs or not gr: raise RuntimeError(f"GSRO unconfirmed GSO={gs}/{outgoing} GRO={gr}/{incoming}")
         if not sent or not got:raise RuntimeError("no payload")
         loss=f"{100*(sent-got)/sent:.2f}%" if kind=="udp" else "-"
-        print(f"{mode:6} {kind:6} {direction} RX {got*8/3e9:6.3f} Gbps loss {loss:>7} CPU tx/rx {sc/3*100:.1f}/{rc/3*100:.1f}% GSO={gs}/{outgoing} GRO={gr}/{incoming}",flush=True)
+        print(f"{mode:6} {kind:6} {direction} TX {sent*8/3e9:6.3f} RX {got*8/3e9:6.3f} Gbps loss {loss:>7} CPU tx/rx {sc/3*100:.1f}/{rc/3*100:.1f}% GSO={gs}/{outgoing} GRO={gr}/{incoming}",flush=True)
     finally:
         for p in procs:
             if p.poll() is None:p.kill()

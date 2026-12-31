@@ -92,7 +92,19 @@ func run(w send,r recv){
  end:=start.Add(3*time.Second)
  var bytes int64
  if tx{
-  for time.Now().Before(end){check(w(b[:size]));bytes+=int64(size)}
+  paced:=os.Getenv("R1_LAB_GBPS")=="15"
+  for time.Now().Before(end){
+   if paced{
+    due:=start.Add(time.Duration(((bytes+int64(size))*8+14)/15))
+    if !due.Before(end){break}
+    if delay:=time.Until(due);delay>0{
+     ts:=unix.NsecToTimespec(delay.Nanoseconds())
+     if err:=unix.Nanosleep(&ts,nil);err!=nil&&err!=unix.EINTR{panic(err)}
+     continue
+    }
+   }
+   check(w(b[:size]));bytes+=int64(size)
+  }
  }else{
   var total atomic.Int64
   go func(){
