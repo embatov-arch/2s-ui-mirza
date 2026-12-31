@@ -1,0 +1,51 @@
+name: R1 QUIC transport lab
+on:
+  push:
+    branches: [experiment/zeptun-r1-direct-quick]
+    paths: ['transport-lab/**', '.github/workflows/transport-lab.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: pins
+        run: cat ci/versions.env >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: SagerNet/sing-box
+          ref: ${{ steps.pins.outputs.singbox }}
+          path: box
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: ${{ steps.pins.outputs.go }}
+          cache-dependency-path: box/go.sum
+      - name: Build pinned transport probe
+        run: |
+          mkdir -p box/cmd/transportlab out
+          cp transport-lab/main.go box/cmd/transportlab/
+          cp transport-lab/run.py out/
+          python3 -m py_compile out/run.py
+          cd box
+          gofmt -w cmd/transportlab/main.go
+          CGO_ENABLED=0 go build -mod=readonly -tags=with_quic,with_utls -ldflags '-checklinkname=0' -o ../out/probe ./cmd/transportlab
+          go version -m ../out/probe | tee ../out/versions.txt
+          grep -F 65dfae751cb1 ../out/versions.txt
+          grep -F 8f876198ea59 ../out/versions.txt
+          cd ../out
+          sha256sum probe run.py > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r1-quic-lab
+          path: |
+            out/probe
+            out/run.py
+            out/versions.txt
+            out/SHA256SUMS
+          retention-days: 7
