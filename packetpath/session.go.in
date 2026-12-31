@@ -31,34 +31,48 @@ func (c *udpPacketConn) r1WriteBatch(data [][]byte, dst M.Socksaddr, limit int,
 	submit func(context.Context,[][]byte)(int,error)) error {
 	target := @TARGET@
 	header:=(&udpMessage{destination:target}).headerSize()
-	frames:=make([][]byte,0,min(32,len(data)))
-	add:=func(m *udpMessage) {
-		b:=buf.With(make([]byte,m.headerSize()+m.data.Len()))
-		m.r1PackInto(b)
-		frames=append(frames,b.Bytes())
-	}
+	// Keep complete messages together across MTU retries. This is a work
+	// quantum, not a limit on the input vector or the size of one message.
+	const quantum = 32
+	frames := make([][]byte,0,min(quantum,len(data)))
 	for len(data)>0 {
+		if err:=c.ctx.Err();err!=nil{return err}
+		if limit<=header{return io.ErrShortBuffer}
 		room:=limit-header
-		if room<=0 {return io.ErrShortBuffer}
-		used:=0
+		used,total,slots:=0,0,0
 		for _,payload:=range data {
-			if c.ctx.Err()!=nil {return net.ErrClosed}
 			if len(payload)>@MAX@ {return &quic.DatagramTooLargeError{MaxDatagramPayloadSize:@MAX@}}
-			count:=max(1,(len(payload)+room-1)/room)
+			count:=1
+			if len(payload)>0 {count+=(len(payload)-1)/room}
 			if count>255 {return io.ErrShortBuffer}
-			// A single large UDP message can span several QUIC queue fills.
-			if used>0 && len(frames)+count>32 {break}
+			if used>0 && slots+count>quantum {break}
+			slots+=count
+			total+=len(payload)+count*header
+			used++
+			if slots>=quantum {break}
+		}
+
+		// Native views expire when R1WriteBatch returns. Allocate one durable
+		// backing array per group. Later TUIC fragments have shorter headers.
+		wire:=make([]byte,total)
+		if cap(frames)<slots {frames=make([][]byte,0,slots)}
+		add:=func(m *udpMessage, h int) {
+			n:=h+m.data.Len()
+			b:=buf.With(wire[:n:n])
+			m.r1PackInto(b)
+			frames=append(frames,b.Bytes())
+			wire=wire[n:]
+		}
+		for _,payload:=range data[:used] {
 			m:=udpMessage{sessionID:c.sessionID,destination:target,fragmentTotal:1,
 				packetID:uint16(c.packetId.Add(1)%math.MaxUint16),data:buf.As(payload),referenced:true}
-			if count==1 {
-				add(&m)
+			if len(payload)<=room {
+				add(&m,header)
 			} else {
 				parts:=fragUDPMessage(&m,limit)
-				for _,part:=range parts {add(part)}
+				for _,part:=range parts {add(part,part.headerSize())}
 				releaseMessages(parts)
 			}
-			used++
-			if len(frames)>=32 {break}
 		}
 		smaller,err:=submit(c.ctx,frames)
 		if err!=nil {return err}
@@ -76,22 +90,32 @@ func (c *udpPacketConn) r1WriteBatch(data [][]byte, dst M.Socksaddr, limit int,
 
 // Block only for the first packet. Never wait for a batch to fill.
 func (c *udpPacketConn) WaitReadPackets() ([]*buf.Buffer, []M.Socksaddr, error) {
+	return c.R1ReadBatchInto(nil,nil)
+}
+
+// Only the caller owns the descriptor slices. Each returned payload remains
+// independently owned until the consumer releases it.
+func (c *udpPacketConn) R1ReadBatchInto(buffers []*buf.Buffer, targets []M.Socksaddr) ([]*buf.Buffer, []M.Socksaddr, error) {
 	b, dst, err := c.WaitReadPacket()
 	if err != nil { return nil,nil,err }
 	// Follow database64128/shadowsocks-go (service/udp_session_mmsg.go):
 	// wait for the first item, then take ready items without blocking.
 	// Use the caller's available space and the ready count on this session.
 	width := min(max(1,c.readWaitOptions.BatchSize),1+len(c.data))
-	buffers := make([]*buf.Buffer,1,width)
-	targets := make([]M.Socksaddr,1,width)
+	if cap(buffers)<width {buffers=make([]*buf.Buffer,width)}
+	if cap(targets)<width {targets=make([]M.Socksaddr,width)}
+	buffers,targets=buffers[:1],targets[:1]
 	buffers[0],targets[0] = b,dst
+	needCopy:=c.readWaitOptions.NeedHeadroom()
+	@CACHE@
 	for len(buffers) < width {
 		select {
 		case pkt := <-c.data:
-			from := @FROM@
+			@FROM@
 			payload := pkt.data
 			pkt.release()
-			buffers = append(buffers,c.readWaitOptions.Copy(payload))
+			if needCopy {payload=c.readWaitOptions.Copy(payload)}
+			buffers = append(buffers,payload)
 			targets = append(targets,from)
 		default:
 			return buffers,targets,nil

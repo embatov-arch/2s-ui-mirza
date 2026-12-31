@@ -136,14 +136,36 @@ func packetReader(remote net.PacketConn) (N.PacketBatchReadWaiter, bool) {
 
 func (p *packets) readProtocol(r N.PacketBatchReadWaiter) error {
 	r.InitializeReadWaiter(N.ReadWaitOptions{BatchSize: readWidth})
+	// Only reuse descriptor storage when the reader explicitly supports it.
+	reader, reusable := r.(interface {
+		R1ReadBatchInto([]*buf.Buffer, []M.Socksaddr) ([]*buf.Buffer, []M.Socksaddr, error)
+	})
+	var slots []*buf.Buffer
+	var addresses []M.Socksaddr
+	if reusable {
+		slots=make([]*buf.Buffer,0,readWidth)
+		addresses=make([]M.Socksaddr,0,readWidth)
+	}
 	for {
-		buffers, from, err := r.WaitReadPackets()
+		var buffers []*buf.Buffer
+		var from []M.Socksaddr
+		var err error
+		if reusable {
+			buffers,from,err=reader.R1ReadBatchInto(slots,addresses)
+		} else {
+			buffers,from,err=r.WaitReadPackets()
+		}
 		if err != nil {
 			buf.ReleaseMulti(buffers)
 			return err
 		}
 		if len(buffers) == 0 { return io.ErrNoProgress }
 		if err = p.WritePacketBatch(buffers, from); err != nil { return err }
+		if reusable {
+			clear(buffers)
+			clear(from)
+			slots,addresses=buffers[:0],from[:0]
+		}
 	}
 }
 

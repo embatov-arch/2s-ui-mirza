@@ -25,7 +25,16 @@ func (c *Conn) R1QueueDatagrams(ctx context.Context, data [][]byte) (int,error) 
 
 func (h *datagramQueue) addR1(ctx context.Context, data [][]byte, currentLimit func()int) (int,error) {
 	largest:=0
-	for _,b:=range data { largest=max(largest,len(b)) }
+	if len(data)==0 {return 0,nil}
+	if err:=ctx.Err();err!=nil{return 0,err}
+	// Allocate descriptors outside the queue lock. The queue retains the
+	// pointers, never the temporary slice of native views.
+	waited:=false
+	frames:=make([]wire.DatagramFrame,len(data))
+	for i,b:=range data {
+		largest=max(largest,len(b))
+		frames[i]=wire.DatagramFrame{DataLenPresent:true,Data:b}
+	}
 	for len(data)>0 {
 		if err:=ctx.Err();err!=nil {return 0,err}
 		h.sendMx.Lock()
@@ -45,8 +54,12 @@ func (h *datagramQueue) addR1(ctx context.Context, data [][]byte, currentLimit f
 				if largest>limit {h.sendMx.Unlock();return limit,nil}
 				currentLimit=nil
 			}
-			for _,b:=range data[:n] {
-				h.sendQueue.PushBack(&wire.DatagramFrame{DataLenPresent:true, Data:b})
+			for i:=0;i<n;i++ {h.sendQueue.PushBack(&frames[i])}
+			frames=frames[n:]
+			// A coalesced Pop notification can wake just one of several
+			// sessions. Pass on spare capacity after a short submission.
+			if waited && h.sendQueue.Len()<maxDatagramSendQueueLen {
+				select {case h.sent<-struct{}{}: default:}
 			}
 			h.sendMx.Unlock()
 			h.hasData()
@@ -59,7 +72,7 @@ func (h *datagramQueue) addR1(ctx context.Context, data [][]byte, currentLimit f
 		select {
 		case <-ctx.Done(): return 0,ctx.Err()
 		case <-h.closed: return 0,h.closeErr
-		case <-h.sent:
+		case <-h.sent: waited=true
 		}
 	}
 	return 0,nil

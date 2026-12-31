@@ -172,7 +172,12 @@ for proto in ('tuic','hysteria2'):
         'IMPORT':'"github.com/sagernet/sing-quic/hysteria2/internal/protocol"' if hy else '',
         'TARGET':'dst.String()' if hy else 'dst',
         'MAX':'protocol.MaxUDPSize' if hy else '0xffff',
-        'FROM':'M.ParseSocksaddr(pkt.destination).Unwrap()' if hy else 'pkt.destination',
+        'CACHE':'var last string; var parsed M.Socksaddr' if hy else '',
+        'FROM':'''if len(buffers)==1 || last!=pkt.destination {
+                last=pkt.destination
+                parsed=M.ParseSocksaddr(last).Unwrap()
+            }
+            from:=parsed''' if hy else 'from:=pkt.destination',
         'STREAM':'' if hy else '''if c.udpStream {
             for _,b:=range data {
                 if _,err:=c.WriteTo(b,dst);err!=nil{return err}

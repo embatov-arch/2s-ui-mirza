@@ -88,3 +88,52 @@ func TestR1DrainSession(t *testing.T) {
 		if !bytes.Equal(b.Bytes(),[]byte{byte(i)}) || addresses[i].Unwrap()!=dst.Unwrap() {t.Fatal("bad delivery",i)}
 	}
 }
+
+func TestR1LoanLifetime(t *testing.T) {
+	c:=udpPacketConn{ctx:context.Background(),sessionID:37}
+	dst:=M.ParseSocksaddr("192.0.2.3:443")
+	data:=make([][]byte,73)
+	for i:=range data {data[i]=bytes.Repeat([]byte{byte(i+1)},i+1)}
+	var retained [][]byte
+	err:=c.r1WriteBatch(data,dst,1200,func(_ context.Context,v [][]byte)(int,error){
+		retained=append(retained,v...)
+		return 0,nil
+	})
+	if err!=nil || len(retained)!=len(data){t.Fatal(err,len(retained))}
+	for _,src:=range data {clear(src)}
+	for i,frame:=range retained {
+		if cap(frame)!=len(frame){t.Fatal("exposed adjacent frame",i)}
+		var m udpMessage
+		if err:=decodeUDPMessage(&m,frame[@OFFSET@:]);err!=nil {t.Fatal(err)}
+		if !bytes.Equal(m.data.Bytes(),bytes.Repeat([]byte{byte(i+1)},i+1)){t.Fatal("loan or group reused",i)}
+	}
+}
+
+func TestR1ReuseReceiveDescriptors(t *testing.T) {
+	c:=newUDPPacketConn(context.Background(),nil,@FLAGS@func(){})
+	defer c.cancel(nil)
+	c.InitializeReadWaiter(N.ReadWaitOptions{BatchSize:4})
+	slots:=make([]*buf.Buffer,4)
+	addrs:=make([]M.Socksaddr,4)
+	for round:=0;round<2;round++ {
+		for i:=0;i<4;i++ {
+			dst:=M.ParseSocksaddr("192.0.2.3:443")
+			if i==3 {dst.Port=444}
+			m:=allocMessage()
+			m.destination=@ADDR@
+			m.fragmentTotal=1
+			m.data=buf.As([]byte{byte(round),byte(i)})
+			c.inputPacket(m)
+		}
+		b,a,err:=c.R1ReadBatchInto(slots[:0],addrs[:0])
+		if err!=nil||len(b)!=4||len(a)!=4||&b[0]!=&slots[0]||&a[0]!=&addrs[0]{t.Fatal("descriptor reuse",err)}
+		for i,p:=range b {
+			port:=uint16(443)
+			if i==3 {port++}
+			if !bytes.Equal(p.Bytes(),[]byte{byte(round),byte(i)}) || a[i].Port!=port {t.Fatal("wrong packet",round,i)}
+		}
+		buf.ReleaseMulti(b)
+		clear(slots)
+		clear(addrs)
+	}
+}
