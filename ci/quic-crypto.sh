@@ -2,19 +2,8 @@
 # Called only by [nq-direct] [nq-crypto]. No pprof, rates or proxy wrappers.
 set -euo pipefail
 mkdir -p out
-rev=55ddb98e0c32fbd11f3b8cb4fb03c9872940c7a8
-git init -q native
-git -C native fetch --no-tags --depth=1 https://github.com/embatov-arch/SFA-Mieru.git "$rev"
-git -C native checkout --detach FETCH_HEAD
-test "$(git -C native rev-parse HEAD)" = "$rev"
-if ! command -v ninja >/dev/null || ! command -v ethtool >/dev/null; then
-  sudo apt-get update -qq
-  sudo apt-get install -y ninja-build ethtool
-fi
-# Build the same pinned native reference locally on this Actions runner.
-# Keep the C flags out of both the following Go build and other workflow steps.
-GITHUB_ENV="$PWD/out/native.env" bash native/ci/native-build.sh linux
-python3 transport-lab/peer.py
+source ci/nq-reference.sh
+nq_prepare_reference
 # Only generate the metered test tree. Compile the two modes together below.
 sed '/^      CGO_ENABLED=0 go build .*meter-main.go/d' transport-lab/direct/build.sh > out/nq-build.sh
 NQ_METER=1 bash out/nq-build.sh

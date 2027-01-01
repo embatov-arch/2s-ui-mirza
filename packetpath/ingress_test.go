@@ -201,3 +201,18 @@ func TestR1ConcurrentOwnedHandoff(t *testing.T) {
     if err:=<-done;err!=nil {t.Fatal(err)}
     if q.Peek()!=nil || q.r1Space()!=n {t.Fatal("unreleased capacity")}
 }
+
+func TestR1NQReadyTurn(t *testing.T) {
+    c:=&Conn{config:&Config{EnableDatagrams:true}}
+    if c.nqReadyTurn(true) {t.Fatal("handshake entered the ready path")}
+    c.handshakeConfirmed=true
+    if !c.nqReadyTurn(true) || c.nqReadyTurn(false) {t.Fatal("socket backpressure ignored")}
+    c.config.EnableDatagrams=false
+    if c.nqReadyTurn(true) {t.Fatal("non-DATAGRAM connection changed")}
+    wake:=make(chan struct{},1)
+    if nqTakeWake(wake) {t.Fatal("idle turn must wait")}
+    wake<-struct{}{}
+    if !nqTakeWake(wake) || nqTakeWake(wake) {t.Fatal("notification replayed")}
+    wake<-struct{}{}
+    if !nqTakeWake(wake) {t.Fatal("next notification lost")}
+}

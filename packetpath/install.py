@@ -289,6 +289,27 @@ func (c *Conn) r1DropIncoming(p receivedPacket) {
 }
 ''')
 
+# Keep the handshake and backpressured socket on their original wait path.
+# Only collapse notifications when both packet processing and the timer
+# checks below will still run before the next sleep.
+replace(conn,'''if c.pacingDeadline != deadlineSendImmediately {
+			c.maybeResetTimer()
+		}''','''nqTurn := c.nqReadyTurn(sendQueueAvailable == nil)
+        if nqTurn {
+            nqTakeWake(c.notifyReceivedPacket)
+        } else if c.pacingDeadline != deadlineSendImmediately {
+            c.maybeResetTimer()
+        }''')
+replace(conn,'if !shouldProceedImmediately {','''if nqTurn {
+            // Read the pending TX hint even on a busy RX turn. New arrivals
+            // after this read will still signal the following turn.
+            if nqTakeWake(c.sendingScheduled) {
+                shouldProceedImmediately = true
+            }
+            if !shouldProceedImmediately {c.maybeResetTimer()}
+        }
+        if !shouldProceedImmediately {''')
+
 # A single owner runs the packet loop. Preserve the existing ACK budget,
 # keep handshakes interruptible, and return a detached suffix on error.
 replace(conn,'''for range maxPacketsToProcess {
