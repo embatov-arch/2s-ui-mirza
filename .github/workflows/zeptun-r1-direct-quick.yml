@@ -11,7 +11,7 @@ on:
         options: [quick, benchmark, all, dim, native-dim]
         default: quick
 env:
-  QUIC_DIRECT: ${{ github.event_name == 'push' && (contains(github.event.head_commit.message, '[r1-quic-tx]') || contains(github.event.head_commit.message, '[r1-quic-rx]')) }}
+  QUIC_DIRECT: ${{ github.event_name == 'push' && (contains(github.event.head_commit.message, '[nq-direct]') || contains(github.event.head_commit.message, '[r1-quic-tx]') || contains(github.event.head_commit.message, '[r1-quic-rx]')) }}
   NG_REFERENCE: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[ng-ref]') }}
   NATIVE_DIM: ${{ inputs.mode == 'native-dim' || contains(github.event.head_commit.message, '[native-dim]') }}
   DIM_LAB: ${{ inputs.mode == 'dim' || contains(github.event.head_commit.message, '[r1-dim]') }}
@@ -119,7 +119,7 @@ jobs:
         run: bash build.sh dns
 
   unit:
-    name: R1 · routing and buffer tests
+    name: R1 · NQ transport, routing and buffer tests
     permissions:
       contents: read
       actions: read
@@ -150,7 +150,7 @@ jobs:
             ci/go.env
       - name: Test only the affected package
         run: bash build.sh unit
-      - name: Compare direct quic-go allocations and goodput with the parent
+      - name: Compare NQ with the parent and profile the upload senders
         if: env.QUIC_DIRECT == 'true'
         run: bash ci/quic-rx.sh
       - name: Fetch the standalone ngtcp2 reference from 61c9efa
@@ -169,7 +169,7 @@ jobs:
           install -m 755 reference/native-probe out/native-probe
           echo "ngtcp2 61c9efa, 3s per direction, 1100-byte DATAGRAMs, uncapped, byte counts only" | tee -a out/results.txt
           sudo timeout -k 5s 45s python3 -u out/run.py --datagrams-only ngtcp2 2>&1 | tee -a out/results.txt
-      - name: Record paired QUIC results
+      - name: Record NQ and reference results
         if: always() && env.QUIC_DIRECT == 'true'
         run: |
           if test -f out/results.txt; then sed 's/^/    /' out/results.txt >> "$GITHUB_STEP_SUMMARY"; fi

@@ -47,7 +47,9 @@ def path_import(file):
     replace(file, 'import (','import (\n\t"github.com/sagernet/sing-box/common/r1packet"')
 
 
+# NQ preserves the upstream module identity for sing-box and sing-quic.
 q = module('quic-go',['65dfae751cb1'])
+save(q/'nq.go',(src/'nq.go').read_text())
 sq = module('sing-quic',['8f876198ea59','2c66a5f5ee95'])
 udp = q/'internal/udp'
 save(q/'r1_queue.go',(src/'queue.go').read_text())
@@ -173,9 +175,9 @@ end = text.index('\n}',start)
 group = text[start:end]
 assert group.count('udp.GetLargePacketBuffer()') == 2
 group = group.replace('udp.GetLargePacketBuffer()', 'udp.R1SendBuffer(c.config.EnableDatagrams)')
+group = group.replace('sendPacketsWithGSO(now monotime.Time)', 'sendPacketsWithGSO(now monotime.Time, extra protocol.ByteCount)')
 group = group.replace('maxSize := c.maxPacketSize()', '''maxSize := c.maxPacketSize()
-    var series r1Series
-    extra := c.conn.capabilities().R1GSOOverhead''')
+    var series r1Series''')
 a = group.index('// Append another packet if')
 b = group.index('if dontSendMore {',a)
 group = group[:a]+'''same := series.record(size)
@@ -336,6 +338,13 @@ func (p *FrameParser) R1EndDatagrams() {
 }
 ''')
 
+# NQ batches only the regular 1-RTT send loop. PMTU, path probes and
+# handshakes return above this point. Read the socket capabilities once.
+replace(conn,'''if c.conn.capabilities().GSO {
+		return c.sendPacketsWithGSO(now)
+	}
+	return c.sendPacketsWithoutGSO(now)''','return c.nqSend(now)')
+
 # Like the native write_dgram handoff, retire accepted descriptors as soon as
 # packet construction is complete. Packet numbers, ACKs and loss accounting
 # still belong to the existing sent-packet handler.
@@ -351,6 +360,78 @@ replace(sent,'p.Frames = frames','p.r1RecordFrames(frames)')
 replace(sent,'if len(p.Frames) == 0 && len(p.StreamFrames) == 0 {','if !p.IsAckEliciting() {')
 replace(sent,'p.StreamFrames = nil\n\tp.Frames = nil',
         'p.StreamFrames = nil\n\tp.Frames = nil\n\tp.r1Datagram=false')
+
+# Use the sending allowance for the entire burst. The existing pacer
+# computes credit and the next deadline, including its rounding rules.
+cc=q/'internal/congestion'
+save(cc/'nq_pacing.go',(src/'nq_pacing.go').read_text())
+save(ack/'nq_send.go',(src/'nq_send.go').read_text())
+replace(cc/'interface.go','type SendAlgorithm interface {','''type SendAlgorithm interface {
+    NQBeginBurst(monotime.Time)
+    NQEndBurst()''')
+replace(ack/'interfaces.go','type SentPacketHandler interface {','''type SentPacketHandler interface {
+    NQBeginBurst(monotime.Time) bool
+    NQEndBurst()''')
+pacer=cc/'pacer.go'
+replace(pacer,'budget := p.Budget(sendTime, rate)','''p.nqDebit(sendTime,size,p.Budget(sendTime,rate))
+}
+func (p *pacer) nqDebit(sendTime monotime.Time, size,budget protocol.ByteCount) {''')
+reno=cc/'reno_sender.go'
+replace(reno,'type renoSender struct {','type renoSender struct {\n\tnq nqPacingWindow')
+replace(reno,'return c.pacer.Budget(now, c.pacingRate()) >= c.maxDatagramSize',
+        '''if !c.nq.at.IsZero() {
+        if now==c.nq.at {return c.nq.credit-c.nq.used>=c.maxDatagramSize}
+        c.NQEndBurst()
+    }
+    return c.pacer.Budget(now, c.pacingRate()) >= c.maxDatagramSize''')
+replace(reno,'c.pacer.SentPacket(sentTime, bytes, c.pacingRate())',
+        '''if !c.nq.at.IsZero() && sentTime==c.nq.at {
+        c.nq.used+=bytes
+    } else {
+        if !c.nq.at.IsZero() {c.NQEndBurst()}
+        c.pacer.SentPacket(sentTime, bytes, c.pacingRate())
+    }''')
+replace(reno,'return c.pacer.TimeUntilSend(c.pacingRate())',
+        '''if !c.nq.at.IsZero() {c.NQEndBurst()}
+    return c.pacer.TimeUntilSend(c.pacingRate())''')
+
+# Preserve immediate byte accounting for anti-amplification and congestion
+# control. Only the public counters and the alarm are published at turn end.
+replace(sent,'type sentPacketHandler struct {','type sentPacketHandler struct {\n\tnq nqSendWindow')
+replace(sent,'''h.bytesSent += size
+	h.connStats.BytesSent.Add(uint64(size))
+	h.connStats.PacketsSent.Add(1)
+
+	h.injectedCongestionMutex.RLock()
+	h.largestSentPacketNumber = pn
+	cc := h.injectedCongestion
+	h.injectedCongestionMutex.RUnlock()''','''h.injectedCongestionMutex.RLock()
+    h.largestSentPacketNumber = pn
+    cc := h.injectedCongestion
+    h.injectedCongestionMutex.RUnlock()
+
+    if !h.nq.at.IsZero() && (cc!=nil || t!=h.nq.at || encLevel!=protocol.Encryption1RTT || isPathProbePacket || isPathMTUProbePacket) {
+        h.NQEndBurst()
+    }
+    h.bytesSent+=size
+    if !h.nq.at.IsZero() {
+        h.nq.bytes+=uint64(size)
+        h.nq.packets++
+    } else {
+        h.connStats.BytesSent.Add(uint64(size))
+        h.connStats.PacketsSent.Add(1)
+    }''')
+replace(sent,'''if h.qlogger != nil {
+		h.qlogMetricsUpdated()
+	}
+	h.setLossDetectionTimer(t)''','''if !h.nq.at.IsZero() {
+        h.nq.armLoss=true
+        return
+    }
+    if h.qlogger != nil {
+        h.qlogMetricsUpdated()
+    }
+    h.setLossDetectionTimer(t)''')
 
 # Only a pure DATAGRAM vector can use scratch. Control and stream callbacks
 # may outlive the packer. A second DATAGRAM grows the vector normally.
@@ -572,11 +653,13 @@ replace(report,'import (','import (\n\t"github.com/sagernet/quic-go"\n\t"github.
 replace(report,'func (x *exchange) report() {','''func (x *exchange) report() {
     gso,gro:=quic.R1Offloads()
     fmt.Fprintln(os.Stderr,r1stats.Summary(quic.R1QueueDrops()))
+    fmt.Fprintln(os.Stderr,"R1_QUIC engine="+quic.NQEngineName)
     mmsgs,mmsgPackets:=quic.R1BatchWrites()
     fmt.Fprintf(os.Stderr,"R1_TRANSPORT process_quic_gso=%d process_quic_gro=%d process_ss_gso=%d process_ss_gro=%d process_quic_mmsg_groups=%d process_quic_mmsg_packets=%d\\n",gso,gro,r1packet.CipherGSO.Load(),r1packet.CipherGRO.Load(),mmsgs,mmsgPackets)''')
 if Path('protocol/zeptun/mobile.go').exists():
     replace(report, 'gso,gro:=quic.R1Offloads()', '''gso,gro:=quic.R1Offloads()
     if z:=active.Load();z!=nil {
+        z.logger.Info("QUIC engine: ",quic.NQEngineName)
         z.logger.Info(r1stats.Summary(quic.R1QueueDrops()))
         z.logger.Info("R1 UDP relay batches sent/received: ",x.protocolWrites.Load(),"/",x.protocolReads.Load(),
             ", datagrams: ",x.protocolSent.Load(),"/",x.protocolReceived.Load(),
@@ -584,6 +667,6 @@ if Path('protocol/zeptun/mobile.go').exists():
             ", process SS GSO/GRO groups: ",r1packet.CipherGSO.Load(),"/",r1packet.CipherGRO.Load())
     }''')
 if Path('protocol/zeptun/r1udp_test.go').exists():
-    for source,dest in [('codec_test.go',q),('cipher_test.go',pkg),('queue_test.go',q),('sent_test.go',ack),('packer_test.go',q),('ingress_test.go',q),('delivery_test.go',q),('borrow_test.go',q),('gro_test.go',udp),('txbatch_linux_test.go',udp)]:
+    for source,dest in [('codec_test.go',q),('cipher_test.go',pkg),('queue_test.go',q),('sent_test.go',ack),('nq_send_test.go',ack),('nq_pacing_test.go',cc),('packer_test.go',q),('ingress_test.go',q),('delivery_test.go',q),('borrow_test.go',q),('gro_test.go',udp),('txbatch_linux_test.go',udp)]:
         save(dest/('r1_'+source),(src/source).read_text())
 sp.run(['gofmt','-w',*sorted(edits),'protocol/zeptun/r1udp.go','protocol/zeptun/batch.go'],check=True)

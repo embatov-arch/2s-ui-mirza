@@ -28,9 +28,13 @@ if [[ $mode == unit ]]; then
    github.com/sagernet/sing-quic/hysteria2 github.com/sagernet/sing-quic/tuic -run '^TestR1' -v
  cd .r1-deps/quic-go
  if [[ ${QUIC_DIRECT:-false} == true ]]; then export GOFLAGS="$GOFLAGS -race"; fi
- exec go test -mod=mod -count=1 -timeout 30s . ./internal/udp ./internal/ackhandler -run '^TestR1' -v
+ exec go test -mod=mod -count=1 -timeout 30s . ./internal/udp ./internal/ackhandler ./internal/congestion -run '^TestR1' -v
 fi
 mkdir -p ../release
+{
+  echo 'engine=NQ'
+  go list -m -f 'upstream={{.Path}}@{{.Version}}' github.com/sagernet/quic-go
+} > ../release/nq.txt
 source ../ci/tuic-ab.sh
 if tuic_ab_enabled; then
   tuic_ab_install
@@ -89,6 +93,7 @@ p.write_text(s.replace(entry,entry+'''
     if os.Getenv("R1_LAB")=="peer" {
         defer func(){
             gso,gro:=quic.R1Offloads()
+            fmt.Fprintln(os.Stderr,"R1_QUIC engine="+quic.NQEngineName)
             fmt.Fprintln(os.Stderr,r1stats.Summary(quic.R1QueueDrops()))
             fmt.Fprintf(os.Stderr,"R1_TRANSPORT process_quic_gso=%d process_quic_gro=%d\\n",gso,gro)
         }()

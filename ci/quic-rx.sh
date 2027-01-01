@@ -27,18 +27,41 @@ src=edit(src,'gs,gr,out,in:=q.LabCounts()',r'''if !tx {
         fmt.Fprintf(os.Stderr,"RECEIVE in_place=%d unique=%d duplicates=%d\n",borrowed.Load(),count/size,duplicates.Load())
     }
     gs,gr,out,in:=q.LabCounts()''')
+# Sample upload senders during the existing test only. Leave download
+# unprofiled for a throughput comparison without CPU profiling.
+src=edit(src,'"runtime"','"runtime"\n    "runtime/pprof"')
+src=edit(src,'time.Sleep(time.Until(start))','''var profile *os.File
+    if tx && os.Args[4]=="UP" {
+        profile,err=os.Create("nq-cpu.pprof")
+        check(err)
+        check(pprof.StartCPUProfile(profile))
+    }
+    time.Sleep(time.Until(start))''')
+src=edit(src,'cpuEnd,allocEnd,objectsEnd:=usage()', '''cpuEnd,allocEnd,objectsEnd:=usage()
+    if profile!=nil {
+        pprof.StopCPUProfile()
+        check(profile.Close())
+    }''')
 Path('out/rx-main.go').write_text(src)
 builder=edit(builder,'"$root/transport-lab/direct/main.go"','"$root/out/rx-main.go"')
 Path('out/rx-build.sh').write_text(builder)
 PY
 bash out/rx-build.sh
 command -v ethtool || (sudo apt-get update -qq && sudo apt-get install -y ethtool)
-echo "before=$(git rev-parse --short HEAD^) after=$(git rev-parse --short HEAD)" | tee out/results.txt
+echo "Parent $(git rev-parse --short HEAD^) vs NQ $(git rev-parse --short HEAD). UP samples Go sender CPU. DN has no profiler." | tee out/results.txt
 for variant in before after; do
   cp "out/$variant" out/probe
+  if [[ $variant == after ]]; then label=NQ; else label=parent; fi
   echo "$variant, 3s per direction, CPUs $(nproc), 1100-byte DATAGRAMs, uncapped" | tee -a out/results.txt
-  sudo timeout -k 5s 45s python3 -u out/run.py --datagrams-only quic 2>&1 | tee -a out/results.txt
+  sudo timeout -k 5s 45s python3 -u out/run.py --datagrams-only quic 2>&1 | sed -u "s/^quic /$label /" | tee -a out/results.txt
+  mv out/nq-cpu.pprof "out/$variant.pprof"
+  echo "$label UP sender CPU" | tee -a out/results.txt
+  go tool pprof -top -nodecount=15 "out/$variant" "out/$variant.pprof" | tee -a out/results.txt
 done
 test "$(grep -cE '^RECEIVE in_place=[1-9][0-9]* ' out/results.txt || true)" -eq 4
 # Require a unique delivery report with no replay in all four measurements.
-test "$(grep -cE '^quic (UP|DN) unique=[1-9][0-9]* duplicates=0 batches=' out/results.txt || true)" -eq 4
+for label in parent NQ; do
+  for direction in UP DN; do
+    grep -Eq "^$label $direction unique=[1-9][0-9]* duplicates=0 batches=" out/results.txt
+  done
+done
