@@ -162,3 +162,42 @@ func TestR1ConcurrentWriters(t *testing.T) {
 	for range writers { if err:=<-done;err!=nil {t.Fatal(err)} }
 	if q.Peek()!=nil || q.r1Space()!=maxDatagramSendQueueLen {t.Fatal("queue did not drain")}
 }
+
+func TestR1ConcurrentOwnedHandoff(t *testing.T) {
+    ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second)
+    defer cancel()
+    wake:=make(chan struct{},1)
+    q:=newDatagramQueue(func(){select{case wake<-struct{}{}:default:}},nil,nil)
+    done:=make(chan error,1)
+    const n=maxDatagramSendQueueLen
+    go func(){
+        for group:=range 96 {
+            b:=NewR1DatagramBatch(n)
+            p:=b.R1Storage(n*64)
+            for i:=range n {
+                part:=p[i*64:(i+1)*64:(i+1)*64]
+                part[0],part[1]=byte(group),byte(i)
+                b.Append(part)
+            }
+            if _,err:=q.addR1(ctx,b,nil);err!=nil {done<-err;return}
+        }
+        done<-nil
+    }()
+    for seq:=0;seq<96*n; {
+        if q.Peek()==nil {
+            select {case <-ctx.Done():t.Fatal("stalled");case <-wake:}
+            continue
+        }
+        q.r1TX.packing=true
+        for range 13 {
+            f:=q.Peek()
+            if f==nil {break}
+            q.Pop()
+            if len(f.Data)!=64 || f.Data[0]!=byte(seq/n) || f.Data[1]!=byte(seq%n) {t.Fatal("invalid contents",seq)}
+            seq++
+        }
+        q.r1EndSend()
+    }
+    if err:=<-done;err!=nil {t.Fatal(err)}
+    if q.Peek()!=nil || q.r1Space()!=n {t.Fatal("unreleased capacity")}
+}

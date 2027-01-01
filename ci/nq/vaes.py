@@ -97,7 +97,13 @@ try:
     if useVAES && (suite != 0x1301 || labVAESSamples.Load()==0) {
         panic("AES-128-GCM VAES was not exercised on data packets")
     }'''))
-    go('build','-mod=mod','-ldflags','-checklinkname=0','-o',str(root/'out/pure-probe'),str(root/'out/meter-main.go'))
+    def build(name):
+        go('build','-mod=mod','-ldflags','-checklinkname=0','-o',str(root/'out'/name),str(root/'out/meter-main.go'))
+    if os.getenv('NQ_WINDOW')=='1':
+        from window import compare
+        compare(root,q,build)
+    else:
+        build('pure-probe')
 finally:
     suite.write_text(before)
     meter.write_text(stats)

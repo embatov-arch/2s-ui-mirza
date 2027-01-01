@@ -307,3 +307,53 @@ func TestR1NQDirectPreservesPendingOrder(t *testing.T) {
 	if len(w.writes)!=len(want){t.Fatal(w.writes)}
 	for i,s:=range want {if w.writes[i]!=s || w.steps[i]!=2 || w.marks[i]!=protocol.ECT0 {t.Fatal(w.writes,w.steps,w.marks)}}
 }
+
+func TestR1OwnedHandoff(t *testing.T) {
+    q:=newDatagramQueue(func(){},nil,nil)
+    const n=maxDatagramSendQueueLen
+    makeBatch:=func(id byte)R1DatagramBatch{
+        b:=NewR1DatagramBatch(n)
+        buf:=b.R1Storage(n*64)
+        for i:=range n {
+            d:=buf[i*64:(i+1)*64:(i+1)*64]
+            d[0],d[1]=id,byte(i)
+            b.Append(d)
+        }
+        return b
+    }
+    push:=func(b R1DatagramBatch){
+        t.Helper()
+        if _,err:=q.addR1(context.Background(),b,nil);err!=nil {t.Fatal(err)}
+    }
+    first:=makeBatch(1)
+    push(first)
+    if q.r1Space()!=0 {t.Fatal("unbounded pending batch")}
+    q.r1TX.packing=true
+    head:=q.Peek()
+    if head!=&first.frames[0] || q.Peek()!=head || q.r1Space()!=n {t.Fatal("handoff")}
+    // Fill the pending queue before serializing even the first descriptor.
+    push(makeBatch(2))
+    for id:=byte(1);id<=2;id++ {
+        for i:=range n {
+            f:=q.Peek()
+            if f==nil || len(f.Data)!=64 || f.Data[0]!=id || f.Data[1]!=byte(i) {t.Fatal("order",id,i)}
+            q.Pop()
+            if i==3 {
+                q.r1EndSend()
+                if id==1 && (q.r1Space()!=0 || head.Data==nil) {t.Fatal("partial turn returned credits twice")}
+                q.r1TX.packing=true
+            }
+        }
+        if id==1 && head.Data==nil {t.Fatal("recycled before serialization")}
+        q.r1EndSend()
+        if id==1 {
+            if head.Data!=nil {t.Fatal("not recycled")}
+            q.r1TX.packing=true
+            if q.Peek()==nil {t.Fatal("lost second batch")}
+            push(r1TestBatch([][]byte{{3}}))
+        }
+    }
+    if f:=q.Peek();f==nil || f.Data[0]!=3 {t.Fatal("lost scalar suffix")}
+    q.Pop()
+    if q.Peek()!=nil || q.r1Space()!=n {t.Fatal("queue failed to drain")}
+}
