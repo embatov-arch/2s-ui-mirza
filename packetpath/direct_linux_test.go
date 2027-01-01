@@ -19,7 +19,8 @@ func testNQDirectGSO(t *testing.T,raw *oobConn,receiver *net.UDPConn) {
 	if raw.remoteAddr==nil {
 		lo,err:=net.InterfaceByName("lo")
 		if err!=nil {t.Fatal(err)}
-		oob=PacketInfo{Addr:normalizedAddrPort(receiver.LocalAddr()).Addr(),IfIndex:uint32(lo.Index)}.OOB()
+		info:=PacketInfo{Addr:normalizedAddrPort(receiver.LocalAddr()).Addr(),IfIndex:uint32(lo.Index)}
+		oob=info.OOB()
 	}
 	original:=bytes.Clone(oob)
 	segments:=[][]byte{bytes.Repeat([]byte{0x81},100),bytes.Repeat([]byte{0x52},100),[]byte("tail")}

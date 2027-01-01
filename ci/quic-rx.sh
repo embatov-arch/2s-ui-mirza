@@ -5,7 +5,8 @@ mkdir -p out
 # Compare against the last working source if the immediate parent could not build.
 NQ_BASE=$(git rev-parse HEAD^)
 case "$NQ_BASE" in
-  dffa8baaf21c214c753503eb53533219510ea472|aa33a901f483ace52d8863d79d138285c94e631c) NQ_BASE=$(git rev-parse HEAD~2);;
+  dffa8baaf21c214c753503eb53533219510ea472) NQ_BASE=$(git rev-parse HEAD~2);;
+  aa33a901f483ace52d8863d79d138285c94e631c|d4848c45e7b4eefd67d19bea5173e2ce1c3abbe5) NQ_BASE=e061244ce36019c9400f2f96f2988e31a54c8b94;;
 esac
 export NQ_BASE
 python3 - <<'PY'
