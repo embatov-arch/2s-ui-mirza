@@ -95,6 +95,13 @@ edit(sock,'var sendErr error\n\t\tif direct {','''var sendErr error
     if direct {''')
 
 main = out/'meter-main.go'
+edit(main, 'g0,r0,o0,i0 := q.LabCounts()', '''g0,r0,o0,i0 := q.LabCounts()
+    direct0,single0:=q.NQGROPackets(),q.NQDirectSingles()''')
+edit(main, 'gs,gr,out,in:=q.LabCounts()', r'''gs,gr,out,in:=q.LabCounts()
+    direct,singles:=q.NQGROPackets()-direct0,q.NQDirectSingles()-single0
+    if !tx {
+        fmt.Printf("NQPATH gro_packets=%d direct_singles=%d received_unique=%d\n",direct,singles,count/size)
+    }''')
 edit(main, '"runtime"', '"runtime"\n "runtime/pprof"')
 edit(main, 'frames:=v.Frames','frames:=v.Frames\n verifyStart:=q.LabVerifyStart()')
 edit(main, 'deliveries.Add(1)','deliveries.Add(1)\n q.LabVerifyEnd(verifyStart,len(frames))')
@@ -134,6 +141,6 @@ edit(peer,'uint64_t id,tail;', 'unsigned long long verify_start=nq_tick(); uint6
 edit(peer,'deliveries++;', 'deliveries++; nq_tock(12,verify_start,1);')
 edit(peer,'double cpu=cpu_time(); lab_enabled=1;', 'nq_begin(); double cpu=cpu_time(); lab_enabled=1;')
 edit(peer,'cpu=cpu_time()-cpu; lab_finish(p->ssl);','cpu=cpu_time()-cpu; nq_end(argv[4],argv[2]); lab_finish(p->ssl);')
-edit(out/'run.py','if line.startswith(("CIPHER ","METER ")):','''if line.startswith(("STAGE ","USAGE ")):
+edit(out/'run.py','if line.startswith(("CIPHER ","METER ")):','''if line.startswith(("STAGE ","USAGE ","NQPATH ")):
                         print(prefix,line,flush=True)
                     if line.startswith(("CIPHER ","METER ")):''')

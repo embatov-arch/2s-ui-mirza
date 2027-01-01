@@ -191,3 +191,62 @@ func(b *PacketBuffer) R1Release(){
  if n<0{panic("datagram released twice")}
  if n==0{b.r1Recycle()}
 }
+
+// NQGRO is a range of segments of one received UDP message. The socket
+// reader already owns a separate buffer for segment zero. Subsequent
+// segments have one reservation each on the spill block, made by r1Split.
+// After handoff only the connection materializes individual PacketBuffers.
+type NQGRO struct {
+	first Packet
+	block *r1GROBlock
+	tail []byte
+	step, next, end int
+}
+
+// Peek is valid until the reader advances. Only native, non-expanding GRO
+// messages can move to a connection without running a codec per segment.
+func (c *oobConn) NQPeekGRO() ([]byte,int) {
+	g:=c.r1
+	if g==nil || g.shared==nil || g.index!=0 || g.step<=0 {return nil,0}
+	return g.pending.Data,g.step
+}
+
+// Called once, by the listener, only after admission to the active path.
+func (c *oobConn) NQTakeGRO(first Packet) NQGRO {
+	g:=c.r1
+	b:=NQGRO{first:first,block:g.shared,tail:g.pending.Data,step:g.step,
+		end:1+(len(g.pending.Data)+g.step-1)/g.step}
+	g.pending=Packet{}
+	g.step,g.index,g.shared=0,0,nil
+	return b
+}
+
+func (b *NQGRO) Len() int {return b.end-b.next}
+
+// Split the ownership range under the receive lock. The detached views are
+// disjoint and can be created outside the lock, within the normal ACK budget.
+func (b *NQGRO) Prefix(limit int) NQGRO {
+	if limit<=0 || b.Len()==0 {return NQGRO{}}
+	part:=*b
+	part.end=min(b.end,b.next+limit)
+	b.next=part.end
+	b.first.Buffer=nil
+	b.first.Data=nil
+	if b.next==b.end {*b=NQGRO{}}
+	return part
+}
+
+func (b *NQGRO) Pop() Packet {
+	i:=b.next
+	b.next++
+	p:=b.first
+	if i>0 {
+		off:=(i-1)*b.step
+		end:=min(off+b.step,len(b.tail))
+		p.Data=b.tail[off:end:end]
+		p.Buffer=&b.block.views[i-1]
+		*p.Buffer=PacketBuffer{Data:p.Data,refCount:1,r1Owner:b.block}
+	}
+	if b.next==b.end {*b=NQGRO{}}
+	return p
+}

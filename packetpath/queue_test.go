@@ -357,3 +357,26 @@ func TestR1OwnedHandoff(t *testing.T) {
     q.Pop()
     if q.Peek()!=nil || q.r1Space()!=n {t.Fatal("queue failed to drain")}
 }
+
+func TestR1NQDirectSingle(t *testing.T) {
+	w:=&nqTestWriter{allow:true}
+	h:=newSendQueue(w).(*sendQueue)
+	send:=func(text string,step uint16){
+		b:=udp.GetPacketBuffer()
+		b.Data=append(b.Data,text...)
+		h.sendR1Entry(queueEntry{buf:b,gsoSize:step,ecn:protocol.ECT0,nqDirect:true})
+	}
+	send("ack",3)
+	if w.calls!=1 || len(w.writes)!=1 || w.steps[0]!=0 || w.writes[0]!="ack" {t.Fatal("single used GSO")}
+	w.allow=false
+	send("blocked",0)
+	first:=<-h.queue
+	w.allow=true
+	send("later",0)
+	if w.calls!=2 || len(h.queue)!=1 {t.Fatal("single passed blocked writer")}
+	if err:=h.writeR1Ready(first);err!=nil {t.Fatal(err)}
+	if len(h.queue)>0 {if err:=h.writeR1Ready(<-h.queue);err!=nil {t.Fatal(err)}}
+	if len(w.writes)!=3 || w.writes[1]!="blocked" || w.writes[2]!="later" || h.r1Pending.Load()!=0 {
+		t.Fatal("lost, reordered or duplicate write",w.writes)
+	}
+}

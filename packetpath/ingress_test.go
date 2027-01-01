@@ -2,6 +2,7 @@ package quic
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -215,4 +216,81 @@ func TestR1NQReadyTurn(t *testing.T) {
     if !nqTakeWake(wake) || nqTakeWake(wake) {t.Fatal("notification replayed")}
     wake<-struct{}{}
     if !nqTakeWake(wake) {t.Fatal("next notification lost")}
+}
+
+func TestR1NQGROConnectionBoundary(t *testing.T) {
+	first:=[]byte{0x40,1,1}
+	for _,tc:=range []struct{tail []byte; want bool}{
+		{[]byte{0x40,1,2,0x40,1},true},
+		{[]byte{0x40,1,2,0x40,2},false},
+		{[]byte{0x40,1,2,0x40},false},
+		{[]byte{0x40,1,2,0xc0,1},false},
+		{[]byte{0,1,2},false},
+	} {
+		if nqSameConnection(first,tc.tail,3,1)!=tc.want {t.Fatal(tc.tail)}
+	}
+}
+
+// Exercise the native socket through an actual listener lookup, without
+// a timing assumption about when the consumer takes the first prefix.
+func TestR1NQDirectGRO(t *testing.T) {
+	t.Setenv("QUIC_GO_DISABLE_GSO","false")
+	open:=func()udp.Conn{
+		pc,err:=net.ListenUDP("udp4",&net.UDPAddr{IP:net.IPv4(127,0,0,1)})
+		if err!=nil {t.Fatal(err)}
+		t.Cleanup(func(){pc.Close()})
+		c,err:=udp.Wrap(pc,false,1500)
+		if err!=nil {t.Fatal(err)}
+		return c
+	}
+	rx,tx:=open(),open()
+	reader,ok:=rx.(nqGROReader)
+	if !ok || !tx.Capabilities().GSO {t.Skip("no native UDP segmentation")}
+	const step=128
+	count:=maxPacketsToProcess+4
+	raw:=make([]byte,step*count-5)
+	for i:=range count {raw[i*step]=0x40; raw[i*step+1]=1; raw[i*step+2]=byte(i)}
+	for _,mode:=range []string{"drain","migrate","close"} {
+		old:=r1TestPath()
+		old.config=&Config{EnableDatagrams:true}
+		old.id=7
+		tr:=&Transport{connIDLen:1,handlers:map[protocol.ConnectionID]packetHandler{
+			protocol.ParseConnectionID([]byte{1}):old,
+		}}
+		if err:=rx.SetReadDeadline(time.Now().Add(time.Second));err!=nil {t.Fatal(err)}
+		if n,err:=tx.WritePacket(raw,rx.LocalAddr(),nil,step,protocol.ECNNon);err!=nil || n!=len(raw) {t.Fatal(n,err)}
+		first,err:=rx.ReadPacket()
+		if err!=nil {t.Fatal(err)}
+		if _,stride:=reader.NQPeekGRO();stride==0 {first.Buffer.Release();t.Skip("no GRO on loopback")}
+		q:=&old.receivedPackets
+		if !tr.nqDispatchGRO(reader,first) || q.Empty() || !q.main.Empty() || len(old.notifyReceivedPacket)!=1 {
+			t.Fatal("direct group did not wake the connection")
+		}
+		if _,stride:=reader.NQPeekGRO();stride!=0 {t.Fatal("reader retained the group")}
+		var items [maxPacketsToProcess]r1Input
+		n:=q.r1Take(items[:])
+		if n!=maxPacketsToProcess {t.Fatal("wrong turn size",n)}
+		for i,item:=range items[:n] {
+			if item.packet.data[2]!=byte(i) || item.path!=activePathID {t.Fatal("wrong prefix",i)}
+		}
+		r1DiscardInputs(items[:n])
+		old.r1QueueGroup([]udp.Packet{r1TestInput(1,byte(count))})
+		if mode=="close" {
+			q.Clear()
+			if !q.Empty(){t.Fatal("retained GRO suffix")}
+			continue
+		}
+		wantPath:=pathID(activePathID)
+		if mode=="migrate" {
+			q.SwapActive(&pathReceiver{Conn:old.Conn,id:9})
+			wantPath=old.id
+		}
+		got:=q.r1Take(items[:])
+		if got!=count-n+1 || !q.Empty() {t.Fatal("lost suffix",mode,got)}
+		for i,item:=range items[:got] {
+			if item.path!=wantPath || item.packet.data[2]!=byte(n+i) {t.Fatal("suffix reordered",mode,i)}
+			if n+i==count-1 && len(item.packet.data)!=step-5 {t.Fatal("truncated tail")}
+		}
+		r1DiscardInputs(items[:got])
+	}
 }

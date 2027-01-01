@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"sync/atomic"
 
+	"github.com/sagernet/quic-go/internal/protocol"
 	"github.com/sagernet/quic-go/internal/udp"
 	"github.com/sagernet/quic-go/internal/wire"
 )
@@ -82,13 +83,14 @@ func R1IngressDrops() uint64 {return r1IngressDrops.Load()}
 func (r *pathReceiver) r1QueueGroup(group []udp.Packet) {
 	q:=&r.receivedPackets
 	q.mx.Lock()
+	notify:=q.nqEmptyLocked()
 	n:=0
 	for _,p:=range group {
 		if !q.r1PushLocked(r1Incoming(p),r) {break}
 		n++
 	}
 	q.mx.Unlock()
-	if n>0 {
+	if n>0 && notify {
 		select { case r.notifyReceivedPacket<-struct{}{}: default: }
 	}
 	for _,p:=range group[n:] { r.r1DropIncoming(r1Incoming(p)) }
@@ -104,13 +106,26 @@ type r1Input struct {
 func (q *receivedPacketQueue) r1Take(dst []r1Input) int {
 	q.mx.Lock()
 	n:=0
-	for i:=range dst {
+	// Preserve side-path priority, then the direct prefix, then any
+	// packets that arrived after it. Only this loop switches paths.
+	for n<len(dst) && !q.side.Empty() {
+		p,path,_:=q.r1PopLocked()
+		dst[n]=r1Input{packet:p,path:path}
+		n++
+	}
+	start:=n
+	part:=q.nqGRO.Prefix(len(dst)-n)
+	n+=part.Len()
+	for n<len(dst) {
 		p,path,ok:=q.r1PopLocked()
 		if !ok {break}
-		dst[i]=r1Input{packet:p,path:path}
+		dst[n]=r1Input{packet:p,path:path}
 		n++
 	}
 	q.mx.Unlock()
+	for i:=start;part.Len()>0;i++ {
+		dst[i]=r1Input{packet:r1Incoming(part.Pop()),path:activePathID}
+	}
 	return n
 }
 
@@ -119,4 +134,59 @@ func r1DiscardInputs(rest []r1Input) {
 		item.packet.buffer.Decrement()
 		item.packet.buffer.MaybeRelease()
 	}
+}
+
+// A listener can serve many connections. Only transfer an entire raw GRO
+// message if every short header selects the same connection. Never read a
+// shared socket from two goroutines, or bypass a codec or interceptor.
+type nqGROReader interface {
+	NQPeekGRO() ([]byte,int)
+	NQTakeGRO(udp.Packet) udp.NQGRO
+}
+
+func nqSameConnection(first,tail []byte,step,cidLen int) bool {
+	if step<=cidLen || len(first)!=step || len(tail)==0 ||
+		wire.IsLongHeaderPacket(first[0]) || !wire.IsPotentialQUICPacket(first[0]) {return false}
+	id:=first[1:1+cidLen]
+	for len(tail)>0 {
+		n:=min(step,len(tail))
+		if n<=cidLen || wire.IsLongHeaderPacket(tail[0]) || !wire.IsPotentialQUICPacket(tail[0]) ||
+			!bytes.Equal(tail[1:1+cidLen],id) {return false}
+		tail=tail[n:]
+	}
+	return true
+}
+
+var nqGROPackets atomic.Uint64
+func NQGROPackets() uint64 {return nqGROPackets.Load()}
+
+// Both wrappedConn and a migrated path embed or implement pathReceiver.
+func (r *pathReceiver) nqReceiver() *pathReceiver {return r}
+
+func (t *Transport) nqDispatchGRO(reader nqGROReader,p udp.Packet) bool {
+	tail,step:=reader.NQPeekGRO()
+	if step==0 || !nqSameConnection(p.Data,tail,step,t.connIDLen) {return false}
+	id,err:=wire.ParseConnectionID(p.Data,t.connIDLen)
+	if err!=nil {return false}
+	handler,_:=(*packetHandlerMap)(t).Get(id)
+	owner,ok:=handler.(interface{nqReceiver() *pathReceiver})
+	if !ok {return false}
+	r:=owner.nqReceiver()
+	if r.config==nil || !r.config.EnableDatagrams {return false}
+	q:=&r.receivedPackets
+	n:=1+(len(tail)+step-1)/step
+	q.mx.Lock()
+	if q.active!=r || !q.nqEmptyLocked() || n>protocol.MaxConnUnprocessedPackets {
+		q.mx.Unlock()
+		return false
+	}
+	q.nqGRO=reader.NQTakeGRO(p)
+	q.mx.Unlock()
+	nqGROPackets.Add(uint64(n))
+	select {case r.notifyReceivedPacket<-struct{}{}:default:}
+	return true
+}
+
+func (q *receivedPacketQueue) nqEmptyLocked() bool {
+	return q.nqGRO.Len()==0 && q.main.Empty() && q.side.Empty()
 }

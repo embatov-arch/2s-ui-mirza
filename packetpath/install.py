@@ -222,11 +222,17 @@ group = group[:a]+'''same := series.record(size)
             // NQ aggregate end
         }
         c.sendQueue.sendR1Entry(queueEntry{buf:buf, gsoSize:series.step, ecn:ecn, r1Tail:series.tail,
-            nqDirect:c.handshakeConfirmed && c.datagramQueue.r1TX.next!=nqGroupStart})
+            nqDirect:c.handshakeConfirmed && c.config.EnableDatagrams &&
+                (c.datagramQueue.r1TX.next!=nqGroupStart || series.count==1)})
         series = r1Series{}
         nqGroupStart=c.datagramQueue.r1TX.next
         '''+group[b:]
 save(conn,text[:start]+group+text[end:])
+replace(conn,'''c.registerPackedShortHeaderPacket(p, ecn, now)
+	c.sendQueue.Send(buf, 0, ecn)
+	return nil''','''c.registerPackedShortHeaderPacket(p, ecn, now)
+    c.sendQueue.sendR1Entry(queueEntry{buf:buf,ecn:ecn,nqDirect:c.config.EnableDatagrams})
+    return nil''')
 replace(udp/'conn.go','type Capabilities struct {','type Capabilities struct {\n\tR1GSOOverhead protocol.ByteCount')
 replace(udp/'conn_linux.go','return serr.Err == unix.EIO || serr.Err == unix.EINVAL',
         '''return serr.Err == unix.EIO || serr.Err == unix.EINVAL ||
@@ -255,11 +261,13 @@ func (c *codecConn) r1Decode(p udp.Packet) (udp.Packet,bool) {
 
 replace(transport,'func (t *Transport) listen(conn udp.Conn) {','''func (t *Transport) listen(conn udp.Conn) {
     reader,_:=conn.(r1ReadyReader)
+    groReader,_:=conn.(nqGROReader)
     var group [64]udp.Packet''')
 s=transport.read_text()
 a=s.index('t.handlePacket(receivedPacket{')
 b=s.index('\n\t\t})',a)+len('\n\t\t})')
-save(transport,s[:a]+'''if reader!=nil {
+save(transport,s[:a]+'''if groReader!=nil && t.nqDispatchGRO(groReader,p) {continue}
+    if reader!=nil {
         if n:=reader.R1DrainReady(group[1:]); n>0 {
             group[0]=p
             t.r1DispatchReady(group[:n+1])
@@ -270,6 +278,23 @@ save(transport,s[:a]+'''if reader!=nil {
     t.handlePacket(r1Incoming(p))'''+s[b:])
 
 incoming=q/'received_packet_queue.go'
+replace(incoming,'import (','import (\n "github.com/sagernet/quic-go/internal/udp"')
+replace(incoming,'type receivedPacketQueue struct {','type receivedPacketQueue struct {\n nqGRO udp.NQGRO')
+replace(incoming,'q.main.Len() >= protocol.MaxConnUnprocessedPackets',
+        'q.main.Len()+q.nqGRO.Len() >= protocol.MaxConnUnprocessedPackets')
+replace(incoming,'return q.main.Empty() && q.side.Empty()', 'return q.nqEmptyLocked()')
+replace(incoming,'''for !q.main.Empty() {
+		q.side.PushBack''','''for q.nqGRO.Len()>0 {
+        q.side.PushBack(sidePacket{receivedPacket:r1Incoming(q.nqGRO.Pop()),source:prev})
+    }
+    for !q.main.Empty() {
+		q.side.PushBack''')
+replace(incoming,'''for !q.main.Empty() {
+		p := q.main.PopFront()''','''for q.nqGRO.Len()>0 {
+        q.nqGRO.Pop().Buffer.Release()
+    }
+    for !q.main.Empty() {
+		p := q.main.PopFront()''')
 replace(incoming,'if source == q.active {','''return q.r1PushLocked(p,source)
 }
 func (q *receivedPacketQueue) r1PushLocked(p receivedPacket,source *pathReceiver) bool {
@@ -454,7 +479,21 @@ replace(reno,'return c.pacer.TimeUntilSend(c.pacingRate())',
 
 # Preserve immediate byte accounting for anti-amplification and congestion
 # control. Only the public counters and the alarm are published at turn end.
-replace(sent,'type sentPacketHandler struct {','type sentPacketHandler struct {\n\tnq nqSendWindow')
+replace(sent,'type sentPacketHandler struct {','type sentPacketHandler struct {\n\tnq nqSendWindow\n nqFree []*packet')
+replace(sent,'p := getPacket()', 'p := h.nqAcquirePacket()')
+replace(sent,'putPacket(p.packet)', 'h.nqRecyclePacket(p.packet)')
+hist=ack/'sent_packet_history.go'
+# Remove and DeclareLost keep slot zero live whenever the slice isn't empty.
+# Removing any other slot cannot empty the prefix, even with ACK gaps.
+s=hist.read_text()
+a=s.index('// clean up all skipped packets directly before this packet number')
+b=s.index('if len(h.packets) > 0 && h.packets[0] == nil',a)
+save(hist,s[:a]+'''if idx==0 {h.cleanupStart()}
+    '''+s[b:])
+replace(hist,'''if len(h.packets) > 0 {
+		h.packets = append(h.packets, make([]*packet, pn-h.highestPacketNumber-1)...)''',
+        '''if len(h.packets)>0 && pn>h.highestPacketNumber+1 {
+        h.packets=append(h.packets,make([]*packet,pn-h.highestPacketNumber-1)...)''')
 replace(sent,'''h.bytesSent += size
 	h.connStats.BytesSent.Add(uint64(size))
 	h.connStats.PacketsSent.Add(1)

@@ -36,6 +36,14 @@ func testNQDirectGSO(t *testing.T,raw *oobConn,receiver *net.UDPConn) {
 		p.Buffer.Release()
 		if !ok {t.Fatal("wrong native segment or ECN")}
 	}
+	single:=[]byte("one control packet")
+	if !raw.R1TryWritePacket(single,receiver.LocalAddr(),oob,0,protocol.ECT0) {t.Fatal("single send failed")}
+	p,err:=r.ReadPacket()
+	if err!=nil {t.Fatal(err)}
+	defer p.Buffer.Release()
+	if !bytes.Equal(p.Data,single) || p.ECN!=protocol.ECT0 || R1GSOGroups.Load()!=start+1 {
+		t.Fatal("single send changed payload, ECN or GSO count")
+	}
 }
 
 func TestR1NQNativeDirectGSO(t *testing.T) {

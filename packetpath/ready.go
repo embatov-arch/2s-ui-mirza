@@ -35,8 +35,10 @@ func (s *r1Series) record(size protocol.ByteCount) bool {
 // one nonblocking socket operation. Retain the readiness worker for a busy
 // socket, a separate tail, a codec, or a GSO failure.
 var nqDirectWrites atomic.Uint64
+var nqDirectSingles atomic.Uint64
 
 func NQDirectWrites() uint64 { return nqDirectWrites.Load() }
+func NQDirectSingles() uint64 {return nqDirectSingles.Load()}
 
 type nqDirectWriter interface {
 	nqTryWriteDirect([]byte,uint16,protocol.ECN) bool
@@ -55,12 +57,13 @@ func (c *sconn) nqTryWriteDirect(p []byte,step uint16,ecn protocol.ECN) bool {
 }
 
 func (h *sendQueue) nqTryDirect(e queueEntry) bool {
-	if !e.nqDirect || e.gsoSize==0 || e.r1Tail!=0 ||
-		len(e.buf.Data)<=int(e.gsoSize) || h.r1Pending.Load()!=0 { return false }
+	if !e.nqDirect || e.r1Tail!=0 || h.r1Pending.Load()!=0 || len(e.buf.Data)==0 {return false}
 	select {case <-h.runStopped: return false; default:}
+	step:=e.gsoSize
+	if len(e.buf.Data)<=int(step) {step=0}
 	w,ok:=h.conn.(nqDirectWriter)
-	if !ok || !w.nqTryWriteDirect(e.buf.Data,e.gsoSize,e.ecn) { return false }
-	nqDirectWrites.Add(1)
+	if !ok || !w.nqTryWriteDirect(e.buf.Data,step,e.ecn) {return false}
+	if step==0 {nqDirectSingles.Add(1)} else {nqDirectWrites.Add(1)}
 	e.buf.Release()
 	return true
 }

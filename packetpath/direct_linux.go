@@ -14,7 +14,7 @@ import (
 // group, which the caller then gives to the normal writable-socket path.
 func (c *oobConn) R1TryWritePacket(b []byte,addr net.Addr,oob []byte,step uint16,ecn protocol.ECN) bool {
 	if c.r1==nil || c.segmentWriter!=nil || !c.Capabilities().GSO ||
-		step==0 || len(b)<=int(step) { return false }
+		len(b)<=int(step) { return false }
 	n,_:=c.r1WritePacket(b,addr,oob,step,ecn,true)
 	return n>0
 }
