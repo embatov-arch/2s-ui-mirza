@@ -2,6 +2,12 @@
 # The lab builder archives pristine box HEAD and applies both packet paths.
 set -euo pipefail
 mkdir -p out
+# The first NQ revision did not compile. Skip it only when it is the parent.
+NQ_BASE=$(git rev-parse HEAD^)
+if [[ "$NQ_BASE" == dffa8baaf21c214c753503eb53533219510ea472 ]]; then
+  NQ_BASE=$(git rev-parse HEAD~2)
+fi
+export NQ_BASE
 python3 - <<'PY'
 from pathlib import Path
 src = Path('transport-lab/direct/main.go').read_text()
@@ -13,7 +19,8 @@ def edit(text,old,new):
     return text.replace(old,new)
 
 # Both endpoints use the same validated borrowed receiver and sequence
-# checks. The lab builder takes the parent packet path for the first run.
+# checks. The report and builder use the same baseline revision.
+builder=edit(builder,'git archive HEAD^ packetpath','git archive "$NQ_BASE" packetpath')
 src=edit(src,'var total,duplicates,deliveries atomic.Int64',
     'var total,duplicates,deliveries,borrowed atomic.Int64')
 src=edit(src,'check(c.R1ConsumeDatagrams(ctx,func(frames [][]byte) error {',
@@ -48,10 +55,10 @@ Path('out/rx-build.sh').write_text(builder)
 PY
 bash out/rx-build.sh
 command -v ethtool || (sudo apt-get update -qq && sudo apt-get install -y ethtool)
-echo "Parent $(git rev-parse --short HEAD^) vs NQ $(git rev-parse --short HEAD). UP samples Go sender CPU. DN has no profiler." | tee out/results.txt
+echo "Baseline $(git rev-parse --short "$NQ_BASE") vs NQ $(git rev-parse --short HEAD). UP samples Go sender CPU. DN has no profiler." | tee out/results.txt
 for variant in before after; do
   cp "out/$variant" out/probe
-  if [[ $variant == after ]]; then label=NQ; else label=parent; fi
+  if [[ $variant == after ]]; then label=NQ; else label=baseline; fi
   echo "$variant, 3s per direction, CPUs $(nproc), 1100-byte DATAGRAMs, uncapped" | tee -a out/results.txt
   sudo timeout -k 5s 45s python3 -u out/run.py --datagrams-only quic 2>&1 | sed -u "s/^quic /$label /" | tee -a out/results.txt
   mv out/nq-cpu.pprof "out/$variant.pprof"
@@ -60,7 +67,7 @@ for variant in before after; do
 done
 test "$(grep -cE '^RECEIVE in_place=[1-9][0-9]* ' out/results.txt || true)" -eq 4
 # Require a unique delivery report with no replay in all four measurements.
-for label in parent NQ; do
+for label in baseline NQ; do
   for direction in UP DN; do
     grep -Eq "^$label $direction unique=[1-9][0-9]* duplicates=0 batches=" out/results.txt
   done

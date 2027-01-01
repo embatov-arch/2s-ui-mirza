@@ -1,9 +1,6 @@
 package ackhandler
 
-import (
-	"github.com/sagernet/quic-go/internal/monotime"
-	"github.com/sagernet/quic-go/internal/protocol"
-)
+import "github.com/sagernet/quic-go/internal/monotime"
 
 // Only the connection loop touches this state. Per-packet flight accounting,
 // packet numbers, ECN and congestion-window checks stay in the normal path.

@@ -130,7 +130,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
@@ -150,7 +150,7 @@ jobs:
             ci/go.env
       - name: Test only the affected package
         run: bash build.sh unit
-      - name: Compare NQ with the parent and profile the upload senders
+      - name: Compare NQ with the baseline and profile the upload senders
         if: env.QUIC_DIRECT == 'true'
         run: bash ci/quic-rx.sh
       - name: Fetch the standalone ngtcp2 reference from 61c9efa
