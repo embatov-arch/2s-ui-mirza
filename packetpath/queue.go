@@ -234,36 +234,6 @@ func (h *datagramQueue) addR1(ctx context.Context, batch R1DatagramBatch, curren
 	return 0,nil
 }
 
-// As in Linux UDP __skb_recv_udp (net/ipv4/udp.c), move the whole
-// ready queue to the sole reader. No payload copy, timer or fill target.
-// Recycle the descriptor slice after processing, as in NATS ipQueue
-// (nats-io/nats-server, server/ipqueue.go, pop/recycle). With one reader
-// the previous vector is available directly without a shared pool.
-func (c *Conn) R1ReceiveDatagrams(ctx context.Context, reuse [][]byte) ([][]byte,error) {
-	if !c.config.EnableDatagrams {return nil,errors.New("datagram support disabled")}
-	return c.datagramQueue.receiveR1(ctx,reuse)
-}
-
-func (h *datagramQueue) receiveR1(ctx context.Context, reuse [][]byte) ([][]byte,error) {
-	clear(reuse)
-	for {
-		if err:=context.Cause(ctx);err!=nil {return nil,err}
-		h.rcvMx.Lock()
-		if len(h.rcvQueue)>0 {
-			ready:=h.rcvQueue
-			h.rcvQueue=reuse[:0]
-			h.rcvMx.Unlock()
-			return ready,nil
-		}
-		h.rcvMx.Unlock()
-		select {
-		case <-h.rcvd:
-		case <-h.closed: return nil,h.closeErr
-		case <-ctx.Done(): return nil,context.Cause(ctx)
-		}
-	}
-}
-
 // Count drops at the shared QUIC queue separately from full UDP sessions.
 var r1QueueDrops atomic.Uint64
 func R1QueueDrops()uint64 {return r1QueueDrops.Load()}
@@ -273,10 +243,13 @@ func R1QueueDrops()uint64 {return r1QueueDrops.Load()}
 type r1ReceiveWindow struct {
 	pending [][]byte
 	collect bool
+	reader atomic.Pointer[r1DatagramReader]
+	scalarReaders int // protected by rcvMx
 }
 
 func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
 	w:=&h.r1RX
+	if w.collect && w.pending==nil {w.pending=make([][]byte,0,maxPacketsToProcess)}
 	w.pending=append(w.pending,f.Data)
 	if !w.collect || len(w.pending)==maxPacketsToProcess {h.r1Publish()}
 }
@@ -287,27 +260,35 @@ func (h *datagramQueue) r1EndReceive() {
 }
 
 func (h *datagramQueue) r1Publish() {
-	group:=h.r1RX.pending
+	w:=&h.r1RX
+	group:=w.pending
 	if len(group)==0 {return}
+	// The connection loop owns the descriptors, the downstream session
+	// may keep each payload. The next turn can reuse the vector immediately.
+	if d:=w.reader.Load(); d!=nil && d.active {
+		if d.ctx.Err()==nil {
+			err:=d.consume(group)
+			clear(group)
+			w.pending=group[:0]
+			if err!=nil { h.r1FinishReader(d,err) }
+			return
+		}
+		h.r1FinishReader(d,context.Cause(d.ctx))
+	}
+
+	// Until the consumer is installed (including authentication), or for
+	// users of the standard ReceiveDatagram API, retain the bounded inbox.
 	h.rcvMx.Lock()
 	n:=min(len(group),maxDatagramRcvQueueLen-len(h.rcvQueue))
-	swapped:=len(h.rcvQueue)==0 && n==len(group)
-	if swapped {
-		// Transfer the descriptor vector itself on the common empty inbox.
-		h.rcvQueue,h.r1RX.pending=group,h.rcvQueue[:0]
-	} else {
-		h.rcvQueue=append(h.rcvQueue,group[:n]...)
-		h.r1RX.pending=group[:0]
-	}
+	h.rcvQueue=append(h.rcvQueue,group[:n]...)
 	if n>0 {h.r1SignalReader()}
 	h.rcvMx.Unlock()
-	// The transferred vector belongs to the reader. Only clear a vector
-	// still owned by this producer. Log drops outside the critical section.
 	if n<len(group) {
 		r1QueueDrops.Add(uint64(len(group)-n))
 		for _,data:=range group[n:] {h.r1LogDrop(data)}
 	}
-	if !swapped {clear(group)}
+	clear(group)
+	w.pending=group[:0]
 }
 
 func (h *datagramQueue) r1SignalReader() {

@@ -85,7 +85,7 @@ func TestR1BurstOwnership(t *testing.T) {
 	p.R1EndDatagrams()
 	h.r1EndReceive()
 	if len(h.rcvd)!=1 {t.Fatal("no wakeup at end of turn")}
-	out,err:=h.receiveR1(context.Background(),nil)
+	out,err:=r1ReadScalar(h,maxPacketsToProcess-1)
 	if err!=nil || len(out)!=maxPacketsToProcess-1 {t.Fatal("lost batch",err)}
 	for i,b:=range out {
 		if len(b)!=1100 || cap(b)!=len(b) || b[0]!=byte(i+1) {t.Fatal("aliased payload",i)}
@@ -97,7 +97,7 @@ func TestR1BurstOwnership(t *testing.T) {
 	h.r1RX.collect=true
 	for i:=0;i<3;i++ {h.HandleDatagramFrame(&wire.DatagramFrame{Data:[]byte{byte(i+2)}})}
 	h.r1EndReceive()
-	next,err:=h.receiveR1(context.Background(),out)
+	next,err:=r1ReadScalar(h,maxDatagramRcvQueueLen)
 	if err!=nil || len(next)!=maxDatagramRcvQueueLen || R1QueueDrops()-before!=2 || next[len(next)-1][0]!=2 {
 		t.Fatal("wrong overflow or stale buffer")
 	}

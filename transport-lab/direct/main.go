@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"fmt"
 	"net"
 	"os"
@@ -69,18 +70,30 @@ func main() {
 		check(c.SendDatagram([]byte{1}))
 	}
 	if !c.ConnectionState().GSO || time.Now().After(start) {panic("GSO unavailable or late setup")}
-	var total atomic.Int64
+	var total,duplicates,deliveries atomic.Int64
 	var count int64
 	if !tx {
+		// Track identities independently of arrival order. The bitmap is
+		// owned by the one consumer and grows without limiting the sender.
+		seen:=make([]uint64,1<<16)
 		go func(){
-			var frames [][]byte
-			for {
-				v,e:=c.R1ReceiveDatagrams(ctx,frames)
-				check(e)
-				for _,d:=range v {if len(d)!=size {panic("DATAGRAM length changed")}}
-				total.Add(int64(len(v)*size))
-				frames=v
-			}
+			check(c.R1ConsumeDatagrams(ctx,func(frames [][]byte) error {
+				fresh:=0
+				for _,d:=range frames {
+					if len(d)!=size {return fmt.Errorf("DATAGRAM length changed")}
+					id:=binary.LittleEndian.Uint64(d)
+					if binary.LittleEndian.Uint64(d[size-8:]) != ^id {return fmt.Errorf("DATAGRAM marker mismatch")}
+					idx:=int(id>>6)
+					for idx>=len(seen) {seen=append(seen,make([]uint64,len(seen))...)}
+					bit:=uint64(1)<<(id&63)
+					if seen[idx]&bit!=0 {duplicates.Add(1); continue}
+					seen[idx]|=bit
+					fresh++
+				}
+				total.Add(int64(fresh*size))
+				deliveries.Add(1)
+				return nil
+			}))
 		}()
 	}
 	time.Sleep(time.Until(start))
@@ -92,7 +105,11 @@ func main() {
 		for time.Now().Before(end) {
 			b:=q.NewR1DatagramBatch(batch)
 			data:=b.R1Storage(size*batch)
+			id:=uint64(count/size)
 			for len(data)>0 {
+				binary.LittleEndian.PutUint64(data,id)
+				binary.LittleEndian.PutUint64(data[size-8:size],^id)
+				id++
 				b.Append(data[:size:size])
 				data=data[size:]
 			}
@@ -106,6 +123,7 @@ func main() {
 		count=total.Load()
 	}
 	cpuEnd,allocEnd,objectsEnd:=usage()
+	if !tx {fmt.Printf("UNIQUE %d DUPLICATES %d DELIVERIES %d\n",count/size,duplicates.Load(),deliveries.Load())}
 	gs,gr,out,in:=q.LabCounts()
 	fmt.Printf("GROUPS %d %d %d %d\n",gs-g0,gr-r0,out-o0,in-i0)
 	fmt.Printf("DROPS %d\n",q.R1QueueDrops()-d0)

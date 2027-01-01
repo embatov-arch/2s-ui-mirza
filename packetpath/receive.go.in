@@ -24,14 +24,13 @@ type r1Decoder struct {
 }
 
 func r1Receive(ctx context.Context, conn *quic.Conn, lookup r1Lookup) error {
-	var frames [][]byte
-	var err error
-	for {
-		frames, err = conn.R1ReceiveDatagrams(ctx, frames)
-		if err != nil { return E.Cause(err, "receive message") }
+	// Invoked after the authentication gate. Only decode and enqueue here.
+	// The caller of r1Receive handles errors and closes outside the QUIC loop.
+	return conn.R1ConsumeDatagrams(ctx,func(frames [][]byte) error {
 		r1Datagrams.Received(len(frames))
-		if err = r1Dispatch(frames, lookup); err != nil { return E.Cause(err, "handle message") }
-	}
+		if err:=r1Dispatch(frames,lookup); err!=nil {return E.Cause(err,"handle message")}
+		return nil
+	})
 }
 
 // A lookup is valid only for a contiguous run in this drain. Commands
@@ -93,13 +92,19 @@ func (c *udpPacketConn) enqueue(group []*udpMessage) {
 	tail := (q.head+q.count)%len(q.ring)
 	k := copy(q.ring[tail:], group[:n])
 	copy(q.ring[:], group[k:n])
-	if q.count == 0 && n > 0 { q.ready <- struct{}{} }
+	if q.count == 0 && n > 0 { q.signal() }
 	q.count += n
 	q.mu.Unlock()
 	if n < len(group) {
 		r1Datagrams.SessionDrops.Add(uint64(len(group)-n))
 		releaseMessages(group[n:])
 	}
+}
+
+// The producer runs on the QUIC loop. A pending notification covers the
+// whole inbox. Never wait for the session goroutine to consume a token.
+func (q *r1Inbox) signal() {
+	select {case q.ready<-struct{}{}:default:}
 }
 
 func (q *r1Inbox) discard() {
@@ -125,7 +130,7 @@ func (c *udpPacketConn) take(out []*udpMessage) (int, error) {
 	clear(q.ring[:n-k])
 	q.head = (q.head+n)%len(q.ring)
 	q.count -= n
-	if q.count > 0 { q.ready <- struct{}{} }
+	if q.count > 0 { q.signal() }
 	q.mu.Unlock()
 	if n == 0 { return 0, io.ErrClosedPipe } // closed during the handoff
 	return n, nil

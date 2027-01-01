@@ -41,6 +41,21 @@ if not (q/'r1_ingress.go').exists():
     p.write_text(s.replace(old,old+'\n r1IngressDrops.Add(1)'))
     with (q/'r1_queue.go').open('a') as f:
         f.write('\nvar r1IngressDrops atomic.Uint64\nfunc R1IngressDrops() uint64 {return r1IngressDrops.Load()}\n')
+# Keep the old reader on the parent. Both versions use the identical
+# application callback and payload checks, without a proxy or a rate cap.
+if not (q/'r1_delivery.go').exists():
+    with (q/'r1_queue.go').open('a') as f:
+        f.write("""
+func (c *Conn) R1ConsumeDatagrams(ctx context.Context, consume func([][]byte)error) error {
+    var reuse [][]byte
+    for {
+        group,err:=c.R1ReceiveDatagrams(ctx,reuse)
+        if err!=nil {return err}
+        if err=consume(group); err!=nil {return err}
+        reuse=group
+    }
+}
+""")
 with (q/'r1_codec.go').open('a') as f:
     f.write("""
 func LabCounts()(uint64,uint64,uint64,uint64) {

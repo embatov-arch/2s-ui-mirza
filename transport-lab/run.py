@@ -32,6 +32,12 @@ def bench(mode,kind,direction,tmp):
             out=p.communicate(timeout=9)[0]
             m=re.search(r"RESULT (\d+) ([\d.]+) (\d+)",out)
             if p.returncode or not m: raise RuntimeError(out)
+            delivery=re.search(r"UNIQUE (\d+) DUPLICATES (\d+) DELIVERIES (\d+)",out)
+            if delivery:
+                unique,duplicates,calls=map(int,delivery.groups())
+                if not calls or unique*1100!=int(m[1]): raise RuntimeError("invalid delivery count")
+                print(f"{mode} {direction} unique={unique} duplicates={duplicates} batches={calls} "
+                      f"unique_per_batch={unique/calls:.2f}",flush=True)
             drops=re.search(r"DROPS (\d+)",out)
             if drops and ((p is procs[0]) == (direction=="UP")):
                 print(f"{mode} {direction} QUIC_rx_queue_drops={drops[1]}", flush=True)
@@ -47,6 +53,8 @@ def bench(mode,kind,direction,tmp):
         (sent,sc,sa,gs,_,outgoing,_),(got,rc,ra,_,gr,_,incoming)=results
         if not gs or not gr or not outgoing or not incoming: raise RuntimeError(f"GSRO unconfirmed GSO={gs}/{outgoing} GRO={gr}/{incoming}")
         if not sent or not got:raise RuntimeError("no payload")
+        if datagrams_only and mode=="quic" and got>sent:
+            raise RuntimeError("more unique bytes received than submitted")
         if datagrams_only and mode in ("ngtcp2","quic"):
             # Both direct probes queue one 1100-byte payload per DATAGRAM.
             if mode=="quic":

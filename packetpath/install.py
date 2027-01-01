@@ -51,6 +51,7 @@ q = module('quic-go',['65dfae751cb1'])
 sq = module('sing-quic',['8f876198ea59','2c66a5f5ee95'])
 udp = q/'internal/udp'
 save(q/'r1_queue.go',(src/'queue.go').read_text())
+save(q/'r1_delivery.go',(src/'delivery.go').read_text())
 save(q/'r1_codec.go',(src/'codec.go').read_text())
 save(udp/'r1_gro.go',(src/'gro.go').read_text())
 save(udp/'r1_txbatch_linux.go',(src/'txbatch_linux.go').read_text())
@@ -229,6 +230,7 @@ replace(conn,'''for range maxPacketsToProcess {
 			return wasProcessed, nil
 		}''','''var items [maxPacketsToProcess]r1Input
     var next,count int
+    if c.config.EnableDatagrams { c.datagramQueue.r1BeginReceive() }
     if c.handshakeComplete && c.config.EnableDatagrams {
         c.datagramQueue.r1RX.collect=true
         defer c.datagramQueue.r1EndReceive()
@@ -291,15 +293,11 @@ for dep in ('internal/utils/ringbuffer','internal/wire'):
 replace(dq,'sendQueue ringbuffer.RingBuffer[*wire.DatagramFrame]','r1TX r1SendWindow\n\tr1RX r1ReceiveWindow')
 s=dq.read_text()
 a=s.index('// Add queues a new DATAGRAM')
-b=s.index('// Receive gets a received DATAGRAM',a)
+b=s.index('func (h *datagramQueue) CloseWithError(',a)
 log=s[s.index('if h.logger.Debug()',a):s.index('\n\t}\n}',s.index('if !queued {',a))]
 log=log.replace('len(f.Data)','len(data)').replace('if h.logger.Debug()', 'if h.logger!=nil && h.logger.Debug()')
 save(dq,s[:a]+'func (h *datagramQueue) r1LogDrop(data []byte) {\n'+log+'\n}\n\n'+s[b:])
-replace(dq,'h.rcvQueue = h.rcvQueue[1:]','''h.rcvQueue[0]=nil
-            if len(h.rcvQueue)==1 {h.rcvQueue=h.rcvQueue[:0]} else {
-                h.rcvQueue=h.rcvQueue[1:]
-                h.r1SignalReader()
-            }''')
+replace(dq,'\t"context"\n','')
 
 
 def receive_loop(directory, client, hy):
@@ -471,6 +469,6 @@ if Path('protocol/zeptun/mobile.go').exists():
             ", process SS GSO/GRO groups: ",r1packet.CipherGSO.Load(),"/",r1packet.CipherGRO.Load())
     }''')
 if Path('protocol/zeptun/r1udp_test.go').exists():
-    for source,dest in [('codec_test.go',q),('cipher_test.go',pkg),('queue_test.go',q),('ingress_test.go',q),('gro_test.go',udp),('txbatch_linux_test.go',udp)]:
+    for source,dest in [('codec_test.go',q),('cipher_test.go',pkg),('queue_test.go',q),('ingress_test.go',q),('delivery_test.go',q),('gro_test.go',udp),('txbatch_linux_test.go',udp)]:
         save(dest/('r1_'+source),(src/source).read_text())
 sp.run(['gofmt','-w',*sorted(edits),'protocol/zeptun/r1udp.go','protocol/zeptun/batch.go'],check=True)
