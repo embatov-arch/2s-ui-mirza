@@ -2,11 +2,11 @@
 # The lab builder archives pristine box HEAD and applies both packet paths.
 set -euo pipefail
 mkdir -p out
-# The first NQ revision did not compile. Skip it only when it is the parent.
+# Compare against the last working source if the immediate parent could not build.
 NQ_BASE=$(git rev-parse HEAD^)
-if [[ "$NQ_BASE" == dffa8baaf21c214c753503eb53533219510ea472 ]]; then
-  NQ_BASE=$(git rev-parse HEAD~2)
-fi
+case "$NQ_BASE" in
+  dffa8baaf21c214c753503eb53533219510ea472|aa33a901f483ace52d8863d79d138285c94e631c) NQ_BASE=$(git rev-parse HEAD~2);;
+esac
 export NQ_BASE
 python3 - <<'PY'
 from pathlib import Path

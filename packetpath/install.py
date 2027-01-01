@@ -144,7 +144,7 @@ replace(oob,'err = c.sysConn.Write(func(fd uintptr) bool {','''if direct {
             })
         } else {
             err = c.sysConn.Write(func(fd uintptr) bool {''')
-replace(oob,'return sendErr != unix.EAGAIN\n\t\t})','return sendErr != unix.EAGAIN\n\t\t})\n        }')
+replace(oob,'return sendErr != unix.EAGAIN\n\t\t\t}\n\t\t})','return sendErr != unix.EAGAIN\n\t\t\t}\n\t\t})\n        }')
 save(udp/'r1_direct_linux.go',(src/'direct_linux.go').read_text())
 save(q/'r1_ready.go',(src/'ready.go').read_text())
 sender=q/'send_conn.go'
