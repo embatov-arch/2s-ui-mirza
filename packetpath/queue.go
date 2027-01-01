@@ -19,12 +19,16 @@ const R1ReceiveCapacity = maxDatagramRcvQueueLen
 // neither the producer nor another batch can reuse the frames or their bytes.
 type R1DatagramBatch struct {
 	frames []wire.DatagramFrame
+	hint int
 	largest int
 	block *r1PayloadBlock
 }
 
 func NewR1DatagramBatch(n int) R1DatagramBatch {
-	return R1DatagramBatch{frames:make([]wire.DatagramFrame, 0, n)}
+	// R1Storage can supply the frame vector along with the payload bytes.
+	// Scalar callers allocate their own vector on the first Append.
+	if n<0 {panic("negative datagram batch size")}
+	return R1DatagramBatch{hint:n}
 }
 
 // Allocate contiguous payload storage for one batch. Only the submitting
@@ -51,10 +55,14 @@ func (b *R1DatagramBatch) R1Storage(n int) []byte {
 		clear(block.data[:n])
 	}
 	b.block=block
+	if cap(block.frames)>=b.hint {
+		b.frames=block.frames[:0]
+	}
 	return block.data[:n:n]
 }
 
 func (b *R1DatagramBatch) Append(data []byte) {
+	if b.frames==nil && b.hint>0 {b.frames=make([]wire.DatagramFrame,0,b.hint)}
 	b.largest = max(b.largest, len(data))
 	b.frames = append(b.frames, wire.DatagramFrame{DataLenPresent:true, Data:data})
 }
@@ -154,10 +162,14 @@ func (h *datagramQueue) r1EndSend() {
 	h.r1Commit()
 	for block:=q.retired;block!=nil;block=q.retired {
 		q.retired=block.next
-		// ACK history retains frame metadata. DATAGRAM payloads are never
-		// retransmitted and no longer belong to those descriptors.
-		for i:=range block.frames {block.frames[i].Data=nil}
-		block.frames=nil
+		// The packet history no longer references DATAGRAM descriptors.
+		// Return them with the data, only after the entire batch was consumed.
+		clear(block.frames)
+		if cap(block.frames)<=r1MaxSegments {
+			block.frames=block.frames[:0]
+		} else {
+			block.frames=nil
+		}
 		block.next=nil
 		block.pool.Put(block)
 	}

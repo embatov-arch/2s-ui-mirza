@@ -11,7 +11,8 @@ on:
         options: [quick, benchmark, all, dim, native-dim]
         default: quick
 env:
-  QUIC_RX: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[r1-quic-rx]') }}
+  QUIC_DIRECT: ${{ github.event_name == 'push' && (contains(github.event.head_commit.message, '[r1-quic-tx]') || contains(github.event.head_commit.message, '[r1-quic-rx]')) }}
+  NG_REFERENCE: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[ng-ref]') }}
   NATIVE_DIM: ${{ inputs.mode == 'native-dim' || contains(github.event.head_commit.message, '[native-dim]') }}
   DIM_LAB: ${{ inputs.mode == 'dim' || contains(github.event.head_commit.message, '[r1-dim]') }}
 permissions:
@@ -45,7 +46,7 @@ jobs:
           MODE: ${{ inputs.mode || 'push' }}
         run: |
           if [[ "$DIM_LAB" == true || "$NATIVE_DIM" == true ]]; then export MODE=benchmark; fi
-          if [[ "$QUIC_RX" == true ]]; then export MODE=quic-rx; fi
+          if [[ "$QUIC_DIRECT" == true ]]; then export MODE=quic-direct; fi
           bash ci/plan.sh >> "$GITHUB_OUTPUT"
 
   native:
@@ -119,6 +120,9 @@ jobs:
 
   unit:
     name: R1 · routing and buffer tests
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     needs: [plan, native]
@@ -126,7 +130,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 3
+          fetch-depth: 2
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
@@ -146,11 +150,27 @@ jobs:
             ci/go.env
       - name: Test only the affected package
         run: bash build.sh unit
-      - name: Compare standalone quic-go receive memory and goodput
-        if: env.QUIC_RX == 'true'
+      - name: Compare direct quic-go allocations and goodput with the parent
+        if: env.QUIC_DIRECT == 'true'
         run: bash ci/quic-rx.sh
+      - name: Fetch the standalone ngtcp2 reference from 61c9efa
+        if: env.QUIC_DIRECT == 'true' && env.NG_REFERENCE == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: r1-quic-lab
+          run-id: 52990761222
+          github-token: ${{ github.token }}
+          path: reference
+      - name: Measure standalone ngtcp2 on this runner
+        if: env.QUIC_DIRECT == 'true' && env.NG_REFERENCE == 'true'
+        run: |
+          set -euo pipefail
+          (cd reference && grep -E '  native-probe$' SHA256SUMS | sha256sum -c -)
+          install -m 755 reference/native-probe out/native-probe
+          echo "ngtcp2 61c9efa, 3s per direction, 1100-byte DATAGRAMs, uncapped, byte counts only" | tee -a out/results.txt
+          sudo timeout -k 5s 45s python3 -u out/run.py --datagrams-only ngtcp2 2>&1 | tee -a out/results.txt
       - name: Record paired QUIC results
-        if: always() && env.QUIC_RX == 'true'
+        if: always() && env.QUIC_DIRECT == 'true'
         run: |
           if test -f out/results.txt; then sed 's/^/    /' out/results.txt >> "$GITHUB_STEP_SUMMARY"; fi
 

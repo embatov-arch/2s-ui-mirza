@@ -12,7 +12,7 @@ echo "binary=box-linux-amd64v3-$go-$singbox-$product"
 unit=false dns=false fd=false policy=false package=false perf=false
 quick() { unit=true; dns=true; fd=true; policy=true; }
 case "${MODE:-push}" in
-  quic-rx) unit=true ;;
+  quic-direct) unit=true ;;
   benchmark) perf=true ;;
   quick) quick ;;
   all) quick; perf=true ;;

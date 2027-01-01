@@ -336,6 +336,47 @@ func (p *FrameParser) R1EndDatagrams() {
 }
 ''')
 
+# Like the native write_dgram handoff, retire accepted descriptors as soon as
+# packet construction is complete. Packet numbers, ACKs and loss accounting
+# still belong to the existing sent-packet handler.
+ack=q/'internal/ackhandler'
+save(ack/'r1_sent.go',(src/'sent.go').read_text())
+history=ack/'packet.go'
+replace(history,'isPathProbePacket       bool','isPathProbePacket       bool\n\tr1Datagram bool')
+replace(history,'return len(p.StreamFrames) > 0 || len(p.Frames) > 0',
+        'return p.r1Datagram || len(p.StreamFrames) > 0 || len(p.Frames) > 0')
+replace(history,'p.isPathProbePacket = false','p.isPathProbePacket = false\n\tp.r1Datagram=false')
+sent=ack/'sent_packet_handler.go'
+replace(sent,'p.Frames = frames','p.r1RecordFrames(frames)')
+replace(sent,'if len(p.Frames) == 0 && len(p.StreamFrames) == 0 {','if !p.IsAckEliciting() {')
+replace(sent,'p.StreamFrames = nil\n\tp.Frames = nil',
+        'p.StreamFrames = nil\n\tp.Frames = nil\n\tp.r1Datagram=false')
+
+# Only a pure DATAGRAM vector can use scratch. Control and stream callbacks
+# may outlive the packer. A second DATAGRAM grows the vector normally.
+packer=q/'packet_packer.go'
+replace(packer,'type packetPacker struct {','type packetPacker struct {\n\tr1Single [1]ackhandler.Frame')
+replace(packer,'pl.frames = append(pl.frames, ackhandler.Frame{Frame: f})',
+        '''if !hasData && len(pl.frames)==0 && p.datagramQueue.r1TX.packing {
+                    pl.frames=p.r1Single[:0]
+                }
+                pl.frames = append(pl.frames, ackhandler.Frame{Frame: f})''')
+# DATAGRAMs always form the suffix and never have a retransmission handler.
+replace(packer,'for i := range pl.frames {','for i := range pl.frames[:len(pl.frames)-pl.numDatagramFrames] {')
+replace(packer,'\t\tcase *wire.DatagramFrame:\n\t\t\t// DATAGRAM frames are never retransmitted.\n','')
+# Account for the final length field once, keeping the peer and MTU checks.
+replace(packer,'var lastDatagram *wire.DatagramFrame',
+        'var lastDatagram *wire.DatagramFrame\n\tvar lastSize protocol.ByteCount')
+replace(packer,'lastDatagram = f\n','lastDatagram = f\n\t\t\t\tlastSize = size\n')
+replace(packer,'''if lastDatagram != nil && len(pl.streamFrames) == 0 {
+		pl.length -= lastDatagram.Length(v)
+		lastDatagram.DataLenPresent = false
+		pl.length += lastDatagram.Length(v)
+	}''','''if lastDatagram!=nil && lastDatagram.DataLenPresent && len(pl.streamFrames)==0 {
+        lastDatagram.DataLenPresent=false
+        pl.length+=lastDatagram.Length(v)-lastSize
+    }''')
+
 # One bounded ring for scalar and vector writers. Keep qlog loss events
 # and scalar readers, including multiple readers sleeping on the same inbox.
 dq=q/'datagram_queue.go'
@@ -543,6 +584,6 @@ if Path('protocol/zeptun/mobile.go').exists():
             ", process SS GSO/GRO groups: ",r1packet.CipherGSO.Load(),"/",r1packet.CipherGRO.Load())
     }''')
 if Path('protocol/zeptun/r1udp_test.go').exists():
-    for source,dest in [('codec_test.go',q),('cipher_test.go',pkg),('queue_test.go',q),('ingress_test.go',q),('delivery_test.go',q),('borrow_test.go',q),('gro_test.go',udp),('txbatch_linux_test.go',udp)]:
+    for source,dest in [('codec_test.go',q),('cipher_test.go',pkg),('queue_test.go',q),('sent_test.go',ack),('packer_test.go',q),('ingress_test.go',q),('delivery_test.go',q),('borrow_test.go',q),('gro_test.go',udp),('txbatch_linux_test.go',udp)]:
         save(dest/('r1_'+source),(src/source).read_text())
 sp.run(['gofmt','-w',*sorted(edits),'protocol/zeptun/r1udp.go','protocol/zeptun/batch.go'],check=True)
