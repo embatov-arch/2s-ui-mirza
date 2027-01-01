@@ -2,6 +2,9 @@
 # The lab builder archives pristine box HEAD and applies both packet paths.
 set -euo pipefail
 mkdir -p out
+if [[ $(git log -1 --format=%s) == *'[nq-crypto]'* ]]; then
+  exec bash ci/quic-crypto.sh
+fi
 # Compare against the last working source if the immediate parent could not build.
 NQ_BASE=$(git rev-parse HEAD^)
 case "$NQ_BASE" in

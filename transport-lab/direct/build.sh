@@ -2,9 +2,13 @@
 set -euo pipefail
 root=$PWD
 mkdir -p out before after
-git archive HEAD^ packetpath | tar -x -C before
+variants=(after)
+if [[ ${NQ_METER:-0} != 1 ]]; then
+  git archive HEAD^ packetpath | tar -x -C before
+  variants=(before after)
+fi
 cp -r packetpath after/
-for variant in before after; do
+for variant in "${variants[@]}"; do
   mkdir -p "$variant/box"
   git -C box archive HEAD | tar -x -C "$variant/box"
   (
@@ -66,6 +70,11 @@ func LabCounts()(uint64,uint64,uint64,uint64) {
 }
 """)
 PY
+    if [[ ${NQ_METER:-0} == 1 ]]; then
+      python3 "$root/transport-lab/crypto/instrument.py"
+      CGO_ENABLED=0 go build -mod=mod -ldflags '-checklinkname=0' -o "$root/out/probe" "$root/out/meter-main.go"
+      exit 0
+    fi
     CGO_ENABLED=0 go build -mod=mod -ldflags '-checklinkname=0' -o "$root/out/$variant" "$root/transport-lab/direct/main.go"
   )
 done

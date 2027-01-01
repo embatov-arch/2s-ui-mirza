@@ -32,6 +32,22 @@ def bench(mode,kind,direction,tmp):
             out=p.communicate(timeout=9)[0]
             m=re.search(r"RESULT (\d+) ([\d.]+) (\d+)",out)
             if p.returncode or not m: raise RuntimeError(out)
+            if os.environ.get("NQ_METER")=="1":
+                rx=(p is procs[0]) == (direction=="UP")
+                role="rx" if rx else "tx"
+                engine="NQ" if mode=="quic" else mode
+                prefix=f"{engine} {direction} {role}"
+                if not int(m[1]): raise RuntimeError("no measured data")
+                print(f"{prefix} process_cpu_ns_per_datagram={float(m[2])*1e9*1100/int(m[1]):.1f}",flush=True)
+                ops=set()
+                for line in out.splitlines():
+                    if line.startswith(("CIPHER ","METER ")):
+                        print(prefix,line,flush=True)
+                        ops.add(line.split()[1] if line.startswith("METER ") else "suite")
+                needed={"suite","timer","hp_mask","open" if rx else "seal"}
+                if needed-ops: raise RuntimeError(f"{prefix} missing {needed-ops}")
+                if "DUPLICATES " in out and "DUPLICATES 0 " not in out:
+                    raise RuntimeError("duplicate deliveries")
             delivery=re.search(r"UNIQUE (\d+) DUPLICATES (\d+) DELIVERIES (\d+)",out)
             if delivery:
                 unique,duplicates,calls=map(int,delivery.groups())

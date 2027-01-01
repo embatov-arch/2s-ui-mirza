@@ -1,0 +1,51 @@
+package handshake
+
+import (
+ "fmt"
+ "math/rand/v2"
+ "sync/atomic"
+ "time"
+)
+
+// Each lab endpoint is one process. Snapshot only after the timed interval.
+// The reader can race with the final callback, so even histogram bins are atomic.
+type labHistogram struct {
+ bins [4096]atomic.Uint64
+ ns, bytes atomic.Uint64
+}
+var labStats [6]labHistogram
+var labEnabled atomic.Bool
+
+func labSample() bool { return labEnabled.Load() && rand.Uint32()&127 == 0 }
+func labRecord(op, size int, start time.Time) {
+ ns:=uint64(time.Since(start))
+ h:=&labStats[op]
+ h.ns.Add(ns)
+ h.bytes.Add(uint64(size))
+ h.bins[min(ns,4095)].Add(1)
+}
+func LabStart() { labEnabled.Store(true) }
+func LabFinish(suite uint16) {
+ labEnabled.Store(false)
+ for range 4096 {
+  start:=time.Now()
+  labRecord(5,0,start)
+ }
+ fmt.Printf("CIPHER 0x%04x\n",suite)
+ for i,name:=range []string{"seal","open","seal_small","open_small","hp_mask","timer"} {
+  h:=&labStats[i]
+  var n uint64
+  for j:=range h.bins { n+=h.bins[j].Load() }
+  if n==0 { continue }
+  percentile:=func(p uint64)int {
+   var sum uint64
+   for j:=range h.bins {
+    sum+=h.bins[j].Load()
+    if sum*100>=p*n { return j }
+   }
+   return 4095
+  }
+  fmt.Printf("METER %s samples=%d bytes=%.1f mean_ns=%.2f p50_ns=%d p95_ns=%d overflow=%d\n",
+   name,n,float64(h.bytes.Load())/float64(n),float64(h.ns.Load())/float64(n),percentile(50),percentile(95),h.bins[4095].Load())
+ }
+}
