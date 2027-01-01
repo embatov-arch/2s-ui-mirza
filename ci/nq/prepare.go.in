@@ -1,0 +1,43 @@
+package quic
+
+import (
+    "github.com/sagernet/quic-go/internal/handshake"
+    "github.com/sagernet/quic-go/internal/labstage"
+    "github.com/sagernet/quic-go/internal/protocol"
+    "github.com/sagernet/quic-go/internal/wire"
+)
+
+func (c *Conn) labStartTX() *handshake.LabTX {
+    if !labstage.Native || !c.handshakeConfirmed {return nil}
+    u,ok:=c.unpacker.(*packetUnpacker)
+    if !ok{return nil}
+    s,err:=u.cs.Get1RTTSealer()
+    if err!=nil{return nil}
+    return handshake.LabBegin(s)
+}
+
+// Process only a ready prefix in the current key phase. The speculative PN
+// never advances the authenticated PN window. All real decisions stay in
+// unpackShortHeaderPacket, updatableAEAD.Open and the connection loop.
+func (c *Conn) labPrepare(items []r1Input) *handshake.LabRX {
+    if !labstage.Native || !c.handshakeConfirmed || len(items)<2 || len(items)>32{return nil}
+    u,ok:=c.unpacker.(*packetUnpacker)
+    if !ok{return nil}
+    o,err:=u.cs.Get1RTTOpener()
+    if err!=nil{return nil}
+    r:=handshake.LabReader(o)
+    if r==nil{return nil}
+    largest:=u.largestAppDataPN
+    for i:=range items {
+        p:=items[i].packet.data
+        if len(p)<1000 || len(p)>1536 || wire.IsLongHeaderPacket(p[0]) {break}
+        b:=r.Input(p)
+        h,pn,l,kp,err:=u.unpackShortHeader(o,b)
+        if err!=nil {break}
+        pn=protocol.DecodePacketNumber(l,largest,pn)
+        if !r.Push(p,b,h,pn,kp){break}
+        largest=max(largest,pn)
+    }
+    r.Run()
+    return r
+}

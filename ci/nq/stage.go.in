@@ -1,0 +1,60 @@
+package labstage
+
+import (
+    "fmt"
+    "math/rand/v2"
+    "os"
+    "sync/atomic"
+    "time"
+)
+var Native=os.Getenv("NQ_ENGINE")=="boring"
+var Enabled atomic.Bool
+const (
+    NativeTX=iota
+    NativeRX
+    CallTX
+    CallRX
+    Pack
+    Submit
+    Send
+    Read
+    Dequeue
+    Prepare
+    Handle
+    Flush
+    Backpressure
+    StageCount
+)
+var names=[StageCount]string{"seal_C","open_C","seal_cgo","open_cgo","pack_inclusive","enqueue_batch","udp_write","udp_read_wait","rx_dequeue","rx_prepare","handle_packet","tx_flush","queue_full_wait"}
+type sample struct { calls,units,ns atomic.Uint64 }
+var stats [StageCount]sample
+var groups,packets [2]atomic.Uint64
+var hits atomic.Uint64
+func Group(rx,n int){
+    if Enabled.Load() {groups[rx].Add(1); packets[rx].Add(uint64(n))}
+}
+func Hit(){if Enabled.Load(){hits.Add(1)}}
+func SampleGroup()bool{return Enabled.Load() && rand.Uint32()&15==0}
+func Start(mask uint32)time.Time{
+    if Enabled.Load() && rand.Uint32()&mask==0{return time.Now()}
+    return time.Time{}
+}
+func End(id int,t time.Time,n int){
+    if !t.IsZero() && n>0 {Add(id,time.Since(t),n)}
+}
+func Add(id int,d time.Duration,n int){
+    m:=&stats[id]
+    m.calls.Add(1);m.units.Add(uint64(n));m.ns.Add(uint64(d))
+}
+func Report(){
+    Enabled.Store(false)
+    for i,name:=range names {
+        m:=&stats[i]
+        n,u:=m.calls.Load(),m.units.Load()
+        if n==0 || u==0 {continue}
+        ns:=float64(m.ns.Load())
+        fmt.Printf("STAGE %s samples=%d units=%d ns_per_call=%.1f ns_per_unit=%.1f\n",name,n,u,ns/float64(n),ns/float64(u))
+    }
+    fmt.Printf("BATCH tx_groups=%d tx_packets=%d rx_groups=%d rx_packets=%d authenticated_hits=%d\n",
+        groups[0].Load(),packets[0].Load(),groups[1].Load(),packets[1].Load(),hits.Load())
+}

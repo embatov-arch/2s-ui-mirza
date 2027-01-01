@@ -1,0 +1,51 @@
+package handshake
+
+import (
+    "bytes"
+    "crypto/aes"
+    "crypto/cipher"
+    "encoding/binary"
+    "testing"
+    "github.com/sagernet/quic-go/internal/protocol"
+)
+
+// Verify independent records against Go, including a bad tag in the middle.
+func TestLabBoringVector(t *testing.T) {
+    key:=bytes.Repeat([]byte{0x42},16)
+    iv:=bytes.Repeat([]byte{0x13},12)
+    native:=aeadAESGCMTLS13(key,iv).(*xorNonceAEAD)
+    if native.native==nil { t.Fatal("missing BoringSSL context") }
+    block,err:=aes.NewCipher(key)
+    if err!=nil {t.Fatal(err)}
+    ref,err:=cipher.NewGCM(block)
+    if err!=nil {t.Fatal(err)}
+    var v labVector
+    var buf,want,plain []byte
+    for i,n:=range []int{1101,27,1329} {
+        pn:=protocol.PacketNumber(65533+i)
+        header:=bytes.Repeat([]byte{byte(i+1)},11)
+        body:=bytes.Repeat([]byte{byte(i+17)},n)
+        v.set(i,len(buf),len(header)+n+16,len(header),pn,native)
+        buf=append(buf,header...)
+        buf=append(buf,body...)
+        buf=append(buf,make([]byte,16)...)
+        nonce:=bytes.Clone(iv)
+        binary.BigEndian.PutUint64(nonce[4:],binary.BigEndian.Uint64(iv[4:])^uint64(pn))
+        want=append(want,header...)
+        want=ref.Seal(want,nonce,body,header)
+    }
+    plain=bytes.Clone(buf)
+    v.run(native.native,buf,3,0)
+    if !bytes.Equal(buf,want){t.Fatal("wire mismatch")}
+    buf[int(v.jobs[2].off)-1]^=1
+    v.run(native.native,buf,3,1)
+    for i:=range 3 {
+        j:=v.jobs[i]
+        if i==1 {
+            if j.ok!=0 {t.Fatal("invalid tag accepted")}
+            continue
+        }
+        end:=j.off+j.size-16
+        if j.ok!=1 || !bytes.Equal(buf[j.off:end],plain[j.off:end]) {t.Fatalf("open %d",i)}
+    }
+}

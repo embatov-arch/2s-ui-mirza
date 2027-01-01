@@ -1,0 +1,237 @@
+package handshake
+
+/*
+#include <openssl/aead.h>
+#include <openssl/err.h>
+#include <stdint.h>
+#include <time.h>
+
+typedef struct {
+    uint32_t off, size, hdr, pnlen, ok;
+    uint8_t nonce[12];
+} nq_job;
+
+static uint64_t nanos(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec*1000000000+t.tv_nsec;
+}
+
+// One synchronous call per group. No pointers survive the call.
+// size includes the tag, even on transmit where the tag space is reserved.
+static int nq_run(const EVP_AEAD_CTX *ctx, nq_job *v, size_t count,
+                  uint8_t *base, size_t cap, int rx, uint64_t *elapsed) {
+    uint64_t t = elapsed ? nanos() : 0;
+    for (size_t i=0; i<count; i++) {
+        nq_job *j=&v[i];
+        if (j->off>cap || j->size>cap-j->off || j->hdr>j->size ||
+            j->size-j->hdr<16) return 0;
+        uint8_t *ad=base+j->off, *data=ad+j->hdr;
+        size_t n=j->size-j->hdr, out=0;
+        if (rx) {
+            j->ok=EVP_AEAD_CTX_open(ctx,data,&out,n,j->nonce,12,data,n,ad,j->hdr);
+            if (!j->ok) { ERR_clear_error(); continue; }
+            if (out!=n-16) return 0;
+        } else {
+            if (!EVP_AEAD_CTX_seal(ctx,data,&out,n,j->nonce,12,data,n-16,ad,j->hdr)
+                || out!=n) return 0;
+        }
+    }
+    if (elapsed) *elapsed=nanos()-t;
+    return 1;
+}
+*/
+import "C"
+
+import (
+    "bytes"
+    "crypto/cipher"
+    "encoding/binary"
+    "runtime"
+    "time"
+    "unsafe"
+
+    "github.com/sagernet/quic-go/internal/labstage"
+    "github.com/sagernet/quic-go/internal/protocol"
+)
+
+type labKey struct{ ctx *C.EVP_AEAD_CTX }
+
+func newLabKey(key []byte) *labKey {
+    if !labstage.Native || len(key)!=16 { return nil }
+    k:=&labKey{C.EVP_AEAD_CTX_new(C.EVP_aead_aes_128_gcm(),(*C.uint8_t)(unsafe.Pointer(&key[0])),16,16)}
+    if k.ctx==nil {panic("BoringSSL AES-128-GCM init")}
+    runtime.SetFinalizer(k,func(k *labKey){C.EVP_AEAD_CTX_free(k.ctx)})
+    return k
+}
+
+type labVector struct {
+    jobs [64]C.nq_job
+    elapsed C.uint64_t
+}
+
+func (v *labVector) set(i,off,size,h int, pn protocol.PacketNumber, key *xorNonceAEAD) {
+    j:=&v.jobs[i]
+    j.off=C.uint32_t(off)
+    j.size=C.uint32_t(size)
+    j.hdr=C.uint32_t(h)
+    j.ok=0
+    j.pnlen=0
+    nonce:=key.nonceMask
+    binary.BigEndian.PutUint64(nonce[4:],binary.BigEndian.Uint64(nonce[4:])^uint64(pn))
+    for k,b:=range nonce {j.nonce[k]=C.uint8_t(b)}
+}
+
+func (v *labVector) run(k *labKey, buf []byte,n,rx int) {
+    if n<=0 || n>len(v.jobs) {panic("invalid AEAD vector")}
+    var elapsed *C.uint64_t
+    var start time.Time
+    if labstage.SampleGroup() {elapsed=&v.elapsed; start=time.Now()}
+    ok:=C.nq_run(k.ctx,&v.jobs[0],C.size_t(n),(*C.uint8_t)(unsafe.Pointer(&buf[0])),C.size_t(len(buf)),C.int(rx),elapsed)
+    runtime.KeepAlive(k)
+    if ok==0 {panic("invalid BoringSSL batch, abort before sending")}
+    if elapsed!=nil {
+        end:=time.Since(start)
+        labstage.Add(labstage.NativeTX+rx,time.Duration(v.elapsed),n)
+        labstage.Add(labstage.CallTX+rx,end,n)
+    }
+    labstage.Group(rx,n)
+}
+
+// The normal Seal method still advances QUIC packet counters and key phases.
+// Buffer offsets must cover exactly the bytes passed to the socket.
+type LabTX struct {
+    owner *updatableAEAD
+    vector labVector
+    buf []byte
+    key *xorNonceAEAD
+    n,off int
+}
+
+func LabBegin(s ShortHeaderSealer) *LabTX {
+    a,ok:=s.(*updatableAEAD)
+    if !labstage.Native || !ok {return nil}
+    k,ok:=a.sendAEAD.(*xorNonceAEAD)
+    if !ok || k.native==nil {return nil}
+    if a.labWriter==nil {a.labWriter=&LabTX{owner:a}}
+    return a.labWriter
+}
+
+func (w *LabTX) Start(buf []byte) {
+    if w==nil{return}
+    w.buf=buf[:cap(buf)]
+    w.off=0
+}
+func (w *LabTX) Stop(){
+    if w!=nil {w.buf=nil;w.key=nil;w.n=0;w.off=0}
+}
+func (w *LabTX) enqueue(dst,src,ad []byte,pn protocol.PacketNumber) []byte {
+    key:=w.owner.sendAEAD.(*xorNonceAEAD)
+    if w.key!=key || w.n==len(w.vector.jobs) {w.flush(); w.key=key}
+    n:=len(ad)+len(src)+16
+    if w.off+n>len(w.buf) || &ad[0]!=&w.buf[w.off] ||
+       &src[0]!=&w.buf[w.off+len(ad)] || len(dst)!=0 ||
+       &dst[:1][0]!=&src[0] {panic("non-contiguous GSO frame")}
+    w.vector.set(w.n,w.off,n,len(ad),pn,key)
+    w.n++
+    w.off+=n
+    return dst[:len(src)+16]
+}
+func (w *LabTX) header(b *byte, pn []byte){
+    j:=&w.vector.jobs[w.n-1]
+    if b!=&w.buf[j.off] || len(pn)<1 || len(pn)>4 || j.pnlen!=0 {panic("header order")}
+    j.pnlen=C.uint32_t(len(pn))
+}
+func (w *LabTX) flush(){
+    if w.n==0{return}
+    w.vector.run(w.key.native,w.buf[:w.off],w.n,0)
+    for i:=range w.n {
+        j:=&w.vector.jobs[i]
+        if j.pnlen==0 {panic("missing header protection")}
+        p:=w.buf[j.off:j.off+j.size]
+        pos:=int(j.hdr-j.pnlen)
+        w.owner.headerEncrypter.EncryptHeader(p[pos+4:pos+20],&p[0],p[pos:j.hdr])
+    }
+    w.n=0
+}
+func (w *LabTX) Finish(size int) {
+    if w==nil{return}
+    if w.off!=size {panic("GSO coverage mismatch")}
+    w.flush()
+    w.Stop()
+}
+
+// Receive inputs are kept intact until the ordinary connection loop reaches
+// the packet. Only consume a result for the same key, packet number, buffer
+// and associated data. A miss runs the normal Open on untouched ciphertext.
+type LabRX struct {
+    vector labVector
+    data [32*1536]byte
+    entries [32]labResult
+    key *xorNonceAEAD
+    owner *updatableAEAD
+    n int
+}
+type labResult struct {
+    wire,plain []byte
+    pn protocol.PacketNumber
+    h int
+    key *xorNonceAEAD
+}
+func LabReader(o ShortHeaderOpener) *LabRX {
+    a,ok:=o.(*updatableAEAD)
+    if !labstage.Native || !ok{return nil}
+    k,ok:=a.rcvAEAD.(*xorNonceAEAD)
+    if !ok || k.native==nil{return nil}
+    if a.labReader==nil {a.labReader=&LabRX{owner:a}}
+    r:=a.labReader
+    r.key=k
+    return r
+}
+func (r *LabRX) Input(data []byte) []byte {
+    s:=r.data[r.n*1536:r.n*1536+len(data)]
+    copy(s,data)
+    return s
+}
+func (r *LabRX) Push(wire,work []byte,h int,pn protocol.PacketNumber,kp protocol.KeyPhaseBit) bool {
+    if kp!=r.owner.keyPhase.Bit() || h<=0 || h+16>=len(work) {return false}
+    r.vector.set(r.n,r.n*1536,len(work),h,pn,r.key)
+    r.entries[r.n]=labResult{wire,work[:len(work)-16],pn,h,r.key}
+    r.n++
+    return true
+}
+func (r *LabRX) Run() {
+    if r.n>0 {r.vector.run(r.key.native,r.data[:],r.n,1)}
+}
+func (r *LabRX) Select(i int) {
+    r.owner.labCurrent=nil
+    if i<r.n && r.vector.jobs[i].ok==1 {r.owner.labCurrent=&r.entries[i]}
+}
+func (r *LabRX) Reset(){
+    if r==nil{return}
+    r.owner.labCurrent=nil
+    clear(r.entries[:r.n])
+    r.n=0
+    r.key=nil
+}
+func (a *updatableAEAD) labOpen(dst,src []byte,pn protocol.PacketNumber,ad []byte) ([]byte,error) {
+    x:=a.labCurrent
+    a.labCurrent=nil
+    if x!=nil && a.rcvAEAD==x.key && x.pn==pn && len(ad)==x.h &&
+        len(src)==len(x.wire)-x.h && &src[0]==&x.wire[x.h] && bytes.Equal(ad,x.plain[:x.h]) {
+        labstage.Hit()
+        return append(dst,x.plain[x.h:]...),nil
+    }
+    return a.rcvAEAD.Open(dst,a.nonceBuf[:],src,ad)
+}
+var _ cipher.AEAD = (*xorNonceAEAD)(nil)
+
+// The successful slot already contains the unmasked header.
+func LabRestoreHeader(o ShortHeaderOpener, data []byte) bool {
+    a,ok:=o.(*updatableAEAD)
+    if !ok{return false}
+    x:=a.labCurrent
+    if x==nil || len(data)!=len(x.wire) || &data[0]!=&x.wire[0] {return false}
+    copy(data[:x.h],x.plain[:x.h])
+    return true
+}
