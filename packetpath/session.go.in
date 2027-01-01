@@ -94,7 +94,7 @@ func (c *udpPacketConn) r1WriteBatch(data [][]byte, dst M.Socksaddr, limit int,
 		}
 
 		frames := quic.NewR1DatagramBatch(used*parts)
-		wire := make([]byte, total + used*(len(h.first)+(parts-1)*len(h.rest)))
+		wire := frames.R1Storage(total + used*(len(h.first)+(parts-1)*len(h.rest)))
 		base := c.packetId.Add(uint32(used)) - uint32(used)
 		for i, payload := range data[:used] {
 			id := uint16(base + uint32(i) + 1)

@@ -1,0 +1,164 @@
+package quic
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/sagernet/quic-go/internal/protocol"
+	"github.com/sagernet/quic-go/internal/udp"
+	"github.com/sagernet/quic-go/internal/wire"
+)
+
+func r1TestPath() *pathReceiver {
+	c:=&Conn{notifyReceivedPacket:make(chan struct{},1)}
+	r:=&pathReceiver{Conn:c}
+	c.receivedPackets.Init(r)
+	return r
+}
+
+func r1TestInput(id,seq byte) udp.Packet {
+	b:=udp.GetPacketBuffer()
+	b.Data=append(b.Data,0x40,id,seq)
+	return udp.Packet{Buffer:b,Data:b.Data,ECN:protocol.ECN(1)}
+}
+
+func TestR1MixedConnectionGroup(t *testing.T) {
+	a,b:=r1TestPath(),r1TestPath()
+	tr:=&Transport{connIDLen:1,handlers:map[protocol.ConnectionID]packetHandler{
+		protocol.ParseConnectionID([]byte{1}):a,
+		protocol.ParseConnectionID([]byte{2}):b,
+	}}
+	group:=[]udp.Packet{r1TestInput(1,1),r1TestInput(1,2),r1TestInput(2,3),r1TestInput(2,4),r1TestInput(1,5)}
+	if r1ShortRun(group,1)!=2 || r1ShortRun(group,0)!=len(group) { t.Fatal("wrong connection boundary") }
+	tr.r1DispatchGRO(group)
+	clear(group)
+	for r,want:=range map[*pathReceiver][]byte{a:{1,2,5},b:{3,4}} {
+		if len(r.notifyReceivedPacket)!=1 {t.Fatal("missing wakeup")}
+		var items [8]r1Input
+		n:=r.receivedPackets.r1Take(items[:])
+		if n!=len(want) {t.Fatalf("received %d packets, wanted %d",n,len(want))}
+		for i,item:=range items[:n] {
+			if item.path!=activePathID || item.packet.data[2]!=want[i] || item.packet.ecn!=protocol.ECN(1) {t.Fatal("wrong path, sequence or ECN")}
+		}
+		r1DiscardInputs(items[:n])
+	}
+	for _,bad:=range [][]byte{nil,{0x40},{0xc0,1},{0,1}} {
+		if r1ShortRun([]udp.Packet{{Data:bad}},1)!=0 {t.Fatal("accepted invalid short header")}
+	}
+}
+
+func TestR1PathSwitchAndOverflow(t *testing.T) {
+	old:=r1TestPath()
+	curr:=&pathReceiver{Conn:old.Conn,id:9}
+	old.id=7
+	old.r1QueueGroup([]udp.Packet{r1TestInput(1,1),r1TestInput(1,2)})
+	if old.receivedPackets.SwapActive(curr)!=old {t.Fatal("wrong old path")}
+	curr.r1QueueGroup([]udp.Packet{r1TestInput(2,3)})
+	var items [3]r1Input
+	if curr.receivedPackets.r1Take(items[:])!=3 || items[0].path!=7 || items[1].path!=7 || items[2].path!=activePathID {
+		t.Fatal("path IDs lost")
+	}
+	r1DiscardInputs(items[:])
+	drops:=R1IngressDrops()
+	group:=make([]udp.Packet,protocol.MaxConnUnprocessedPackets+2)
+	for i:=range group {group[i]=r1TestInput(2,byte(i))}
+	curr.r1QueueGroup(group)
+	if R1IngressDrops()-drops!=2 || curr.receivedPackets.main.Len()!=protocol.MaxConnUnprocessedPackets {t.Fatal("wrong accepted prefix")}
+	curr.receivedPackets.Clear()
+}
+
+func TestR1BurstOwnership(t *testing.T) {
+	h:=newDatagramQueue(func(){},nil,nil)
+	p:=wire.NewFrameParser(true,false,false)
+	p.R1Burst=true
+	h.r1RX.collect=true
+	data:=make([]byte,1100)
+	for i:=0;i<maxPacketsToProcess-1;i++ {
+		data[0]=byte(i+1)
+		frame,n,err:=p.ParseDatagramFrame(wire.FrameTypeDatagramNoLength,data,protocol.Version1)
+		if err!=nil || n!=len(data) {t.Fatal(err)}
+		h.HandleDatagramFrame(frame)
+		clear(data)
+	}
+	if len(h.rcvd)!=0 || len(h.rcvQueue)!=0 { t.Fatal("published partial turn too early") }
+	p.R1EndDatagrams()
+	h.r1EndReceive()
+	if len(h.rcvd)!=1 {t.Fatal("no wakeup at end of turn")}
+	out,err:=h.receiveR1(context.Background(),nil)
+	if err!=nil || len(out)!=maxPacketsToProcess-1 {t.Fatal("lost batch",err)}
+	for i,b:=range out {
+		if len(b)!=1100 || cap(b)!=len(b) || b[0]!=byte(i+1) {t.Fatal("aliased payload",i)}
+	}
+	h.r1RX.collect=true
+	for i:=0;i<maxDatagramRcvQueueLen-1;i++ {h.HandleDatagramFrame(&wire.DatagramFrame{Data:[]byte{1}})}
+	h.r1EndReceive()
+	before:=R1QueueDrops()
+	h.r1RX.collect=true
+	for i:=0;i<3;i++ {h.HandleDatagramFrame(&wire.DatagramFrame{Data:[]byte{byte(i+2)}})}
+	h.r1EndReceive()
+	next,err:=h.receiveR1(context.Background(),out)
+	if err!=nil || len(next)!=maxDatagramRcvQueueLen || R1QueueDrops()-before!=2 || next[len(next)-1][0]!=2 {
+		t.Fatal("wrong overflow or stale buffer")
+	}
+}
+
+func TestR1SendStorageLifetime(t *testing.T) {
+	q:=newDatagramQueue(func(){},nil,nil)
+	b:=NewR1DatagramBatch(3)
+	buf:=b.R1Storage(3300)
+	for i:=0;i<3;i++ {
+		buf[i*1100]=byte(i+1)
+		b.Append(buf[i*1100:(i+1)*1100:(i+1)*1100])
+	}
+	if _,err:=q.addR1(context.Background(),b,nil);err!=nil {t.Fatal(err)}
+	q.r1TX.packing=true
+	first:=q.Peek()
+	q.Pop()
+	q.r1EndSend()
+	if len(first.Data)!=1100 || q.r1Space()!=maxDatagramSendQueueLen-2 {t.Fatal("early release or lost credit")}
+	q.r1TX.packing=true
+	q.Pop()
+	last:=q.Peek()
+	q.Pop()
+	if last.Data[0]!=3 || q.r1TX.retired==nil {t.Fatal("last frame recycled before serialization")}
+	q.r1EndSend()
+	if first.Data!=nil || last.Data!=nil || q.r1TX.retired!=nil || q.Peek()!=nil {t.Fatal("retained plaintext after sealing")}
+}
+
+func TestR1ConcurrentWriters(t *testing.T) {
+	ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second)
+	defer cancel()
+	wake:=make(chan struct{},1)
+	q:=newDatagramQueue(func(){select {case wake<-struct{}{}:default:}},nil,nil)
+	const writers=4
+	const count=217
+	done:=make(chan error,writers)
+	for id:=range writers {
+		go func(){
+			b:=NewR1DatagramBatch(count)
+			for i:=range count {b.Append([]byte{byte(id),byte(i)})}
+			_,err:=q.addR1(ctx,b,nil)
+			done<-err
+		}()
+	}
+	var next [writers]int
+	for read:=0;read<writers*count; {
+		if q.Peek()==nil {
+			select {case <-ctx.Done():t.Fatal("stalled writer");case <-wake:}
+		}
+		q.r1TX.packing=true
+		for range 11 {
+			f:=q.Peek()
+			if f==nil {break}
+			id:=int(f.Data[0])
+			if id>=writers || int(f.Data[1])!=next[id] {t.Fatal("lost, reordered or repeated frame")}
+			next[id]++
+			q.Pop()
+			read++
+		}
+		q.r1EndSend()
+	}
+	for range writers { if err:=<-done;err!=nil {t.Fatal(err)} }
+	if q.Peek()!=nil || q.r1Space()!=maxDatagramSendQueueLen {t.Fatal("queue did not drain")}
+}

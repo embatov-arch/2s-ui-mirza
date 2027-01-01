@@ -127,3 +127,15 @@ func (c *oobConn) r1Split(p Packet,msg ipv4.Message,step int)(Packet,error) {
 	R1GROGroups.Add(1)
 	return p,nil
 }
+
+// Pull only the tail of the current aggregate. Never read or wait for
+// another message, including when a group exceeds the caller's scratch.
+func (c *oobConn) R1DrainGRO(dst []Packet) int {
+	g:=c.r1
+	n:=0
+	for g!=nil && g.step!=0 && n<len(dst) {
+		dst[n]=g.take(c)
+		n++
+	}
+	return n
+}

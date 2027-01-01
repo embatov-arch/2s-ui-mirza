@@ -49,3 +49,17 @@ func TestR1GROOwnership(t *testing.T) {
 		}
 	}
 }
+
+func TestR1DrainReadyOnly(t *testing.T) {
+	c:=&oobConn{bufferPool:getPacketBufferPool(1500),r1:new(groInput)}
+	g:=c.r1
+	g.pending=Packet{Data:[]byte{1,2,3,4,5}}
+	g.step=2
+	var dst [2]Packet
+	if c.R1DrainGRO(dst[:])!=2 || !bytes.Equal(dst[0].Data,[]byte{1,2}) || !bytes.Equal(dst[1].Data,[]byte{3,4}) {t.Fatal("wrong first group")}
+	dst[0].Buffer.Release()
+	dst[1].Buffer.Release()
+	if c.R1DrainGRO(dst[:])!=1 || !bytes.Equal(dst[0].Data,[]byte{5}) {t.Fatal("wrong last segment")}
+	dst[0].Buffer.Release()
+	if c.R1DrainGRO(dst[:])!=0 {t.Fatal("replayed packet")}
+}

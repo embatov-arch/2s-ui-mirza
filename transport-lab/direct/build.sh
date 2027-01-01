@@ -28,6 +28,19 @@ for old,insert in [
     assert s.count(old)==1,old
     s=s.replace(old,insert+'\n'+old)
 p.write_text(s)
+# Older revisions used a fresh backing slice in the producer. Keep the
+# previous allocation policy behind the same driver API for the baseline.
+if 'R1Storage(' not in (q/'r1_queue.go').read_text():
+    with (q/'r1_queue.go').open('a') as f:
+        f.write('\nfunc (b *R1DatagramBatch) R1Storage(n int) []byte { return make([]byte,n) }\n')
+if not (q/'r1_ingress.go').exists():
+    p=q/'connection.go'
+    old='if !c.receivedPackets.Push(p, source) {'
+    s=p.read_text()
+    assert s.count(old)==1
+    p.write_text(s.replace(old,old+'\n r1IngressDrops.Add(1)'))
+    with (q/'r1_queue.go').open('a') as f:
+        f.write('\nvar r1IngressDrops atomic.Uint64\nfunc R1IngressDrops() uint64 {return r1IngressDrops.Load()}\n')
 with (q/'r1_codec.go').open('a') as f:
     f.write("""
 func LabCounts()(uint64,uint64,uint64,uint64) {

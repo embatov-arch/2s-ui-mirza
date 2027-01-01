@@ -35,6 +35,12 @@ def bench(mode,kind,direction,tmp):
             drops=re.search(r"DROPS (\d+)",out)
             if drops and ((p is procs[0]) == (direction=="UP")):
                 print(f"{mode} {direction} QUIC_rx_queue_drops={drops[1]}", flush=True)
+            details=re.search(r"INGRESS (\d+) MALLOCS (\d+)",out)
+            if details:
+                rx=(p is procs[0]) == (direction=="UP")
+                role="rx" if rx else "tx"
+                objs=int(details[2])*1100/max(1,int(m[1]))
+                print(f"{mode} {direction} {role}_allocations_per_datagram={objs:.2f} {role}_ingress_drops={details[1]}",flush=True)
             counts=re.search(r"GROUPS (\d+) (\d+) (\d+) (\d+)",out)
             results.append((*map(float,m.groups()),*map(int,counts.groups())))
         if direction=="UP":results.reverse()

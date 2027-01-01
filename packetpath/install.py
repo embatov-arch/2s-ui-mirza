@@ -171,17 +171,135 @@ replace(q/'packet_codec.go','err := c.codec.Encode(b, func(datagram []byte) erro
         err := c.codec.Encode(b, func(datagram []byte) error {''')
 
 save(sq/'r1stats/stats.go',(src/'receive_stats.go').read_text())
-replace(q/'datagram_queue.go','if !queued {','if !queued {\n\t\tr1QueueDrops.Add(1)')
-# The pinned wire parser already allocates and copies each DATAGRAM payload.
-# The connection logs metadata before handoff; qlog retains only its length.
-# Transfer that owned slice to the receive queue instead of copying it again.
-replace(q/'datagram_queue.go',
-        '// HandleDatagramFrame handles a received DATAGRAM frame.\nfunc (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {\n\tdata := make([]byte, len(f.Data))\n\tcopy(data, f.Data)',
-        '''// HandleDatagramFrame takes ownership of the independently allocated payload
-// from ParseDatagramFrame. The caller must not modify the bytes after handoff.
-func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
-    data := f.Data''')
+# One transport lookup and queue handoff per contiguous run of short
+# headers. Keep the existing codec and packet processing for each element.
+save(q/'r1_ingress.go',(src/'ingress.go').read_text())
+codec=q/'packet_codec.go'
+s=codec.read_text()
+a=s.index('if c.interceptor != nil && c.interceptor(')
+b=s.index('\n}',a)
+decode=s[a:b].replace('continue','return udp.Packet{},false').replace('return p, nil','return p,true')
+save(codec,s[:a]+'''if d,ok:=c.r1Decode(p); ok {return d,nil}
+    }
+}
+func (c *codecConn) r1Decode(p udp.Packet) (udp.Packet,bool) {
+    '''+decode.rstrip()[:-1]+s[b:])
 
+replace(transport,'func (t *Transport) listen(conn udp.Conn) {','''func (t *Transport) listen(conn udp.Conn) {
+    reader,_:=conn.(r1GROReader)
+    var group [64]udp.Packet''')
+s=transport.read_text()
+a=s.index('t.handlePacket(receivedPacket{')
+b=s.index('\n\t\t})',a)+len('\n\t\t})')
+save(transport,s[:a]+'''if reader!=nil {
+        if n:=reader.R1DrainGRO(group[1:]); n>0 {
+            group[0]=p
+            t.r1DispatchGRO(group[:n+1])
+            clear(group[:n+1])
+            continue
+        }
+    }
+    t.handlePacket(r1Incoming(p))'''+s[b:])
+
+incoming=q/'received_packet_queue.go'
+replace(incoming,'if source == q.active {','''return q.r1PushLocked(p,source)
+}
+func (q *receivedPacketQueue) r1PushLocked(p receivedPacket,source *pathReceiver) bool {
+    if source == q.active {''')
+replace(incoming,'''func (q *receivedPacketQueue) Pop() (_ receivedPacket, path pathID, ok bool) {
+	q.mx.Lock()
+	defer q.mx.Unlock()''','''func (q *receivedPacketQueue) r1PopLocked() (_ receivedPacket,path pathID,ok bool) {''')
+s=conn.read_text()
+a=s.index('if c.qlogger != nil {',s.index('if !c.receivedPackets.Push(p, source) {'))
+b=s.index('\n\t\treturn',a)
+save(conn,s[:a]+'c.r1DropIncoming(p)'+s[b:]+'''
+func (c *Conn) r1DropIncoming(p receivedPacket) {
+    r1IngressDrops.Add(1)
+    '''+s[a:b]+'''
+    p.buffer.Decrement()
+    p.buffer.MaybeRelease()
+}
+''')
+
+# A single owner runs the packet loop. Preserve the existing ACK budget,
+# keep handshakes interruptible, and return a detached suffix on error.
+replace(conn,'''for range maxPacketsToProcess {
+		p, path, ok := c.receivedPackets.Pop()
+		if !ok {
+			return wasProcessed, nil
+		}''','''var items [maxPacketsToProcess]r1Input
+    var next,count int
+    if c.handshakeComplete && c.config.EnableDatagrams {
+        c.datagramQueue.r1RX.collect=true
+        defer c.datagramQueue.r1EndReceive()
+        defer c.frameParser.R1EndDatagrams()
+    }
+    for i:=range maxPacketsToProcess {
+        if next==count {
+            width:=maxPacketsToProcess-i
+            if !c.handshakeComplete {width=1}
+            count=c.receivedPackets.r1Take(items[:width])
+            if count==0 {return wasProcessed,nil}
+            c.frameParser.R1Burst=c.datagramQueue.r1RX.collect && count>1
+            next=0
+        }
+        p,path:=items[next].packet,items[next].path
+        next++''')
+replace(conn,'''processed, err := c.handleOnePacket(p, datagramPayloadChecksum, path)
+		if err != nil {''','''processed, err := c.handleOnePacket(p, datagramPayloadChecksum, path)
+        if err != nil {
+            r1DiscardInputs(items[next:count])''')
+replace(conn,'if err := c.triggerSending(now); err != nil {','''c.datagramQueue.r1TX.packing=true
+        sendErr:=c.triggerSending(now)
+        c.datagramQueue.r1EndSend()
+        if err:=sendErr; err!=nil {''')
+
+# Reuse one parser descriptor during a burst, like the existing ACK scratch.
+# Each exported payload is independently bounded and may outlive the next
+# cycle. Old byte slabs are GC-owned; never recycle data still held by a relay.
+parser = q/'internal/wire/frame_parser.go'
+df = q/'internal/wire/datagram_frame.go'
+replace(parser,'type FrameParser struct {','''type FrameParser struct {
+    R1Burst bool
+    r1Datagram DatagramFrame
+    r1Free []byte''')
+replace(parser,'f, l, err := parseDatagramFrame(data, frameType, v)',
+        'f, l, err := p.parseDatagramFrame(data,frameType,v)')
+replace(df,'func parseDatagramFrame(b []byte, typ FrameType, _ protocol.Version)',
+        'func (p *FrameParser) parseDatagramFrame(b []byte, typ FrameType, _ protocol.Version)')
+replace(df,'f := &DatagramFrame{}','''var f *DatagramFrame
+    if p.R1Burst { f=&p.r1Datagram } else { f=&DatagramFrame{} }''')
+replace(df,'f.Data = make([]byte, length)','''if p.R1Burst && length>=256 && length<=2048 {
+        if uint64(len(p.r1Free))<length {p.r1Free=make([]byte,16<<10)}
+        f.Data=p.r1Free[:length:length]
+        p.r1Free=p.r1Free[length:]
+    } else {
+        f.Data=make([]byte,length)
+    }''')
+save(parser,parser.read_text()+'''
+func (p *FrameParser) R1EndDatagrams() {
+    p.R1Burst=false
+    p.r1Datagram=DatagramFrame{}
+}
+''')
+
+# One bounded ring for scalar and vector writers. Keep qlog loss events
+# and scalar readers, including multiple readers sleeping on the same inbox.
+dq=q/'datagram_queue.go'
+for dep in ('internal/utils/ringbuffer','internal/wire'):
+    replace(dq,'\t"github.com/sagernet/quic-go/'+dep+'"\n','')
+replace(dq,'sendQueue ringbuffer.RingBuffer[*wire.DatagramFrame]','r1TX r1SendWindow\n\tr1RX r1ReceiveWindow')
+s=dq.read_text()
+a=s.index('// Add queues a new DATAGRAM')
+b=s.index('// Receive gets a received DATAGRAM',a)
+log=s[s.index('if h.logger.Debug()',a):s.index('\n\t}\n}',s.index('if !queued {',a))]
+log=log.replace('len(f.Data)','len(data)').replace('if h.logger.Debug()', 'if h.logger!=nil && h.logger.Debug()')
+save(dq,s[:a]+'func (h *datagramQueue) r1LogDrop(data []byte) {\n'+log+'\n}\n\n'+s[b:])
+replace(dq,'h.rcvQueue = h.rcvQueue[1:]','''h.rcvQueue[0]=nil
+            if len(h.rcvQueue)==1 {h.rcvQueue=h.rcvQueue[:0]} else {
+                h.rcvQueue=h.rcvQueue[1:]
+                h.r1SignalReader()
+            }''')
 
 
 def receive_loop(directory, client, hy):
@@ -353,6 +471,6 @@ if Path('protocol/zeptun/mobile.go').exists():
             ", process SS GSO/GRO groups: ",r1packet.CipherGSO.Load(),"/",r1packet.CipherGRO.Load())
     }''')
 if Path('protocol/zeptun/r1udp_test.go').exists():
-    for source,dest in [('codec_test.go',q),('cipher_test.go',pkg),('queue_test.go',q),('gro_test.go',udp),('txbatch_linux_test.go',udp)]:
+    for source,dest in [('codec_test.go',q),('cipher_test.go',pkg),('queue_test.go',q),('ingress_test.go',q),('gro_test.go',udp),('txbatch_linux_test.go',udp)]:
         save(dest/('r1_'+source),(src/source).read_text())
 sp.run(['gofmt','-w',*sorted(edits),'protocol/zeptun/r1udp.go','protocol/zeptun/batch.go'],check=True)
