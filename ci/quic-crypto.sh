@@ -18,6 +18,13 @@ python3 transport-lab/peer.py
 # Only generate the metered test tree. Compile the two modes together below.
 sed '/^      CGO_ENABLED=0 go build .*meter-main.go/d' transport-lab/direct/build.sh > out/nq-build.sh
 NQ_METER=1 bash out/nq-build.sh
+# CC0 experimental kernels only in the throwaway Linux probe.
+vaes_rev=8b31faa8777e126f92fa730c81916e1ac19830fd
+git init -q out/exciting
+git -C out/exciting fetch --no-tags --depth=1 https://github.com/JackDoan/exciting-crypto.git "$vaes_rev"
+git -C out/exciting checkout --detach FETCH_HEAD
+test "$(git -C out/exciting rev-parse HEAD)" = "$vaes_rev"
+python3 ci/nq/vaes.py
 python3 ci/nq/apply.py
 cflags=$(sed -n 's/^CGO_CFLAGS=//p' out/native.env)
 ldflags=$(sed -n 's/^CGO_LDFLAGS=//p' out/native.env)
@@ -30,7 +37,7 @@ root=$PWD
   export CGO_LDFLAGS="$crypto -lstdc++ -lpthread -ldl -lm"
   cd after/box
   NQ_ENGINE=boring go test -mod=mod -ldflags '-checklinkname=0' -count=1 -run '^TestLabBoringVector$' github.com/sagernet/quic-go/internal/handshake
-  go build -mod=mod -ldflags '-checklinkname=0' -o "$root/out/probe" "$root/out/meter-main.go"
+  go build -mod=mod -ldflags '-checklinkname=0' -o "$root/out/boring-probe" "$root/out/meter-main.go"
 )
 cc -O3 -Inative/modules/mirzaquic/transport $cflags out/meter-peer.c -o out/native-probe $ldflags -lm
 {
@@ -41,7 +48,12 @@ cc -O3 -Inative/modules/mirzaquic/transport $cflags out/meter-peer.c -o out/nati
   echo 'AEAD input bytes: open includes tag, small <1000. hp_mask pools both directions. CPU includes all process threads.'
   echo 'Suites: 0x1301 AES-128-GCM, 0x1302 AES-256-GCM, 0x1303 ChaCha20-Poly1305.'
   echo 'STAGE units: packets except udp_read_wait (socket messages incl. waiting) and queue_full_wait (waits). Durations overlap.'
-  for engine in go boring ngtcp2; do
+  echo 'Go and VAES share the same CGO_ENABLED=0 probe. Stage timing is enabled for the separate BoringSSL probe.'
+  for engine in go vaes boring ngtcp2; do
+    case "$engine" in
+      go|vaes) cp out/pure-probe out/probe ;;
+      boring) cp out/boring-probe out/probe ;;
+    esac
     mode=quic
     if [[ $engine == ngtcp2 ]]; then mode=ngtcp2; fi
     echo "ENGINE $engine"
