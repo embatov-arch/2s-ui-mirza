@@ -1,4 +1,4 @@
-"""Paired test of already-built R1 binaries; no compilation or full sweep."""
+"""Compare ready R1 binaries under uncapped UDP load on one runner."""
 import importlib.util
 import json
 import os
@@ -15,79 +15,89 @@ before, after = (Path(arg).resolve(strict=True) for arg in sys.argv[3:])
 # QUIC GSO is enabled for the GSRO fixture; actual socket counters
 # determine which offload path was exercised, not just this setting.
 os.environ["QUIC_GO_DISABLE_GSO"] = "false" if mode == "gsro" else "true"
-rate = 500
 seconds = 4
 binaries = {"before": before, "after": after}
 for directory in binaries.values():
     (directory / "rows.jsonl").write_text("")
-    (directory / "summary").write_text(f"Paired TUIC {kind}, 500 Mbit/s, 4s, QUIC GSO {os.environ['QUIC_GO_DISABLE_GSO']} (disable flag)\n")
+    (directory / "summary").write_text(f"Uncapped {kind}, iperf3 -u -b 0 -l 1350, {seconds}s per case\n")
     if (directory / "tuic-ab.txt").exists():
-        raise RuntimeError("native ngtcp2 variant is not the control")
-rows = {}
+        raise RuntimeError("unexpected native ngtcp2 variant")
 
-def socket_counts(path):
-    matches = re.findall(r"R1_TRANSPORT [^\n]+", path.read_text(errors="replace"))
-    if not matches:
-        raise RuntimeError("missing socket counters: " + str(path))
-    return {k:int(v) for k,v in re.findall(r"(\w+)=(\d+)", matches[-1])}
+def counters(log, name):
+    lines = re.findall(r"^" + name + r" [^\n]+", log, re.M)
+    if not lines:
+        raise RuntimeError("missing " + name)
+    return {k:int(v) for k,v in re.findall(r"(\w+)=(\d+)", lines[-1])}
 
-# AB in UP, BA in DN: both on the same runner, each case exactly once.
-for label, direction in (("before","UP"),("after","UP"),("after","DN"),("before","DN")):
+# Each case has a fresh client and server. The same driver runs both binaries.
+def measure(tag, direction, label):
     directory = binaries[label]
     os.chdir(directory)
     sys.argv = ["bench.py", iperf, "throughput"]
-    spec = importlib.util.spec_from_file_location("r1bench", directory/"bench.py")
+    spec = importlib.util.spec_from_file_location("r1bench", after / "bench.py")
     bench = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(bench)
     bench.failed = []
     assert bench.profile and not bench.cpu_run and not bench.tuic_ab
     original = bench.test
-    def fixed_test(*args, **kwargs):
-        kwargs.update(rate=rate,seconds=seconds)
+    def uncapped(*args, **kwargs):
+        kwargs.update(rate=0, seconds=seconds)
         return original(*args, **kwargs)
-    bench.test = fixed_test
-    old_count = len(Path("rows.jsonl").read_text().splitlines())
-    print("\n==========",label,direction,"==========",flush=True)
-    bench.bench("tuic",(kind,direction=="DN"))
-    lines = Path("rows.jsonl").read_text().splitlines()
-    if bench.failed or len(lines)!=old_count+1:
-        raise RuntimeError(f"incomplete {label} {direction}: {bench.failed}")
+    bench.test = uncapped
+    results = Path("rows.jsonl")
+    old_count = len(results.read_text().splitlines())
+    print("\n==========", tag, direction, label, "==========", flush=True)
+    bench.bench(tag, (kind, direction == "DN"))
+    lines = results.read_text().splitlines()
+    if bench.failed or len(lines) != old_count+1:
+        raise RuntimeError(f"incomplete {tag} {label} {direction}: {bench.failed}")
     row = json.loads(lines[-1])
-    if row["mode"]!=kind or row["direction"]!=direction or row["mbps"]!=rate:
+    if (row["route"], row["mode"], row["direction"], row["mbps"], row["seconds"]) != (tag, kind, direction, 0, seconds):
         raise RuntimeError("unexpected test case")
     received_mb = row["receiver_bytes"]/1e6
     if not received_mb:
         raise RuntimeError("no received UDP payload")
-    client = socket_counts(Path(f"tuic-{kind}-{direction}-engine.log"))
-    server = socket_counts(Path(f"tuic-{kind}-{direction}-peer.log"))
-    if mode=="udp" and (client.get("process_quic_gso")!=0 or server.get("process_quic_gso")!=0):
+    logs = [Path(f"{tag}-{kind}-{direction}-{stage}.log").read_text(errors="replace")
+            for stage in ("engine", "peer")]
+    sockets = [counters(log, "R1_TRANSPORT") for log in logs]
+    queues = [counters(log, "R1_QUIC_RX") for log in logs]
+    if mode == "udp" and any(s["process_quic_gso"] for s in sockets):
         raise RuntimeError("QUIC GSO was not disabled")
-    # The pinned peer-only report predates mmsg counters; the TUN
-    # endpoint logs them. Do not invent a server counter or rebuild it.
-    if label=="after" and ("process_quic_mmsg_groups" not in client or "process_quic_mmsg_packets" not in client):
-        raise RuntimeError("missing new client sendmmsg counters")
-    row["client_ms_per_mb"]=10*row["client_cpu"]*row["elapsed"]/received_mb
-    row["server_ms_per_mb"]=10*row["proxy_cpu"]*row["elapsed"]/received_mb
-    row["client_socket"]=client
-    row["server_socket"]=server
-    rows[label,direction]=row
-    print(json.dumps({"variant":label,**row},sort_keys=True),flush=True)
+    tx, rx = (0, 1) if direction == "UP" else (1, 0)
+    sender, receiver = queues[tx], queues[rx]
+    if label == "after" and not sender.get(tag+"_submitted"):
+        raise RuntimeError("missing new sender counters")
+    row.update(variant=label, sockets=sockets, queues=queues,
+               client_ms_per_mb=10*row["client_cpu"]*row["elapsed"]/received_mb,
+               server_ms_per_mb=10*row["proxy_cpu"]*row["elapsed"]/received_mb,
+               r1_drops=counters(logs[0], "R1")["udp_dropped"],
+               quic_drops=receiver["queue_drops"], session_drops=receiver[tag+"_session_drops"],
+               submitted=sender.get(tag+"_submitted", "-"),
+               fragmented=sender.get(tag+"_fragmented", "-"),
+               queued_frames=sender.get(tag+"_queued_frames", "-"),
+               gso=sockets[tx]["process_quic_gso"], gro=sockets[rx]["process_quic_gro"])
+    print(json.dumps(row, sort_keys=True), flush=True)
+    return row
 
-print(f"\n========== PAIRED {kind} / QUIC GSO {'REQUESTED' if mode=='gsro' else 'OFF'} ==========")
-print("dir variant TX_Mbps RX_Mbps loss_pct client_CPU_ms/MB server_CPU_ms/MB mmsg_groups_client/server GSO_groups_client/server GRO_groups_client/server")
-for direction in ("UP","DN"):
-    for label in ("before","after"):
-        r=rows[label,direction]
-        c,s=r["client_socket"],r["server_socket"]
-        print(direction,label,f'{r["tx"]*1000:.2f} {r["rx"]*1000:.2f} {r["metric"]:.3f} {r["client_ms_per_mb"]:.3f} {r["server_ms_per_mb"]:.3f}',
-              f'{c.get("process_quic_mmsg_groups","-")}/{s.get("process_quic_mmsg_groups","-")}',
-              f'{c.get("process_quic_gso","-")}/{s.get("process_quic_gso","-")}',
-              f'{c.get("process_quic_gro","-")}/{s.get("process_quic_gro","-")}')
-        if mode=="gsro":
-            sender,receiver=(c,s) if direction=="UP" else (s,c)
-            gs,gr=sender.get("process_quic_gso",0),receiver.get("process_quic_gro",0)
-            print("  QUIC payload-direction GSO/GRO:",gs,gr,"CONFIRMED" if gs>0 and gr>0 else "NOT BOTH OBSERVED")
-    a,b=rows["before",direction],rows["after",direction]
-    print(direction,"delta CPU ms/MB client/server:",
-          *(f'{100*(b[k]/a[k]-1):+.2f}%' if a[k] else "n/a" for k in ("client_ms_per_mb","server_ms_per_mb")))
-print("A dash indicates a counter not recorded by that pinned binary. CPU cost divided by delivered payload, not offered traffic. One paired sample; not an Android or VPS result.")
+rows = []
+errors = []
+for tag in ("tuic", "hy2"):
+    for direction, order in (("UP", ("before", "after")), ("DN", ("after", "before"))):
+        for label in order:
+            try:
+                rows.append(measure(tag, direction, label))
+            except Exception as exc:
+                errors.append((tag, direction, label, str(exc)))
+                print("FAILED", errors[-1], flush=True)
+
+print(f"\nUncapped {kind} / 1350 bytes / {seconds}s / hy2 uses Salamander")
+print("protocol dir version TX_Mbps RX_Mbps loss_pct client_ms/MB server_ms/MB R1_drops RX_quic_drops RX_session_drops TX_submitted TX_fragmented TX_frames TX_GSO RX_GRO")
+for r in rows:
+    print(r["route"], r["direction"], r["variant"],
+          f'{r["tx"]*1000:.2f} {r["rx"]*1000:.2f} {r["metric"]:.3f}',
+          f'{r["client_ms_per_mb"]:.3f} {r["server_ms_per_mb"]:.3f}',
+          *(r[k] for k in ("r1_drops", "quic_drops", "session_drops", "submitted",
+                           "fragmented", "queued_frames", "gso", "gro")))
+print("RX is delivered payload under overload. GSO/GRO are observed groups. Dashes mark unavailable counters.")
+if errors or len(rows) != 8:
+    raise SystemExit(f"Incomplete load comparison: {errors}")
