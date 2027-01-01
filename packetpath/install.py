@@ -103,10 +103,27 @@ func (c *oobConn) r1ReadBuffered() (Packet, error) {
     stride:=0
     msg := c.messages[c.readPos]''')
 replace(oob,'msg.Buffers[0][:msg.N]', 'msg.Buffers[0][:min(msg.N,len(msg.Buffers[0]))]')
+# ParseOneSocketControlMessage reads a native cmsghdr before checking its
+# length. Validate the slice and every remaining control record first.
+replace(oob,'data := msg.OOB[:msg.NN]', '''if uint(msg.NN)>uint(len(msg.OOB)) {
+        return r1RejectControl(buffer,unix.EINVAL)
+    }
+    data := msg.OOB[:msg.NN]''')
+replace(oob,'''hdr, body, remainder, err := unix.ParseOneSocketControlMessage(data)
+		if err != nil {
+			return Packet{}, err
+		}''','''if len(data)<unix.CmsgLen(0) {
+            return r1RejectControl(buffer,unix.EINVAL)
+        }
+        hdr, body, remainder, err := unix.ParseOneSocketControlMessage(data)
+        if err!=nil {return r1RejectControl(buffer,err)}''')
+for reason in ('invalid IPTOS size','invalid IPV6_TCLASS size'):
+    replace(oob,f'return Packet{{}}, errors.New("{reason}")',
+            f'return r1RejectControl(buffer,errors.New("{reason}"))')
 replace(oob,'if hdr.Level == unix.IPPROTO_IP {','''if hdr.Level==unix.IPPROTO_UDP && hdr.Type==unix.UDP_GRO {
-            if len(body)!=4 || stride!=0 {p.Buffer.Release(); return Packet{},errSkipR1}
+            if len(body)!=4 || stride!=0 {return r1RejectControl(buffer,errSkipR1)}
             stride=int(binary.NativeEndian.Uint32(body))
-            if stride<=0 {p.Buffer.Release();return Packet{},errSkipR1}
+            if stride<=0 {return r1RejectControl(buffer,errSkipR1)}
         }
         if hdr.Level == unix.IPPROTO_IP {''')
 replace(oob,'return p, nil','if c.r1!=nil {return c.r1Split(p,msg,stride)}\n\treturn p,nil')

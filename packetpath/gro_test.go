@@ -105,11 +105,40 @@ func TestR1DrainNoGROErrorOrder(t *testing.T) {
 	}
 	dst[0].Buffer.Release()
 	if c.R1DrainReady(dst[:]) != 0 { t.Fatal("overtook pending error") }
-	if _, err := c.ReadPacket(); err == nil { t.Fatal("lost control error") }
+	if _, err := c.ReadPacket(); err != unix.EINVAL { t.Fatal("wrong control error",err) }
 	p, err := c.ReadPacket()
 	if err != nil || string(p.Data) != "two" { t.Fatal("wrong suffix", err) }
 	p.Buffer.Release()
 	if c.R1DrainReady(dst[:]) != 0 { t.Fatal("replayed suffix") }
+}
+
+// The normal reader and the batch drain share the same metadata parser.
+// Exercise a short record both at the start and after a complete header.
+func TestR1ControlBounds(t *testing.T) {
+	full := unix.UnixRights(7)
+	tail := append(full, 1)
+	for _, test := range []struct {
+		oob []byte
+		n int
+	}{
+		{[]byte{1}, 1},
+		{tail, len(tail)},
+		{full, len(full)+1},
+		{full, -1},
+		{make([]byte, unix.CmsgLen(0)), unix.CmsgLen(0)},
+	} {
+		c := r1BufferedInput("bad", "one", "two")
+		c.messages[0].OOB = test.oob
+		c.messages[0].NN = test.n
+		if _,err:=c.ReadPacket();err!=unix.EINVAL {t.Fatal("control error",test.n,err)}
+		if c.readPos!=1 {t.Fatal("wrong slot after error",c.readPos)}
+		var items [2]Packet
+		if n:=c.R1DrainReady(items[:]);n!=2 || string(items[0].Data)!="one" || string(items[1].Data)!="two" {
+			t.Fatal("lost or replayed packet",n)
+		}
+		for _,p:=range items {p.Buffer.Release()}
+		if c.R1DrainReady(items[:])!=0 {t.Fatal("duplicate suffix")}
+	}
 }
 
 func TestR1GROConcurrentRelease(t *testing.T){

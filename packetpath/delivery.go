@@ -28,9 +28,11 @@ func (c *Conn) R1ConsumeDatagrams(ctx context.Context, consume func([][]byte) er
 }
 
 func (h *datagramQueue) r1Consume(ctx context.Context, consume func([][]byte) error, wake chan<- struct{}) error {
-	if err:=context.Cause(ctx);err!=nil {return err}
-	if consume==nil {return errors.New("nil datagram consumer")}
-	return h.r1Register(ctx,func(v R1ReceivedBatch)error{return consume(v.Frames)},wake,false)
+	var dispatch func(R1ReceivedBatch) error
+	if consume!=nil {
+		dispatch=func(v R1ReceivedBatch) error {return consume(v.Frames)}
+	}
+	return h.r1Register(ctx,dispatch,wake,false)
 }
 
 func (h *datagramQueue) r1Register(ctx context.Context, consume func(R1ReceivedBatch) error, wake chan<- struct{}, borrow bool) error {

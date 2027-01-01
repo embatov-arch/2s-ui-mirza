@@ -12,8 +12,11 @@ def edit(text,old,new):
         raise ValueError(f'Unexpected direct lab revision: {old!r}')
     return text.replace(old,new)
 
-# The parent still has the owning API. Only change the callback signature
-# for the new probe. Preserve unique sequence checks and the measurement.
+# Keep the last pre-borrowing packet path as the baseline across the fix.
+# Both probes include the same recvmmsg drain and GSO fallback.
+baseline='d4b9e53019aa82ca7d419ae0f152a5ee6a3cd458'
+builder=edit(builder,'git archive HEAD^ packetpath',f'git archive {baseline} packetpath')
+# Preserve sequence checks and the original measurement on both sides.
 src=edit(src,'var total,duplicates,deliveries atomic.Int64',
     'var total,duplicates,deliveries,borrowed atomic.Int64')
 src=edit(src,'check(c.R1ConsumeDatagrams(ctx,func(frames [][]byte) error {',
@@ -36,9 +39,12 @@ Path('out/rx-build.sh').write_text(builder)
 PY
 bash out/rx-build.sh
 command -v ethtool || (sudo apt-get update -qq && sudo apt-get install -y ethtool)
+echo "before=d4b9e53 after=$(git rev-parse --short HEAD)" | tee out/results.txt
 for variant in before after; do
   cp "out/$variant" out/probe
   echo "$variant, 3s per direction, CPUs $(nproc), 1100-byte DATAGRAMs, uncapped" | tee -a out/results.txt
   sudo timeout -k 5s 45s python3 -u out/run.py --datagrams-only quic 2>&1 | tee -a out/results.txt
 done
 test "$(grep -cE '^RECEIVE in_place=[1-9][0-9]* ' out/results.txt || true)" -eq 2
+# Require a unique delivery report with no replay in all four measurements.
+test "$(grep -cE '^quic (UP|DN) unique=[1-9][0-9]* duplicates=0 batches=' out/results.txt || true)" -eq 4

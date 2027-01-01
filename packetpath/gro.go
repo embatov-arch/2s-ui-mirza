@@ -132,6 +132,13 @@ func (c *oobConn) r1Split(p Packet,msg ipv4.Message,step int)(Packet,error) {
 	return p,nil
 }
 
+// Both ReadPacket and R1DrainReady consume the slot before decoding control
+// records. Return the slot here, even when the error is reported later.
+func r1RejectControl(b *PacketBuffer, err error) (Packet, error) {
+	b.Release()
+	return Packet{}, err
+}
+
 // Consume one ReadBatch in wire order, finishing each GRO tail before
 // advancing to the next message. Never refill here, even after a drop.
 func (c *oobConn) R1DrainReady(dst []Packet) int {
@@ -156,7 +163,6 @@ func (c *oobConn) R1DrainReady(dst []Packet) int {
 		if err != nil {
 			// A control-message error follows the valid prefix. Report it
 			// exactly once through the listener's ordinary error handling.
-			c.buffers[pos].Release()
 			c.r1ReadErr = err
 			break
 		}
