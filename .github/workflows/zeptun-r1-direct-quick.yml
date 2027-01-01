@@ -11,6 +11,7 @@ on:
         options: [quick, benchmark, all, dim, native-dim]
         default: quick
 env:
+  QUIC_RX: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[r1-quic-rx]') }}
   NATIVE_DIM: ${{ inputs.mode == 'native-dim' || contains(github.event.head_commit.message, '[native-dim]') }}
   DIM_LAB: ${{ inputs.mode == 'dim' || contains(github.event.head_commit.message, '[r1-dim]') }}
 permissions:
@@ -44,6 +45,7 @@ jobs:
           MODE: ${{ inputs.mode || 'push' }}
         run: |
           if [[ "$DIM_LAB" == true || "$NATIVE_DIM" == true ]]; then export MODE=benchmark; fi
+          if [[ "$QUIC_RX" == true ]]; then export MODE=quic-rx; fi
           bash ci/plan.sh >> "$GITHUB_OUTPUT"
 
   native:
@@ -124,6 +126,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          fetch-depth: 2
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
@@ -143,6 +146,13 @@ jobs:
             ci/go.env
       - name: Test only the affected package
         run: bash build.sh unit
+      - name: Compare standalone quic-go receive memory and goodput
+        if: env.QUIC_RX == 'true'
+        run: bash ci/quic-rx.sh
+      - name: Record paired QUIC results
+        if: always() && env.QUIC_RX == 'true'
+        run: |
+          if test -f out/results.txt; then sed 's/^/    /' out/results.txt >> "$GITHUB_STEP_SUMMARY"; fi
 
   binary:
     name: sing-box · package Linux x86-64-v3

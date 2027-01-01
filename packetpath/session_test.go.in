@@ -290,3 +290,39 @@ func TestR1AddressChangesAndRingWrap(t *testing.T) {
 		if targets[i]!=dst || !bytes.Equal(got[i].Bytes(),want[i:i+1]) {t.Fatal("stale address or order",i)}
 	}
 }
+
+func r1Dispatch(frames [][]byte,lookup r1Lookup) error{
+ return r1DispatchBatch(quic.R1ReceivedBatch{Frames:frames},lookup)
+}
+type r1TestOwner struct{ released int }
+func(o *r1TestOwner)R1Release(){o.released++}
+
+func TestR1SessionPayloadRelease(t *testing.T){
+ c:=r1TestSession(t,1)
+ push:=func()*r1TestOwner{
+  o:=new(r1TestOwner)
+  m:=allocMessage()
+  m.data=buf.As([]byte{17,18,19})
+  m.data.R1Bind(o)
+  c.enqueue([]*udpMessage{m})
+  return o
+ }
+ o:=push()
+ b,_,err:=c.WaitReadPacket()
+ if err!=nil || o.released!=0{t.Fatal("early release",err)}
+ b.IncRef()
+ b.Release()
+ if o.released!=0{t.Fatal("discarded live view")}
+ b.DecRef()
+ b.Release()
+ b.Release()
+ if o.released!=1{t.Fatal("release count",o.released)}
+ c.InitializeReadWaiter(N.ReadWaitOptions{BatchSize:2,FrontHeadroom:8})
+ o=push()
+ v,_,err:=c.WaitReadPackets()
+ if err!=nil || len(v)!=1 || o.released!=1 || v[0].Start()<8 || !bytes.Equal(v[0].Bytes(),[]byte{17,18,19}){t.Fatal("headroom copy",err)}
+ buf.ReleaseMulti(v)
+ o=push()
+ c.rx.discard()
+ if o.released!=1{t.Fatal("discard leaked a view")}
+}

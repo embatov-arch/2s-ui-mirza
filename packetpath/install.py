@@ -52,14 +52,20 @@ sq = module('sing-quic',['8f876198ea59','2c66a5f5ee95'])
 udp = q/'internal/udp'
 save(q/'r1_queue.go',(src/'queue.go').read_text())
 save(q/'r1_delivery.go',(src/'delivery.go').read_text())
+save(q/'r1_borrow.go',(src/'borrow.go').read_text())
 save(q/'r1_codec.go',(src/'codec.go').read_text())
 save(udp/'r1_gro.go',(src/'gro.go').read_text())
 save(udp/'r1_txbatch_linux.go',(src/'txbatch_linux.go').read_text())
 
 # Only the socket reader created by quic-go itself is eligible for GRO.
 pool = udp/'buffer_pool.go'
-replace(pool,'type PacketBuffer struct {','type PacketBuffer struct {\n\tr1Owner *r1GROBlock')
+replace(pool,'\t"sync"\n','\t"sync"\n\t"sync/atomic"\n')
+replace(pool,'type PacketBuffer struct {','type PacketBuffer struct {\n\tr1Owner *r1GROBlock\n\tr1Pins atomic.Int32')
 replace(pool,'func (b *PacketBuffer) putBack() {','''func (b *PacketBuffer) putBack() {
+    if b.r1Pins.Load()!=0 { b.R1Release(); return }
+    b.r1Recycle()
+}
+func (b *PacketBuffer) r1Recycle() {
     if b.r1Owner != nil {
         block := b.r1Owner
         *b = PacketBuffer{}
@@ -262,6 +268,22 @@ replace(conn,'if err := c.triggerSending(now); err != nil {','''c.datagramQueue.
         c.datagramQueue.r1EndSend()
         if err:=sendErr; err!=nil {''')
 
+# Borrow only in-place 1-RTT plaintext after authentication and duplicate checks.
+unpacked='isNonProbing, pathChallenge, err := c.handleUnpackedShortHeaderPacket(destConnID, pn, data, p.ecn, p.rcvTime, log)'
+replace(conn,unpacked,'''rx:=&c.datagramQueue.r1RX
+    if rx.collect && !isCoalesced {
+        header:=int(wire.ShortHeaderLen(destConnID,pnLen))
+        if d:=rx.reader.Load(); d!=nil && d.active && d.borrow &&
+            p.buffer.R1Contains(p.data) && len(data)>0 && header<len(p.data) &&
+            len(data)<=len(p.data)-header && &p.data[header]==&data[0] {
+            rx.source=p.buffer
+            c.frameParser.R1Borrow=true
+        }
+    }
+    '''+unpacked+'''
+    c.frameParser.R1Borrow=false
+    rx.source=nil''')
+
 # Reuse one parser descriptor during a burst, like the existing ACK scratch.
 # Each exported payload is independently bounded and may outlive the next
 # cycle. Old byte slabs are GC-owned; never recycle data still held by a relay.
@@ -269,6 +291,7 @@ parser = q/'internal/wire/frame_parser.go'
 df = q/'internal/wire/datagram_frame.go'
 replace(parser,'type FrameParser struct {','''type FrameParser struct {
     R1Burst bool
+    R1Borrow bool
     r1Datagram DatagramFrame
     r1Free []byte''')
 replace(parser,'f, l, err := parseDatagramFrame(data, frameType, v)',
@@ -276,8 +299,12 @@ replace(parser,'f, l, err := parseDatagramFrame(data, frameType, v)',
 replace(df,'func parseDatagramFrame(b []byte, typ FrameType, _ protocol.Version)',
         'func (p *FrameParser) parseDatagramFrame(b []byte, typ FrameType, _ protocol.Version)')
 replace(df,'f := &DatagramFrame{}','''var f *DatagramFrame
-    if p.R1Burst { f=&p.r1Datagram } else { f=&DatagramFrame{} }''')
-replace(df,'f.Data = make([]byte, length)','''if p.R1Burst && length>=256 && length<=2048 {
+    if p.R1Burst || p.R1Borrow { f=&p.r1Datagram } else { f=&DatagramFrame{} }''')
+replace(df,'f.Data = make([]byte, length)','''if p.R1Borrow {
+        f.Data=b[:length:length]
+        return f,startLen-len(b)+int(length),nil
+    }
+    if p.R1Burst && length>=256 && length<=2048 {
         if uint64(len(p.r1Free))<length {p.r1Free=make([]byte,16<<10)}
         f.Data=p.r1Free[:length:length]
         p.r1Free=p.r1Free[length:]
@@ -287,6 +314,7 @@ replace(df,'f.Data = make([]byte, length)','''if p.R1Burst && length>=256 && len
 save(parser,parser.read_text()+'''
 func (p *FrameParser) R1EndDatagrams() {
     p.R1Burst=false
+    p.R1Borrow=false
     p.r1Datagram=DatagramFrame{}
 }
 ''')
@@ -304,6 +332,29 @@ log=s[s.index('if h.logger.Debug()',a):s.index('\n\t}\n}',s.index('if !queued {'
 log=log.replace('len(f.Data)','len(data)').replace('if h.logger.Debug()', 'if h.logger!=nil && h.logger.Debug()')
 save(dq,s[:a]+'func (h *datagramQueue) r1LogDrop(data []byte) {\n'+log+'\n}\n\n'+s[b:])
 replace(dq,'\t"context"\n','')
+
+
+# Attach the retained view to the managed Buffer lifetime. Use a disposable
+# copy of the exact sing dependency, never edit the shared module cache.
+sing=module('sing',['36ef201ba833'])
+buffer=sing/'common/buf/buffer.go'
+replace(buffer,'type Buffer struct {','''type Buffer struct {
+    r1Owner interface{ R1Release() }''')
+replace(buffer,'common.Must(Put(b.data))','''if b.r1Owner!=nil {
+        owner:=b.r1Owner
+        *b=Buffer{}
+        owner.R1Release()
+        return
+    }
+    common.Must(Put(b.data))''')
+save(buffer,buffer.read_text()+'''
+// R1Bind attaches one already-retained receive reference to an As view.
+func (b *Buffer) R1Bind(owner interface{ R1Release() }) {
+    if b.managed || owner==nil {panic("invalid borrowed packet buffer")}
+    b.r1Owner=owner
+    b.managed=true
+}
+''')
 
 
 def receive_loop(directory, client, hy):
@@ -475,6 +526,6 @@ if Path('protocol/zeptun/mobile.go').exists():
             ", process SS GSO/GRO groups: ",r1packet.CipherGSO.Load(),"/",r1packet.CipherGRO.Load())
     }''')
 if Path('protocol/zeptun/r1udp_test.go').exists():
-    for source,dest in [('codec_test.go',q),('cipher_test.go',pkg),('queue_test.go',q),('ingress_test.go',q),('delivery_test.go',q),('gro_test.go',udp),('txbatch_linux_test.go',udp)]:
+    for source,dest in [('codec_test.go',q),('cipher_test.go',pkg),('queue_test.go',q),('ingress_test.go',q),('delivery_test.go',q),('borrow_test.go',q),('gro_test.go',udp),('txbatch_linux_test.go',udp)]:
         save(dest/('r1_'+source),(src/source).read_text())
 sp.run(['gofmt','-w',*sorted(edits),'protocol/zeptun/r1udp.go','protocol/zeptun/batch.go'],check=True)

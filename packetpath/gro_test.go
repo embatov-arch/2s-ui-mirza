@@ -111,3 +111,31 @@ func TestR1DrainNoGROErrorOrder(t *testing.T) {
 	p.Buffer.Release()
 	if c.R1DrainReady(dst[:]) != 0 { t.Fatal("replayed suffix") }
 }
+
+func TestR1GROConcurrentRelease(t *testing.T){
+ block:=new(r1GROBlock)
+ block.left.Store(2)
+ b:=&block.views[0]
+ *b=PacketBuffer{refCount:1,r1Owner:block,Data:block.data[:12:12]}
+ b.Data[0]=42
+ const readers=8
+ for range readers{b.R1Retain()}
+ b.Release()
+ if block.left.Load()!=2{t.Fatal("premature block release")}
+ done:=make(chan struct{},readers)
+ for range readers{
+  go func(){
+   if b.Data[0]!=42{t.Error("changed view")}
+   b.R1Release()
+   done<-struct{}{}
+  }()
+ }
+ for range readers{<-done}
+ if block.left.Load()!=1{t.Fatal("lost segment reference")}
+ block.release()
+ b=GetPacketBuffer()
+ b.R1Retain()
+ b.R1Release()
+ if b.r1Pins.Load()!=1{t.Fatal("lost QUIC pin")}
+ b.Release()
+}

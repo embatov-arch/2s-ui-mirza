@@ -27,6 +27,7 @@ if [[ $mode == unit ]]; then
  go test -mod=mod -count=1 -timeout 30s -ldflags '-checklinkname=0' "./$pkg" ./common/r1packet \
    github.com/sagernet/sing-quic/hysteria2 github.com/sagernet/sing-quic/tuic -run '^TestR1' -v
  cd .r1-deps/quic-go
+ if [[ ${QUIC_RX:-false} == true ]]; then export GOFLAGS="$GOFLAGS -race"; fi
  exec go test -mod=mod -count=1 -timeout 30s . ./internal/udp -run '^TestR1' -v
 fi
 mkdir -p ../release

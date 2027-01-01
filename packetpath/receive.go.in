@@ -26,9 +26,9 @@ type r1Decoder struct {
 func r1Receive(ctx context.Context, conn *quic.Conn, lookup r1Lookup) error {
 	// Invoked after the authentication gate. Only decode and enqueue here.
 	// The caller of r1Receive handles errors and closes outside the QUIC loop.
-	return conn.R1ConsumeDatagrams(ctx,func(frames [][]byte) error {
-		r1Datagrams.Received(len(frames))
-		if err:=r1Dispatch(frames,lookup); err!=nil {return E.Cause(err,"handle message")}
+	return conn.R1ConsumeBorrowed(ctx,func(batch quic.R1ReceivedBatch) error {
+		r1Datagrams.Received(len(batch.Frames))
+		if err:=r1DispatchBatch(batch,lookup); err!=nil {return E.Cause(err,"handle message")}
 		return nil
 	})
 }
@@ -36,7 +36,7 @@ func r1Receive(ctx context.Context, conn *quic.Conn, lookup r1Lookup) error {
 // A lookup is valid only for a contiguous run in this drain. Commands
 // retain their protocol semantics. Never merge across sessions, and flush
 // the valid prefix before reporting a malformed frame.
-func r1Dispatch(frames [][]byte, lookup r1Lookup) error {
+func r1DispatchBatch(batch quic.R1ReceivedBatch, lookup r1Lookup) error {
 	var decoder r1Decoder
 	var dst *udpPacketConn
 	var group [quic.R1ReceiveCapacity]*udpMessage
@@ -44,7 +44,7 @@ func r1Dispatch(frames [][]byte, lookup r1Lookup) error {
 	flush := func() {
 		if n > 0 { dst.enqueue(group[:n]); n = 0 }
 	}
-	for _, frame := range frames {
+	for i, frame := range batch.Frames {
 		data, err := r1Payload(frame)
 		if err != nil { flush(); return err }
 		if data == nil { continue }
@@ -58,6 +58,15 @@ func r1Dispatch(frames [][]byte, lookup r1Lookup) error {
 			flush()
 			dst = lookup(m)
 			if dst == nil { m.releaseMessage(); continue }
+		}
+		if batch.Borrowed(i) {
+			// Partial messages can stay in the defragmenter for seconds.
+			// Keep only their useful bytes to avoid pinning an entire GRO block.
+			if m.fragmentTotal>1 || m.data.Len()==0 {
+				m.data=m.data.ToOwned()
+			} else {
+				m.data.R1Bind(batch.Retain(i))
+			}
 		}
 		if m = dst.defragger.feed(m); m != nil {
 			group[n] = m

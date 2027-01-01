@@ -11,7 +11,8 @@ var errR1ReaderBusy = errors.New("datagram reader already registered")
 // changes active or invokes consume. No callback runs under a queue lock.
 type r1DatagramReader struct {
 	ctx context.Context
-	consume func([][]byte) error
+	consume func(R1ReceivedBatch) error
+	borrow bool
 	done chan error
 	active bool
 }
@@ -29,7 +30,13 @@ func (c *Conn) R1ConsumeDatagrams(ctx context.Context, consume func([][]byte) er
 func (h *datagramQueue) r1Consume(ctx context.Context, consume func([][]byte) error, wake chan<- struct{}) error {
 	if err:=context.Cause(ctx);err!=nil {return err}
 	if consume==nil {return errors.New("nil datagram consumer")}
-	d:=&r1DatagramReader{ctx:ctx,consume:consume,done:make(chan error,1)}
+	return h.r1Register(ctx,func(v R1ReceivedBatch)error{return consume(v.Frames)},wake,false)
+}
+
+func (h *datagramQueue) r1Register(ctx context.Context, consume func(R1ReceivedBatch) error, wake chan<- struct{}, borrow bool) error {
+	if err:=context.Cause(ctx);err!=nil {return err}
+	if consume==nil {return errors.New("nil datagram consumer")}
+	d:=&r1DatagramReader{ctx:ctx,consume:consume,borrow:borrow,done:make(chan error,1)}
 	h.rcvMx.Lock()
 	select {
 	case <-h.closed:
@@ -79,7 +86,7 @@ func (h *datagramQueue) r1BeginReceive() {
 	h.rcvMx.Unlock()
 	d.active=true
 	if len(early)>0 {
-		err:=d.consume(early)
+		err:=d.consume(R1ReceivedBatch{Frames:early})
 		clear(early)
 		if err!=nil {h.r1FinishReader(d,err)}
 	}

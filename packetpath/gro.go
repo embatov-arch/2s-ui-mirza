@@ -165,3 +165,23 @@ func (c *oobConn) R1DrainReady(dst []Packet) int {
 	}
 	return n
 }
+
+// Require the same backing storage and end capacity. Independent codec
+// scratch continues through the copying parser.
+func(b *PacketBuffer) R1Contains(data []byte)bool{
+ if b==nil||len(data)==0{return false}
+ raw:=b.Data[:cap(b.Data)]
+ off:=len(raw)-cap(data)
+ return off>=0 && &raw[off]==&data[0]
+}
+
+// Only the connection loop retains, while readers can release concurrently.
+// The first handoff reserves one pin for putBack and one for the reader.
+func(b *PacketBuffer) R1Retain(){
+ if b.r1Pins.Load()==0{b.r1Pins.Store(2)}else{b.r1Pins.Add(1)}
+}
+func(b *PacketBuffer) R1Release(){
+ n:=b.r1Pins.Add(-1)
+ if n<0{panic("datagram released twice")}
+ if n==0{b.r1Recycle()}
+}

@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/sagernet/quic-go/internal/protocol"
+	"github.com/sagernet/quic-go/internal/udp"
 	"github.com/sagernet/quic-go/internal/wire"
 )
 
@@ -238,10 +239,13 @@ func (h *datagramQueue) addR1(ctx context.Context, batch R1DatagramBatch, curren
 var r1QueueDrops atomic.Uint64
 func R1QueueDrops()uint64 {return r1QueueDrops.Load()}
 
-// One producer (the QUIC run loop) accumulates parsed, owned payloads.
+// One producer (the QUIC run loop) accumulates parsed payloads.
 // Never wait for more traffic. Publish even a single frame on turn exit.
 type r1ReceiveWindow struct {
 	pending [][]byte
+	source *udp.PacketBuffer
+	owners []*udp.PacketBuffer
+	borrowed int
 	collect bool
 	reader atomic.Pointer[r1DatagramReader]
 	scalarReaders int // protected by rcvMx
@@ -250,6 +254,7 @@ type r1ReceiveWindow struct {
 func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
 	w:=&h.r1RX
 	if w.collect && w.pending==nil {w.pending=make([][]byte,0,maxPacketsToProcess)}
+	if w.source!=nil {w.borrow(len(w.pending))}
 	w.pending=append(w.pending,f.Data)
 	if !w.collect || len(w.pending)==maxPacketsToProcess {h.r1Publish()}
 }
@@ -267,9 +272,8 @@ func (h *datagramQueue) r1Publish() {
 	// may keep each payload. The next turn can reuse the vector immediately.
 	if d:=w.reader.Load(); d!=nil && d.active {
 		if d.ctx.Err()==nil {
-			err:=d.consume(group)
-			clear(group)
-			w.pending=group[:0]
+			err:=d.consume(w.batch())
+			w.reset()
 			if err!=nil { h.r1FinishReader(d,err) }
 			return
 		}
@@ -280,6 +284,7 @@ func (h *datagramQueue) r1Publish() {
 	// users of the standard ReceiveDatagram API, retain the bounded inbox.
 	h.rcvMx.Lock()
 	n:=min(len(group),maxDatagramRcvQueueLen-len(h.rcvQueue))
+	w.ownPrefix(n)
 	h.rcvQueue=append(h.rcvQueue,group[:n]...)
 	if n>0 {h.r1SignalReader()}
 	h.rcvMx.Unlock()
@@ -287,8 +292,7 @@ func (h *datagramQueue) r1Publish() {
 		r1QueueDrops.Add(uint64(len(group)-n))
 		for _,data:=range group[n:] {h.r1LogDrop(data)}
 	}
-	clear(group)
-	w.pending=group[:0]
+	w.reset()
 }
 
 func (h *datagramQueue) r1SignalReader() {
