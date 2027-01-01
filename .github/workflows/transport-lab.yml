@@ -9,7 +9,7 @@ permissions:
   actions: read
 jobs:
   build:
-    if: ${{ github.event_name != 'push' || !(contains(github.event.head_commit.message, '[r1-udp-ab]') || contains(github.event.head_commit.message, '[r1-gsro-ab]')) }}
+    if: ${{ github.event_name != 'push' || !(contains(github.event.head_commit.message, '[ng-gsro]') || contains(github.event.head_commit.message, '[r1-udp-ab]') || contains(github.event.head_commit.message, '[r1-gsro-ab]')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -85,6 +85,34 @@ jobs:
             out/versions.txt
             out/SHA256SUMS
           retention-days: 7
+
+  ng-datagrams:
+    name: Direct ngtcp2 DATAGRAM with GSO and GRO
+    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[ng-gsro]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Reuse the standalone ngtcp2 probe from 61c9efa
+        uses: actions/download-artifact@v4
+        with:
+          name: r1-quic-lab
+          run-id: 52990761222
+          github-token: ${{ github.token }}
+          path: out
+      - name: Uncapped direct DATAGRAM in both directions
+        run: |
+          set -euo pipefail
+          (cd out && grep -E '  native-probe$' SHA256SUMS | sha256sum -c - && chmod +x native-probe)
+          cp transport-lab/run.py out/run.py
+          command -v ethtool || (sudo apt-get update -qq && sudo apt-get install -y ethtool)
+          echo "ngtcp2 to ngtcp2, 1100-byte DATAGRAMs, 3 seconds per direction, uncapped" > out/direct.txt
+          sudo timeout -k 5s 75s python3 -u out/run.py --datagrams-only ngtcp2 2>&1 | tee -a out/direct.txt
+      - if: always()
+        run: |
+          if test -f out/direct.txt; then sed 's/^/    /' out/direct.txt >> "$GITHUB_STEP_SUMMARY"; fi
 
   udp-ab:
     name: Uncapped Hysteria2 and TUIC UDP comparison

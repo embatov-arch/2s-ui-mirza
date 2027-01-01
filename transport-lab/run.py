@@ -4,6 +4,9 @@ def call(*args):
     sp.run(args,check=True)
 def ip(*args):
     call("ip",*args)
+datagrams_only = "--datagrams-only" in sys.argv
+if datagrams_only:
+    sys.argv.remove("--datagrams-only")
 if "--15g" in sys.argv:
     sys.argv.remove("--15g")
     os.environ["R1_LAB_GBPS"]="15"
@@ -33,8 +36,14 @@ def bench(mode,kind,direction,tmp):
             results.append((*map(float,m.groups()),*map(int,counts.groups())))
         if direction=="UP":results.reverse()
         (sent,sc,sa,gs,_,outgoing,_),(got,rc,ra,_,gr,_,incoming)=results
-        if not gs or not gr: raise RuntimeError(f"GSRO unconfirmed GSO={gs}/{outgoing} GRO={gr}/{incoming}")
+        if not gs or not gr or not outgoing or not incoming: raise RuntimeError(f"GSRO unconfirmed GSO={gs}/{outgoing} GRO={gr}/{incoming}")
         if not sent or not got:raise RuntimeError("no payload")
+        if datagrams_only and mode=="ngtcp2":
+            # The pinned native probe queues one 1100-byte payload per DATAGRAM.
+            # GROUPS counts aggregate socket messages, including control traffic.
+            print(f"{mode} {direction} submitted={int(sent)//1100} received={int(got)//1100} "
+                  f"submitted_per_socket_message={sent/1100/outgoing:.2f} "
+                  f"received_per_socket_message={got/1100/incoming:.2f}", flush=True)
         loss=f"{100*(sent-got)/sent:.2f}%" if kind=="udp" else "-"
         print(f"{mode:6} {kind:6} {direction} TX {sent*8/3e9:6.3f} RX {got*8/3e9:6.3f} Gbps loss {loss:>7} CPU tx/rx {sc/3*100:.1f}/{rc/3*100:.1f}% GSO={gs}/{outgoing} GRO={gr}/{incoming}",flush=True)
     finally:
@@ -59,7 +68,7 @@ try:
         modes = ["hy2","sal","gecko","tuic"] if retry else sys.argv[1:]
         for mode in modes or ["udp","quic","hy2","sal","gecko","tuic"]:
             if mode not in ("ngtcp2","udp","quic","hy2","sal","gecko","tuic"):raise ValueError(mode)
-            for kind in (["udp"] if retry or mode=="udp" else ["udp","stream"]):
+            for kind in (["udp"] if datagrams_only or retry or mode=="udp" else ["udp","stream"]):
                 for direction in ["UP","DN"]:
                     try:bench(mode,kind,direction,tmp)
                     except Exception as e:
