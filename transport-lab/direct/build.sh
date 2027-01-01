@@ -57,6 +57,8 @@ func (c *Conn) R1ConsumeDatagrams(ctx context.Context, consume func([][]byte)err
 }
 """)
 with (q/'r1_codec.go').open('a') as f:
+    direct='NQDirectWrites()' if 'func NQDirectWrites()' in (q/'r1_ready.go').read_text() else '0'
+    f.write('\nfunc LabDirectCounts() uint64 { return '+direct+' }\n')
     f.write("""
 func LabCounts()(uint64,uint64,uint64,uint64) {
     g,r:=R1Offloads()

@@ -20,6 +20,11 @@ remain per packet. Handshakes, path probes, unvalidated paths, external
 congestion controllers and qlog tracing keep their ordinary accounting.
 NQ can group equal-length short packets even below the current path MTU.
 It also supports a short tail and the ordinary UDP path without GSO.
+For a complete GSO group carrying DATAGRAM frames on an idle native Linux
+socket, the connection loop writes it directly with MSG_DONTWAIT. Entries
+already committed to the socket-readiness worker cannot be overtaken. A
+busy socket, separate tail, or unsupported codec uses the existing writer
+without replaying any accepted group.
 
 ## Comparison
 

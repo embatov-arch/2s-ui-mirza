@@ -3,6 +3,7 @@ package quic
 import (
 	"errors"
 	"net"
+	"sync/atomic"
 	"github.com/sagernet/quic-go/internal/protocol"
 	"github.com/sagernet/quic-go/internal/udp"
 )
@@ -28,8 +29,48 @@ func (s *r1Series) record(size protocol.ByteCount) bool {
 	return size == protocol.ByteCount(s.step) && s.count < r1MaxSegments
 }
 
+// The native reference writes a completed aggregate before returning to its
+// receive turn. The fast path is available only when the older async writer
+// has committed every previous entry, and the complete group can be sent in
+// one nonblocking socket operation. Retain the readiness worker for a busy
+// socket, a separate tail, a codec, or a GSO failure.
+var nqDirectWrites atomic.Uint64
+
+func NQDirectWrites() uint64 { return nqDirectWrites.Load() }
+
+type nqDirectWriter interface {
+	nqTryWriteDirect([]byte,uint16,protocol.ECN) bool
+}
+
+type nqDirectSocket interface {
+	R1TryWritePacket([]byte,net.Addr,[]byte,uint16,protocol.ECN) bool
+}
+
+func (c *sconn) nqTryWriteDirect(p []byte,step uint16,ecn protocol.ECN) bool {
+	w,ok:=c.Conn.(nqDirectSocket)
+	if !ok || !c.wroteFirstPacket || c.gotGSOError.Load() { return false }
+	ai:=c.remoteAddrInfo.Load()
+	if ai==nil { return false }
+	return w.R1TryWritePacket(p,ai.addr,ai.oob,step,ecn)
+}
+
+func (h *sendQueue) nqTryDirect(e queueEntry) bool {
+	if !e.nqDirect || e.gsoSize==0 || e.r1Tail!=0 ||
+		len(e.buf.Data)<=int(e.gsoSize) || h.r1Pending.Load()!=0 { return false }
+	select {case <-h.runStopped: return false; default:}
+	w,ok:=h.conn.(nqDirectWriter)
+	if !ok || !w.nqTryWriteDirect(e.buf.Data,e.gsoSize,e.ecn) { return false }
+	nqDirectWrites.Add(1)
+	e.buf.Release()
+	return true
+}
+
 func (h *sendQueue) writeR1Ready(e queueEntry) error {
 	remaining := len(h.queue)
+	initial:=remaining
+	// A dequeued entry remains in flight while Write blocks. Count both
+	// that entry and every extra entry drained by writeR1NonGSO.
+	defer func(){h.r1Pending.Add(-int64(1+initial-remaining))}()
 	for {
 		if sender, ok := h.conn.(r1ReadyBatchSender); ok && e.gsoSize == 0 && remaining > 0 && sender.r1CanWriteReadyBatch() {
 			next, err := h.writeR1NonGSO(e, &remaining, sender)

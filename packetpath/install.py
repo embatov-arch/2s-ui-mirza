@@ -131,6 +131,21 @@ replace(oob,'if hdr.Level == unix.IPPROTO_IP {','''if hdr.Level==unix.IPPROTO_UD
 replace(oob,'return p, nil','if c.r1!=nil {return c.r1Split(p,msg,stride)}\n\treturn p,nil')
 replace(oob,'if c.onWrite != nil && n > 0 {',
         'if err==nil && n==len(b) && segmentSize>0 && c.segmentWriter==nil {R1GSOGroups.Add(1)}\n\tif c.onWrite != nil && n > 0 {')
+replace(oob,'func (c *oobConn) WritePacket(b []byte, addr net.Addr, packetInfoOOB []byte, gsoSize uint16, ecn protocol.ECN) (int, error) {','''func (c *oobConn) WritePacket(b []byte, addr net.Addr, packetInfoOOB []byte, gsoSize uint16, ecn protocol.ECN) (int,error) {
+    return c.r1WritePacket(b,addr,packetInfoOOB,gsoSize,ecn,false)
+}
+func (c *oobConn) r1WritePacket(b []byte, addr net.Addr, packetInfoOOB []byte, gsoSize uint16, ecn protocol.ECN, direct bool) (int,error) {''')
+replace(oob,'err = c.sysConn.Write(func(fd uintptr) bool {','''if direct {
+            err=c.sysConn.Control(func(fd uintptr) {
+                for {
+                    n,sendErr=unix.SendmsgN(int(fd),b,oob,sockaddr,unix.MSG_DONTWAIT)
+                    if sendErr!=unix.EINTR {break}
+                }
+            })
+        } else {
+            err = c.sysConn.Write(func(fd uintptr) bool {''')
+replace(oob,'return sendErr != unix.EAGAIN\n\t\t})','return sendErr != unix.EAGAIN\n\t\t})\n        }')
+save(udp/'r1_direct_linux.go',(src/'direct_linux.go').read_text())
 save(q/'r1_ready.go',(src/'ready.go').read_text())
 sender=q/'send_conn.go'
 replace(sender,'gotGSOError bool','gotGSOError atomic.Bool')
@@ -151,14 +166,24 @@ save(sender,text[:start]+'''grouped:=gsoSize>0 && len(p)>int(gsoSize)
 # Preserve the pinned version's nonfatal error handling for every write.
 sendq=q/'send_queue.go'
 replace(sendq,'type sender interface {','type sender interface {\n\tsendR1Entry(queueEntry)')
-replace(sendq,'type queueEntry struct {','type queueEntry struct {\n\tr1Tail uint16')
+replace(sendq,'import (','import (\n\t"sync/atomic"')
+replace(sendq,'type sendQueue struct {','type sendQueue struct {\n\tr1Pending atomic.Int64')
+replace(sendq,'type queueEntry struct {','type queueEntry struct {\n\tr1Tail uint16\n\tnqDirect bool')
 replace(sendq,'''select {
 	case h.queue <- queueEntry{buf: p, gsoSize: gsoSize, ecn: ecn}:''',
         '''h.sendR1Entry(queueEntry{buf:p, gsoSize:gsoSize, ecn:ecn})
 }
 func (h *sendQueue) sendR1Entry(entry queueEntry) {
+    if h.nqTryDirect(entry) {return}
+    h.r1Pending.Add(1)
     select {
     case h.queue <- entry:''')
+replace(sendq,'case <-h.runStopped:\n\tdefault:\n\t\tpanic("sendQueue.Send would have blocked")','''case <-h.runStopped:
+        h.r1Pending.Add(-1)
+        entry.buf.Release()
+    default:
+        h.r1Pending.Add(-1)
+        panic("sendQueue.Send would have blocked")''')
 text=sendq.read_text()
 start=text.index('if err := h.conn.Write(e.buf.Data, e.gsoSize, e.ecn);')
 end=text.index('e.buf.Release()',start)
@@ -177,7 +202,8 @@ assert group.count('udp.GetLargePacketBuffer()') == 2
 group = group.replace('udp.GetLargePacketBuffer()', 'udp.R1SendBuffer(c.config.EnableDatagrams)')
 group = group.replace('sendPacketsWithGSO(now monotime.Time)', 'sendPacketsWithGSO(now monotime.Time, extra protocol.ByteCount)')
 group = group.replace('maxSize := c.maxPacketSize()', '''maxSize := c.maxPacketSize()
-    var series r1Series''')
+    var series r1Series
+    nqGroupStart:=c.datagramQueue.r1TX.next''')
 a = group.index('// Append another packet if')
 b = group.index('if dontSendMore {',a)
 group = group[:a]+'''same := series.record(size)
@@ -187,8 +213,10 @@ group = group[:a]+'''same := series.record(size)
             buf.Len()+maxSize+protocol.ByteCount(series.count+1)*extra <= buf.Cap() {
             continue
         }
-        c.sendQueue.sendR1Entry(queueEntry{buf:buf, gsoSize:series.step, ecn:ecn, r1Tail:series.tail})
+        c.sendQueue.sendR1Entry(queueEntry{buf:buf, gsoSize:series.step, ecn:ecn, r1Tail:series.tail,
+            nqDirect:c.handshakeConfirmed && c.datagramQueue.r1TX.next!=nqGroupStart})
         series = r1Series{}
+        nqGroupStart=c.datagramQueue.r1TX.next
         '''+group[b:]
 save(conn,text[:start]+group+text[end:])
 replace(udp/'conn.go','type Capabilities struct {','type Capabilities struct {\n\tR1GSOOverhead protocol.ByteCount')
@@ -667,6 +695,6 @@ if Path('protocol/zeptun/mobile.go').exists():
             ", process SS GSO/GRO groups: ",r1packet.CipherGSO.Load(),"/",r1packet.CipherGRO.Load())
     }''')
 if Path('protocol/zeptun/r1udp_test.go').exists():
-    for source,dest in [('codec_test.go',q),('cipher_test.go',pkg),('queue_test.go',q),('sent_test.go',ack),('nq_send_test.go',ack),('nq_pacing_test.go',cc),('packer_test.go',q),('ingress_test.go',q),('delivery_test.go',q),('borrow_test.go',q),('gro_test.go',udp),('txbatch_linux_test.go',udp)]:
+    for source,dest in [('codec_test.go',q),('cipher_test.go',pkg),('queue_test.go',q),('sent_test.go',ack),('nq_send_test.go',ack),('nq_pacing_test.go',cc),('packer_test.go',q),('ingress_test.go',q),('delivery_test.go',q),('borrow_test.go',q),('gro_test.go',udp),('txbatch_linux_test.go',udp),('direct_linux_test.go',udp)]:
         save(dest/('r1_'+source),(src/source).read_text())
 sp.run(['gofmt','-w',*sorted(edits),'protocol/zeptun/r1udp.go','protocol/zeptun/batch.go'],check=True)

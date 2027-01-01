@@ -78,7 +78,9 @@ func TestR1ShortReady(t *testing.T) {
 			b.Data=append(b.Data,part...)
 			if !series.record(protocol.ByteCount(len(part))) && i+1!=len(segments) {t.Fatal("premature flush")}
 		}
+		h.r1Pending.Add(1)
 		if err:=h.writeR1Ready(queueEntry{buf:b,gsoSize:series.step,ecn:mark,r1Tail:series.tail});err!=nil {t.Fatal(err)}
+		if h.r1Pending.Load()!=0 {t.Fatal("uncommitted write")}
 	}
 	emit(1,"abc","def","gh")
 	emit(2,"ij","kl","mno")
@@ -176,7 +178,9 @@ func TestR1ReadyBatchPartial(t *testing.T) {
 	h.queue<-entry("ccc",0,1)
 	h.queue<-entry("dddd",0,2)
 	h.queue<-entry("eeee",1200,2)
+	h.r1Pending.Add(5)
 	if err:=h.writeR1Ready(entry("a",0,1));err!=nil {t.Fatal(err)}
+	if h.r1Pending.Load()!=0 {t.Fatal("uncommitted batch")}
 	want:=[]string{"a","bb","ccc","dddd","eeee"}
 	if r.batches!=1 || len(r.writes)!=len(want) || len(h.queue)!=0 {t.Fatal(r.batches,r.writes)}
 	for i,v:=range want {if r.writes[i]!=v {t.Fatal("replayed, reordered or lost packet",r.writes)}}
@@ -260,4 +264,46 @@ func TestR1GSOSplitBatch(t *testing.T) {
 			t.Fatal("wrong fallback or duplicate delivery", tc, w.batches, w.singles, w.messages)
 		}
 	}
+}
+
+type nqTestWriter struct {
+	r1Recorder
+	allow bool
+	calls int
+}
+func (w *nqTestWriter) nqTryWriteDirect(p []byte,step uint16,ecn protocol.ECN) bool {
+	w.calls++
+	if !w.allow {return false}
+	_ = w.Write(p,step,ecn)
+	return true
+}
+
+func TestR1NQDirectPreservesPendingOrder(t *testing.T) {
+	w:=&nqTestWriter{}
+	h:=newSendQueue(w).(*sendQueue)
+	entry:=func(s string)queueEntry{
+		b:=udp.GetLargePacketBuffer()
+		b.Data=append(b.Data,s...)
+		return queueEntry{buf:b,gsoSize:2,ecn:protocol.ECT0,nqDirect:true}
+	}
+	// The first native attempt cannot write. It must enter the readiness
+	// worker; the next aggregate cannot pass it, even if it is dequeued.
+	h.sendR1Entry(entry("aabb"))
+	a:=<-h.queue
+	if h.r1Pending.Load()!=1 || w.calls!=1 {t.Fatal("missing blocked entry")}
+	w.allow=true
+	h.sendR1Entry(entry("ccdd"))
+	if w.calls!=1 {t.Fatal("overtook in-flight write")}
+	if err:=h.writeR1Ready(a);err!=nil {t.Fatal(err)}
+	if h.r1Pending.Load()!=1 {t.Fatal("lost waiting suffix")}
+	b:=<-h.queue
+	if err:=h.writeR1Ready(b);err!=nil {t.Fatal(err)}
+	before:=NQDirectWrites()
+	h.sendR1Entry(entry("eeff"))
+	if h.r1Pending.Load()!=0 || len(h.queue)!=0 || NQDirectWrites()!=before+1 || w.calls!=2 {
+		t.Fatal("idle group crossed writer queue")
+	}
+	want:=[]string{"aabb","ccdd","eeff"}
+	if len(w.writes)!=len(want){t.Fatal(w.writes)}
+	for i,s:=range want {if w.writes[i]!=s || w.steps[i]!=2 || w.marks[i]!=protocol.ECT0 {t.Fatal(w.writes,w.steps,w.marks)}}
 }

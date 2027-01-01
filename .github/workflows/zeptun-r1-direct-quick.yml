@@ -150,9 +150,6 @@ jobs:
             ci/go.env
       - name: Test only the affected package
         run: bash build.sh unit
-      - name: Compare NQ with the baseline and profile the upload senders
-        if: env.QUIC_DIRECT == 'true'
-        run: bash ci/quic-rx.sh
       - name: Fetch the standalone ngtcp2 reference from 61c9efa
         if: env.QUIC_DIRECT == 'true' && env.NG_REFERENCE == 'true'
         uses: actions/download-artifact@v4
@@ -161,6 +158,20 @@ jobs:
           run-id: 52990761222
           github-token: ${{ github.token }}
           path: reference
+      - name: Measure raw UDP GSRO and identify the runner
+        if: env.QUIC_DIRECT == 'true' && env.NG_REFERENCE == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          lscpu | tee out/runner.txt
+          grep '^cpu ' /proc/stat | tee -a out/runner.txt
+          (cd reference && grep -E '  probe$' SHA256SUMS | sha256sum -c -)
+          cp transport-lab/run.py reference/run.py
+          command -v ethtool || (sudo apt-get update -qq && sudo apt-get install -y ethtool)
+          sudo timeout -k 5s 45s python3 -u reference/run.py --datagrams-only udp 2>&1 | tee out/raw-udp.txt
+      - name: Compare NQ with the baseline and profile the upload senders
+        if: env.QUIC_DIRECT == 'true'
+        run: bash ci/quic-rx.sh
       - name: Measure standalone ngtcp2 on this runner
         if: env.QUIC_DIRECT == 'true' && env.NG_REFERENCE == 'true'
         run: |
@@ -172,6 +183,7 @@ jobs:
       - name: Record NQ and reference results
         if: always() && env.QUIC_DIRECT == 'true'
         run: |
+          if test -f out/raw-udp.txt; then sed 's/^/    /' out/raw-udp.txt >> "$GITHUB_STEP_SUMMARY"; fi
           if test -f out/results.txt; then sed 's/^/    /' out/results.txt >> "$GITHUB_STEP_SUMMARY"; fi
 
   binary:

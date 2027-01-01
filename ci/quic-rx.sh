@@ -34,6 +34,9 @@ src=edit(src,'gs,gr,out,in:=q.LabCounts()',r'''if !tx {
         fmt.Fprintf(os.Stderr,"RECEIVE in_place=%d unique=%d duplicates=%d\n",borrowed.Load(),count/size,duplicates.Load())
     }
     gs,gr,out,in:=q.LabCounts()''')
+src=edit(src,'g0,r0,o0,i0 := q.LabCounts()','g0,r0,o0,i0 := q.LabCounts()\n    direct0:=q.LabDirectCounts()')
+src=edit(src,'fmt.Printf("DROPS %d\\n",q.R1QueueDrops()-d0)',r'''fmt.Printf("DROPS %d\n",q.R1QueueDrops()-d0)
+    if tx {fmt.Fprintf(os.Stderr,"NQ_DIRECT direction=%s groups=%d\n",os.Args[4],q.LabDirectCounts()-direct0)}''')
 # Sample upload senders during the existing test only. Leave download
 # unprofiled for a throughput comparison without CPU profiling.
 src=edit(src,'"runtime"','"runtime"\n    "runtime/pprof"')
@@ -66,6 +69,8 @@ for variant in before after; do
   go tool pprof -top -nodecount=15 "out/$variant" "out/$variant.pprof" | tee -a out/results.txt
 done
 test "$(grep -cE '^RECEIVE in_place=[1-9][0-9]* ' out/results.txt || true)" -eq 4
+# Confirm both directions actually exercised the new direct native writer.
+test "$(grep -cE '^NQ_DIRECT direction=(UP|DN) groups=[1-9][0-9]*$' out/results.txt || true)" -eq 2
 # Require a unique delivery report with no replay in all four measurements.
 for label in baseline NQ; do
   for direction in UP DN; do
