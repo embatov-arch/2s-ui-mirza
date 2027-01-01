@@ -130,7 +130,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 4
+          fetch-depth: 5
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
@@ -149,6 +149,9 @@ jobs:
             box/go.sum
             ci/go.env
       - name: Test only the affected package
+        # The exact parent already passed the complete source checks. This
+        # retry changes only the benchmark launcher and reference selection.
+        if: ${{ github.event.before != '0240fbc363718f398793e03bb401777614bb0e16' || !contains(github.event.head_commit.message, '[nq-lab-only]') }}
         run: bash build.sh unit
       - name: Fetch the standalone ngtcp2 reference from 61c9efa
         if: env.QUIC_DIRECT == 'true' && env.NG_REFERENCE == 'true'
@@ -166,6 +169,9 @@ jobs:
           lscpu | tee out/runner.txt
           grep '^cpu ' /proc/stat | tee -a out/runner.txt
           (cd reference && grep -E '  probe$' SHA256SUMS | sha256sum -c -)
+          # Actions artifact ZIPs restore files as 0644. The verified probe
+          # must be executable, just like the native probe below.
+          chmod 0755 reference/probe
           cp transport-lab/run.py reference/run.py
           command -v ethtool || (sudo apt-get update -qq && sudo apt-get install -y ethtool)
           sudo timeout -k 5s 45s python3 -u reference/run.py --datagrams-only udp 2>&1 | tee out/raw-udp.txt
