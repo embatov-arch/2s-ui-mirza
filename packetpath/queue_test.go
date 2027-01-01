@@ -100,20 +100,29 @@ func (r *r1Recorder) Write(b []byte,step uint16,ecn protocol.ECN) error {
 func TestR1ShortReady(t *testing.T) {
 	r:=new(r1Recorder)
 	h:=&sendQueue{queue:make(chan queueEntry,sendQueueCapacity),conn:r}
-	entry:=func(s string,step uint16,mark protocol.ECN)queueEntry{
-		b:=udp.GetLargePacketBuffer()
-		b.Data=append(b.Data[:0],s...)
-		return queueEntry{buf:b,gsoSize:step,ecn:mark}
+	emit:=func(mark protocol.ECN,segments ...string){
+		t.Helper()
+		var series r1Series
+		b:=udp.R1SendBuffer(true)
+		for i,part:=range segments {
+			b.Data=append(b.Data,part...)
+			if !series.record(protocol.ByteCount(len(part))) && i+1!=len(segments) {t.Fatal("premature flush")}
+		}
+		if err:=h.writeR1Ready(queueEntry{buf:b,gsoSize:series.step,ecn:mark,r1Tail:series.tail});err!=nil {t.Fatal(err)}
 	}
-	h.queue<-entry("def",1200,1)
-	h.queue<-entry("ghi",1200,2)
-	h.queue<-entry("jk",1200,2)
-	h.queue<-entry("lm",0,2)
-	if err:=h.writeR1Ready(entry("abc",1200,1));err!=nil{t.Fatal(err)}
-	if len(h.queue)!=0 || len(r.writes)!=4 || r.writes[0]!="abcdef" || r.steps[0]!=3 || r.marks[0]!=1 ||
-		r.writes[1]!="ghi" || r.marks[1]!=2 || r.writes[2]!="jk" || r.writes[3]!="lm" || r.steps[3]!=0 {
+	emit(1,"abc","def","gh")
+	emit(2,"ij","kl","mno")
+	emit(1,"p")
+	if len(r.writes)!=4 || r.writes[0]!="abcdefgh" || r.steps[0]!=3 || r.marks[0]!=1 ||
+		r.writes[1]!="ijkl" || r.steps[1]!=2 || r.marks[1]!=2 ||
+		r.writes[2]!="mno" || r.steps[2]!=0 || r.marks[2]!=2 || r.writes[3]!="p" || r.marks[3]!=1 {
 		t.Fatal("wrong size, order, marking or scalar boundary",r.writes,r.steps,r.marks)
 	}
+	var series r1Series
+	for i:=1;i<=64;i++ {
+		if series.record(100)!=(i<64) {t.Fatal("GSO count boundary",i)}
+	}
+	if series.record(0) || series.tail!=0 {t.Fatal("empty flush")}
 }
 
 type r1SizeWire struct {

@@ -32,14 +32,19 @@ def bench(mode,kind,direction,tmp):
             out=p.communicate(timeout=9)[0]
             m=re.search(r"RESULT (\d+) ([\d.]+) (\d+)",out)
             if p.returncode or not m: raise RuntimeError(out)
+            drops=re.search(r"DROPS (\d+)",out)
+            if drops and ((p is procs[0]) == (direction=="UP")):
+                print(f"{mode} {direction} QUIC_rx_queue_drops={drops[1]}", flush=True)
             counts=re.search(r"GROUPS (\d+) (\d+) (\d+) (\d+)",out)
             results.append((*map(float,m.groups()),*map(int,counts.groups())))
         if direction=="UP":results.reverse()
         (sent,sc,sa,gs,_,outgoing,_),(got,rc,ra,_,gr,_,incoming)=results
         if not gs or not gr or not outgoing or not incoming: raise RuntimeError(f"GSRO unconfirmed GSO={gs}/{outgoing} GRO={gr}/{incoming}")
         if not sent or not got:raise RuntimeError("no payload")
-        if datagrams_only and mode=="ngtcp2":
-            # The pinned native probe queues one 1100-byte payload per DATAGRAM.
+        if datagrams_only and mode in ("ngtcp2","quic"):
+            # Both direct probes queue one 1100-byte payload per DATAGRAM.
+            if mode=="quic":
+                print(f"alloc_B_per_datagram tx={sa*1100/sent:.1f} rx={ra*1100/got:.1f}", flush=True)
             # GROUPS counts aggregate socket messages, including control traffic.
             print(f"{mode} {direction} submitted={int(sent)//1100} received={int(got)//1100} "
                   f"submitted_per_socket_message={sent/1100/outgoing:.2f} "

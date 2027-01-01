@@ -56,6 +56,22 @@ save(udp/'r1_gro.go',(src/'gro.go').read_text())
 save(udp/'r1_txbatch_linux.go',(src/'txbatch_linux.go').read_text())
 
 # Only the socket reader created by quic-go itself is eligible for GRO.
+pool = udp/'buffer_pool.go'
+replace(pool,'type PacketBuffer struct {','type PacketBuffer struct {\n\tr1Owner *r1GROBlock')
+replace(pool,'func (b *PacketBuffer) putBack() {','''func (b *PacketBuffer) putBack() {
+    if b.r1Owner != nil {
+        block := b.r1Owner
+        *b = PacketBuffer{}
+        block.release()
+        return
+    }''')
+transport = q/'transport.go'
+replace(transport,'conn = &codecConn{Conn: rawConn, codec: t.PacketCodec, interceptor: t.PacketInterceptor}',
+        '''_, inPlace := t.PacketCodec.(interface{ R1InPlaceDecode() })
+        if t.PacketInterceptor != nil || !inPlace {
+            if reader,ok:=rawConn.(interface{ R1RequireExpansion() }); ok {reader.R1RequireExpansion()}
+        }
+        conn = &codecConn{Conn: rawConn, codec: t.PacketCodec, interceptor: t.PacketInterceptor}''')
 oob = udp/'conn_oob.go'
 replace(oob,'type oobConn struct {','type oobConn struct {\n\tr1 *groInput\n\tr1BatchDisabled atomic.Bool')
 text = oob.read_text()
@@ -102,16 +118,54 @@ save(sender,text[:start]+'''grouped:=gsoSize>0 && len(p)>int(gsoSize)
     }'''+text[end:])
 # Preserve the pinned version's nonfatal error handling for every write.
 sendq=q/'send_queue.go'
+replace(sendq,'type sender interface {','type sender interface {\n\tsendR1Entry(queueEntry)')
+replace(sendq,'type queueEntry struct {','type queueEntry struct {\n\tr1Tail uint16')
+replace(sendq,'''select {
+	case h.queue <- queueEntry{buf: p, gsoSize: gsoSize, ecn: ecn}:''',
+        '''h.sendR1Entry(queueEntry{buf:p, gsoSize:gsoSize, ecn:ecn})
+}
+func (h *sendQueue) sendR1Entry(entry queueEntry) {
+    select {
+    case h.queue <- entry:''')
 text=sendq.read_text()
 start=text.index('if err := h.conn.Write(e.buf.Data, e.gsoSize, e.ecn);')
 end=text.index('e.buf.Release()',start)
 save(sendq,text[:start]+'''if err:=h.writeR1Ready(e);err!=nil {return err}'''+
-    text[end+len('e.buf.Release()'):]+'\nfunc (h *sendQueue) writeR1One(e queueEntry) error {\n'+
-    text[start:end]+'return nil\n}\n')
+    text[end+len('e.buf.Release()'):]+'\nfunc (h *sendQueue) writeR1Part(data []byte, step uint16, ecn protocol.ECN) error {\n'+
+    text[start:end].replace('e.buf.Data, e.gsoSize, e.ecn','data,step,ecn')+'return nil\n}\n')
+
+# Feed the existing pacer and packet number accounting one packet at a time.
+# Only the encrypted buffer and the socket write are shared across packets.
+conn = q/'connection.go'
+text = conn.read_text()
+start = text.index('func (c *Conn) sendPacketsWithGSO(')
+end = text.index('\n}',start)
+group = text[start:end]
+assert group.count('udp.GetLargePacketBuffer()') == 2
+group = group.replace('udp.GetLargePacketBuffer()', 'udp.R1SendBuffer(c.config.EnableDatagrams)')
+group = group.replace('maxSize := c.maxPacketSize()', '''maxSize := c.maxPacketSize()
+    var series r1Series
+    extra := c.conn.capabilities().R1GSOOverhead''')
+a = group.index('// Append another packet if')
+b = group.index('if dontSendMore {',a)
+group = group[:a]+'''same := series.record(size)
+        // Reserve room for a full next packet, including codec expansion.
+        if same && !dontSendMore && nextECN == ecn &&
+            (size == maxSize || c.config.EnableDatagrams) &&
+            buf.Len()+maxSize+protocol.ByteCount(series.count+1)*extra <= buf.Cap() {
+            continue
+        }
+        c.sendQueue.sendR1Entry(queueEntry{buf:buf, gsoSize:series.step, ecn:ecn, r1Tail:series.tail})
+        series = r1Series{}
+        '''+group[b:]
+save(conn,text[:start]+group+text[end:])
+replace(udp/'conn.go','type Capabilities struct {','type Capabilities struct {\n\tR1GSOOverhead protocol.ByteCount')
 replace(udp/'conn_linux.go','return serr.Err == unix.EIO || serr.Err == unix.EINVAL',
         '''return serr.Err == unix.EIO || serr.Err == unix.EINVAL ||
             serr.Err==unix.EOPNOTSUPP || serr.Err==unix.ENOPROTOOPT || serr.Err==unix.EPERM || serr.Err==unix.ENOSYS''')
-replace(q/'packet_codec.go','capabilities.GSO = false','_, fixed := c.codec.(shortCodec)\n\t\tcapabilities.GSO = capabilities.GSO && fixed')
+replace(q/'packet_codec.go','capabilities.GSO = false','''sc, fixed := c.codec.(shortCodec)
+        capabilities.GSO = capabilities.GSO && fixed
+        if fixed { capabilities.R1GSOOverhead=protocol.ByteCount(max(0,sc.R1ShortOverhead())) }''')
 replace(q/'packet_codec.go','err := c.codec.Encode(b, func(datagram []byte) error {',
         '''if gsoSize>0 && len(b)>int(gsoSize) {return c.writeR1Group(b,addr,packetInfoOOB,gsoSize,ecn)}
         err := c.codec.Encode(b, func(datagram []byte) error {''')
@@ -220,6 +274,7 @@ for proto in ('tuic','hysteria2'):
 save(sq/'hysteria2/r1_codec.go','''package hysteria2
 // Gecko maps short headers through Salamander. The long-header fragment
 // path is explicitly excluded in writeR1Group.
+func (*SalamanderCodec) R1InPlaceDecode() {}
 func (*SalamanderCodec) R1ShortOverhead() int {return salamanderSaltLen}
 func (*GeckoCodec) R1ShortOverhead() int {return salamanderSaltLen}
 ''')

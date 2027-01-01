@@ -9,7 +9,7 @@ permissions:
   actions: read
 jobs:
   build:
-    if: ${{ github.event_name != 'push' || !(contains(github.event.head_commit.message, '[ng-gsro]') || contains(github.event.head_commit.message, '[r1-udp-ab]') || contains(github.event.head_commit.message, '[r1-gsro-ab]')) }}
+    if: ${{ github.event_name != 'push' || !(contains(github.event.head_commit.message, '[r1-quic-ab]') || contains(github.event.head_commit.message, '[ng-gsro]') || contains(github.event.head_commit.message, '[r1-udp-ab]') || contains(github.event.head_commit.message, '[r1-gsro-ab]')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -85,6 +85,43 @@ jobs:
             out/versions.txt
             out/SHA256SUMS
           retention-days: 7
+
+  quic-datagrams:
+    name: Direct quic-go DATAGRAM before and after
+    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[r1-quic-ab]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: pins
+        run: cat ci/versions.env >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: SagerNet/sing-box
+          ref: ${{ steps.pins.outputs.singbox }}
+          path: box
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: ${{ steps.pins.outputs.go }}
+          cache-dependency-path: box/go.sum
+      - name: Build the same direct probe against both packet paths
+        run: bash transport-lab/direct/build.sh
+      - name: Compare uncapped 1100-byte DATAGRAMs on the same runner
+        run: |
+          set -euo pipefail
+          command -v ethtool || (sudo apt-get update -qq && sudo apt-get install -y ethtool)
+          for variant in before after; do
+            cp "out/$variant" out/probe
+            echo "$variant, 3s per direction, CPUs $(nproc)" | tee -a out/results.txt
+            sudo timeout -k 5s 45s python3 -u out/run.py --datagrams-only quic 2>&1 | tee -a out/results.txt
+          done
+      - if: always()
+        run: |
+          if test -f out/results.txt; then sed 's/^/    /' out/results.txt >> "$GITHUB_STEP_SUMMARY"; fi
 
   ng-datagrams:
     name: Direct ngtcp2 DATAGRAM with GSO and GRO

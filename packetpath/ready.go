@@ -7,14 +7,28 @@ import (
 	"github.com/sagernet/quic-go/internal/udp"
 )
 
-// The pacer has already approved these packets. Prefixes packed by the
-// normal full-MTU path stay intact. For short packets only, reuse the first
-// large buffer if we can combine adjacent equal-length UDP payloads.
+// The first encrypted datagram sets the GSO stride. A shorter last
+// datagram is legal. A larger one needs a separate write, but can still
+// travel in the same queue entry without moving any ciphertext.
+type r1Series struct {
+	step, tail uint16
+	count int
+}
+
+func (s *r1Series) record(size protocol.ByteCount) bool {
+	if size == 0 { return false } // errNothingToPack
+	if s.count == 0 { s.step = uint16(size) }
+	if size > protocol.ByteCount(s.step) {
+		s.tail = uint16(size)
+		return false
+	}
+	s.count++
+	return size == protocol.ByteCount(s.step) && s.count < 64
+}
+
 func (h *sendQueue) writeR1Ready(e queueEntry) error {
-	remaining:=len(h.queue) // Run is the sole consumer. Never wait for new work.
+	remaining := len(h.queue)
 	for {
-		step:=len(e.buf.Data)
-		var next queueEntry
 		if sender, ok := h.conn.(r1ReadyBatchSender); ok && e.gsoSize == 0 && remaining > 0 && sender.r1CanWriteReadyBatch() {
 			next, err := h.writeR1NonGSO(e, &remaining, sender)
 			if err != nil {
@@ -25,24 +39,18 @@ func (h *sendQueue) writeR1Ready(e queueEntry) error {
 			e = next
 			continue
 		}
-		if remaining>0 && step>0 && step<int(e.gsoSize) && h.conn.capabilities().GSO {
-			for remaining>0 {
-				remaining--
-				next=<-h.queue
-				if next.ecn!=e.ecn || next.gsoSize!=e.gsoSize || len(next.buf.Data)!=step ||
-					len(e.buf.Data)+step>cap(e.buf.Data) {break}
-				e.buf.Data=append(e.buf.Data,next.buf.Data...)
-				next.buf.Release()
-				next=queueEntry{}
-			}
-			if len(e.buf.Data)>step {e.gsoSize=uint16(step)}
-		}
-		err:=h.writeR1One(e)
+		err := h.writeR1One(e)
 		e.buf.Release()
-		if next.buf==nil {return err}
-		if err!=nil {next.buf.Release();return err}
-		e=next
+		return err
 	}
+}
+
+func (h *sendQueue) writeR1One(e queueEntry) error {
+	b := e.buf.Data
+	end := len(b) - int(e.r1Tail)
+	if err := h.writeR1Part(b[:end:end], e.gsoSize, e.ecn); err != nil { return err }
+	if end < len(b) { return h.writeR1Part(b[end:], 0, e.ecn) }
+	return nil
 }
 
 // A size error can be specific to the current path or aggregate. Keep the
