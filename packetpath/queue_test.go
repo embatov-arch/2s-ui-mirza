@@ -12,25 +12,31 @@ import (
 	"github.com/sagernet/quic-go/internal/wire"
 )
 
+func r1TestBatch(data [][]byte) R1DatagramBatch {
+	b:=NewR1DatagramBatch(len(data))
+	for _, p:=range data { b.Append(p) }
+	return b
+}
+
 func TestR1QueueOwnership(t *testing.T) {
 	wakeups:=0
 	q:=newDatagramQueue(func(){wakeups++},nil,nil)
 	v:=make([][]byte,maxDatagramSendQueueLen)
 	for i:=range v {v[i]=[]byte{byte(i)}}
 	limit:=func()int{return 1200}
-	if smaller,err:=q.addR1(context.Background(),v,limit);err!=nil || smaller!=0{t.Fatal(smaller,err)}
+	if smaller,err:=q.addR1(context.Background(),r1TestBatch(v),limit);err!=nil || smaller!=0{t.Fatal(smaller,err)}
 	if wakeups!=1 {t.Fatalf("wakeups: %d",wakeups)}
 	ctx,cancel:=context.WithCancel(context.Background())
 	cancel()
-	if _,err:=q.addR1(ctx,v,limit);!errors.Is(err,context.Canceled){t.Fatal("ignored cancellation")}
+	if _,err:=q.addR1(ctx,r1TestBatch(v),limit);!errors.Is(err,context.Canceled){t.Fatal("ignored cancellation")}
 	for i,b:=range v {
 		frame:=q.Peek()
-		if frame==nil || &frame.Data[0]!=&b[0] || frame.Data[0]!=byte(i) {t.Fatal("copied or reordered",i)}
+		if frame==nil || !frame.DataLenPresent || &frame.Data[0]!=&b[0] || frame.Data[0]!=byte(i) {t.Fatal("copied or reordered",i)}
 		q.Pop()
 	}
 	stop:=errors.New("stop")
 	q.CloseWithError(stop)
-	if _,err:=q.addR1(context.Background(),v,limit);!errors.Is(err,stop){t.Fatal("enqueue after close")}
+	if _,err:=q.addR1(context.Background(),r1TestBatch(v),limit);!errors.Is(err,stop){t.Fatal("enqueue after close")}
 }
 
 func TestR1AdmissionBeforeCommit(t *testing.T) {
@@ -38,12 +44,12 @@ func TestR1AdmissionBeforeCommit(t *testing.T) {
 	defer cancel()
 	q:=newDatagramQueue(cancel,nil,nil)
 	data:=[][]byte{{1},{2,3}}
-	limit,err:=q.addR1(ctx,data,func()int{return 1})
+	limit,err:=q.addR1(ctx,r1TestBatch(data),func()int{return 1})
 	if err!=nil || limit!=1 || q.Peek()!=nil || ctx.Err()!=nil {t.Fatal("preflight committed data",limit,err)}
 	// Simulate cancellation immediately after a partially committed batch.
 	extra:=make([][]byte,maxDatagramSendQueueLen+1)
 	for i:=range extra {extra[i]=[]byte{byte(i)}}
-	limit,err=q.addR1(ctx,extra,func()int{return 2})
+	limit,err=q.addR1(ctx,r1TestBatch(extra),func()int{return 2})
 	if limit!=0 || !errors.Is(err,context.Canceled) || q.Peek()==nil {t.Fatal("partial send must not retry",limit,err)}
 }
 
@@ -196,4 +202,28 @@ func TestR1ReadyBatchPartial(t *testing.T) {
 	if r.batches!=1 || len(r.writes)!=len(want) || len(h.queue)!=0 {t.Fatal(r.batches,r.writes)}
 	for i,v:=range want {if r.writes[i]!=v {t.Fatal("replayed, reordered or lost packet",r.writes)}}
 	if r.marks[0]!=1 || r.marks[3]!=2 || r.steps[4]!=1200 {t.Fatal("metadata changed",r.marks,r.steps)}
+}
+
+func TestR1ShrinkAfterPrefix(t *testing.T) {
+	var q *datagramQueue
+	limit, calls := 2, 0
+	q = newDatagramQueue(func(){
+		calls++
+		// Make one slot available and change paths during admission.
+		q.Pop()
+		limit = 1
+	},nil,nil)
+	b := NewR1DatagramBatch(maxDatagramSendQueueLen+1)
+	for i:=0; i<=maxDatagramSendQueueLen; i++ { b.Append([]byte{byte(i),1}) }
+	smaller,err := q.addR1(context.Background(),b,func()int{return limit})
+	var tooLarge *DatagramTooLargeError
+	if smaller!=0 || !errors.As(err,&tooLarge) || calls!=1 || tooLarge.MaxDatagramPayloadSize!=1 {
+		t.Fatal("partial admission retry",smaller,err,calls)
+	}
+	for i:=1; i<maxDatagramSendQueueLen; i++ {
+		f:=q.Peek()
+		if f==nil || int(f.Data[0])!=i {t.Fatal("committed prefix",i)}
+		q.Pop()
+	}
+	if q.Peek()!=nil {t.Fatal("admitted oversize suffix")}
 }

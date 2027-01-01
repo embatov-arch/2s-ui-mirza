@@ -130,78 +130,92 @@ func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
 
 
 
-def receive_loop(path, client):
-    # Keep TUIC's authentication gate, heartbeat handling, per-session
-    # lookup and both protocols' reassembly. Only replace the receive loop.
-    text = path.read_text()
-    owner, ctx, handler = ('conn','c.ctx','c.handleMessage(conn, message)') if client else ('s','s.ctx','s.handleMessage(message)')
-    start = text.index('\tfor {\n\t\tmessage, err := '+owner+'.quicConn.ReceiveDatagram('+ctx+')')
-    end = text.index('\n}', start)
-    if handler not in text[start:end] or text.count('ReceiveDatagram(')!=1:
-        raise ValueError(f'Unexpected DATAGRAM loop in {path}')
-    save(path,text[:start]+f'''
-    var messages [][]byte
-    var err error
-    for {{
-        messages, err = {owner}.quicConn.R1ReceiveDatagrams({ctx},messages)
-        if err != nil {{
-            {owner}.closeWithError(E.Cause(err,"receive message"))
-            return
-        }}
-        r1Datagrams.Received(len(messages))
-        for _,message := range messages {{
-            if err := {handler}; err != nil {{
-                {owner}.closeWithError(E.Cause(err,"handle message"))
-                return
-            }}
-        }}
-    }}'''+text[end:])
+def receive_loop(directory, client, hy):
+    # Leave the authentication gate and all stream handlers in place.
+    path = directory/('client_packet.go' if client else 'service_packet.go')
+    s = path.read_text()
+    owner, ctx = ('conn', 'c.ctx') if client else ('s', 's.ctx')
+    lookup = owner+'.r1Session'
+    if not client and not hy:
+        lookup = 'func(m *udpMessage) *udpPacketConn { return s.r1Session(m, false) }'
+    start = s.index('\tfor {\n\t\tmessage, err := '+owner+'.quicConn.ReceiveDatagram('+ctx+')')
+    end = s.index('\n}', s.index(' handleMessage(', start))
+    s = s[:start]+f'''    if err := r1Receive({ctx}, {owner}.quicConn, {lookup}); err != nil {{
+        {owner}.closeWithError(E.Cause(err,"UDP"))
+    }}'''+s[end:]
+    if client:
+        start = s.index('func (c *clientQUICConnection) handleUDPMessage(')
+        s = s[:start]+'''func (c *clientQUICConnection) r1Session(m *udpMessage) *udpPacketConn {
+            c.access.RLock()
+            conn := c.udpConnMap[m.sessionID]
+            c.access.RUnlock()
+            if conn != nil && conn.ctx.Err() != nil { return nil }
+            return conn
+        }
+'''
+    save(path,s)
+    if not client:
+        args = 'message *udpMessage' + ('' if hy else ', udpStream bool')
+        replace(path,' handleUDPMessage('+args+') {',' r1Session('+args+') *udpPacketConn {')
+        replace(path,'udpConn.inputPacket(message)','return udpConn')
+    if not hy:
+        if client:
+            replace(path,'conn.handleUDPMessage(message)','conn.r1Session(message).inputStream(message)')
+        else:
+            replace(directory/'service.go','s.handleUDPMessage(message, true)',
+                    's.r1Session(message, true).inputStream(message)')
+
+
+def session_template(directory, template, output, **fields):
+    s = (src/(template+'.go.in')).read_text().replace('@PACKAGE@',directory.name)
+    for key,value in fields.items():
+        s = s.replace('@'+key+'@',value)
+    save(directory/output,s)
 
 
 for proto in ('tuic','hysteria2'):
     directory = sq/proto
     hy = proto=='hysteria2'
     owned(directory,proto,'udpPacketConn')
-    # Share the existing wire serializer with the batch path.
-    packet=directory/'packet.go'
-    receive_loop(directory/'client_packet.go',True)
-    receive_loop(directory/'service_packet.go',False)
-    for name in ('message','newMessage'):
-        tail = 'default:\n' + ('\t'* (3 if name=='message' else 4)) + name+'.releaseMessage()'
-        replace(packet,tail,tail.replace('default:','default:\n r1Datagrams.SessionDrops.Add(1)'))
-    replace(packet,'buffer := buf.NewSize(m.headerSize() + m.data.Len())',
-        '''buffer := buf.NewSize(m.headerSize() + m.data.Len())
-        m.r1PackInto(buffer)
-        return buffer
-        }
-        func (m *udpMessage) r1PackInto(buffer *buf.Buffer) {''')
-    replace(packet,'\treturn buffer\n}\n\nfunc (m *udpMessage) headerSize()', '}\n\nfunc (m *udpMessage) headerSize()')
-    s=(src/'session.go.in').read_text()
-    for key,value in {
-        'PACKAGE':proto,
-        'STATS':'HY2' if hy else 'TUIC',
-        'IMPORT':'"github.com/sagernet/sing-quic/hysteria2/internal/protocol"' if hy else '',
-        'TARGET':'dst.String()' if hy else 'dst',
-        'MAX':'protocol.MaxUDPSize' if hy else '0xffff',
-        'CACHE':'var last string; var parsed M.Socksaddr' if hy else '',
-        'FROM':'''if len(buffers)==1 || last!=pkt.destination {
-                last=pkt.destination
-                parsed=M.ParseSocksaddr(last).Unwrap()
-            }
-            from:=parsed''' if hy else 'from:=pkt.destination',
-        'STREAM':'' if hy else '''if c.udpStream {
-            for _,b:=range data {
-                if _,err:=c.WriteTo(b,dst);err!=nil{return err}
-            }
-            return nil
-        }'''
-    }.items():
-        s=s.replace('@'+key+'@',value)
-    save(directory/'r1_session.go',s)
+    # Publish a fully initialized session before the batch reader can see it.
+    replace(directory/'client.go',
+            'conn.udpConnMap[sessionID] = clientPacketConn\n\tconn.access.Unlock()\n\tclientPacketConn.sessionID = sessionID',
+            'clientPacketConn.sessionID = sessionID\n\tconn.udpConnMap[sessionID] = clientPacketConn\n\tconn.access.Unlock()')
+    receive_loop(directory,True,hy)
+    receive_loop(directory,False,hy)
+
+    # Replace the old per-packet queue, scalar packers, split/retry helpers
+    # and cached 1197-byte ceiling. Keep lifecycle, reassembly and TUIC streams.
+    packet = directory/'packet.go'
+    s = packet.read_text()
+    a = s.index('func (m *udpMessage) pack()')
+    s = s[:a]+s[s.index('type udpPacketConn struct' if hy else 'var (',a):]
+    a = s.index('func (c *udpPacketConn) ReadPacket(')
+    s = s[:a]+s[s.index('func (c *udpPacketConn) Close()',a):]
+    s = s[:s.index('func decodeUDPMessage(')]+(src/(proto+'.go.in')).read_text()
+    save(packet,s)
+    for name in ['errors','math']+(['github.com/sagernet/sing/common'] if hy else []):
+        replace(packet,'\t"'+name+'"\n','')
+    if hy:
+        replace(packet,'destination   string','destination M.Socksaddr')
+        replace(directory/'service_packet.go','M.ParseSocksaddr(message.destination).Unwrap()','message.destination')
+    replace(packet,'data            chan *udpMessage','rx r1Inbox')
+    replace(packet,'data:         make(chan *udpMessage, 64),','rx: r1Inbox{ready:make(chan struct{},1)},')
+    replace(packet,'udpMTU          int','lastHeader atomic.Pointer[r1Header]')
+    replace(packet,'\t\tudpMTU:       1200 - 3,\n','')
+    replace(packet,'c.cancel(err)','c.cancel(err)\n\tc.rx.discard()')
+    session_template(directory,'session','r1_session.go',
+        STATS='HY2' if hy else 'TUIC',
+        IMPORT='"github.com/sagernet/sing-quic/hysteria2/internal/protocol"' if hy else '',
+        MAX='protocol.MaxUDPSize' if hy else '0xffff',
+        FIELDS='frame[6], frame[7] = byte(part), byte(count)' if hy else
+               'frame[6], frame[7] = byte(count), byte(part)\n\tbinary.BigEndian.PutUint16(frame[8:10],uint16(len(payload)))',
+        STREAM='' if hy else 'if c.udpStream { return c.writeStreamBatch(data, dst) }')
+    session_template(directory,'receive','packet_wait.go')
     if Path('protocol/zeptun/r1udp_test.go').exists():
-        test=(src/'session_test.go.in').read_text()
-        test=test.replace('@FLAGS@','' if hy else 'false,false,').replace('@ADDR@','dst.String()' if hy else 'dst')
-        save(directory/'r1_session_test.go',test.replace('@PACKAGE@',proto).replace('@OFFSET@','0' if hy else '2'))
+        session_template(directory,'session_test','r1_session_test.go',
+            FLAGS='' if hy else 'false,false,',
+            ID='uint32' if hy else 'uint16', OFFSET='0' if hy else '2', HY2='true' if hy else 'false')
 
 save(sq/'hysteria2/r1_codec.go','''package hysteria2
 // Gecko maps short headers through Salamander. The long-header fragment

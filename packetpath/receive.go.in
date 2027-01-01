@@ -1,0 +1,194 @@
+package @PACKAGE@
+
+import (
+	"context"
+	"io"
+	"net"
+	"os"
+	"sync"
+
+	"github.com/sagernet/quic-go"
+	"github.com/sagernet/sing/common/buf"
+	E "github.com/sagernet/sing/common/exceptions"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+)
+
+type r1Lookup func(*udpMessage) *udpPacketConn
+
+// The wire slice never escapes this drain. Comparing address bytes also
+// handles multiple destinations on one session and TUIC continuations.
+type r1Decoder struct {
+	wire []byte
+	dst M.Socksaddr
+}
+
+func r1Receive(ctx context.Context, conn *quic.Conn, lookup r1Lookup) error {
+	var frames [][]byte
+	var err error
+	for {
+		frames, err = conn.R1ReceiveDatagrams(ctx, frames)
+		if err != nil { return E.Cause(err, "receive message") }
+		r1Datagrams.Received(len(frames))
+		if err = r1Dispatch(frames, lookup); err != nil { return E.Cause(err, "handle message") }
+	}
+}
+
+// A lookup is valid only for a contiguous run in this drain. Commands
+// retain their protocol semantics. Never merge across sessions, and flush
+// the valid prefix before reporting a malformed frame.
+func r1Dispatch(frames [][]byte, lookup r1Lookup) error {
+	var decoder r1Decoder
+	var dst *udpPacketConn
+	var group [quic.R1ReceiveCapacity]*udpMessage
+	n := 0
+	flush := func() {
+		if n > 0 { dst.enqueue(group[:n]); n = 0 }
+	}
+	for _, frame := range frames {
+		data, err := r1Payload(frame)
+		if err != nil { flush(); return err }
+		if data == nil { continue }
+		m := allocMessage()
+		if err = decoder.decodeUDPMessage(m, data); err != nil {
+			m.releaseMessage()
+			flush()
+			return E.Cause(err, "decode UDP message")
+		}
+		if dst == nil || dst.sessionID != m.sessionID || dst.ctx.Err() != nil {
+			flush()
+			dst = lookup(m)
+			if dst == nil { m.releaseMessage(); continue }
+		}
+		if m = dst.defragger.feed(m); m != nil {
+			group[n] = m
+			n++
+			if n == len(group) { flush() }
+		}
+	}
+	flush()
+	return nil
+}
+
+// One bounded inbox per session in place of the per-packet channel. A full
+// QUIC drain fits in an empty inbox. The producer never waits for a reader.
+// Exactly one readiness token represents a nonempty inbox, including when
+// a scalar reader leaves a suffix for another reader.
+type r1Inbox struct {
+	mu sync.Mutex
+	ready chan struct{}
+	ring [quic.R1ReceiveCapacity]*udpMessage
+	head, count int
+}
+
+func (c *udpPacketConn) enqueue(group []*udpMessage) {
+	q := &c.rx
+	q.mu.Lock()
+	if c.ctx.Err() != nil {
+		q.mu.Unlock()
+		releaseMessages(group)
+		return
+	}
+	n := min(len(group), len(q.ring)-q.count)
+	tail := (q.head+q.count)%len(q.ring)
+	k := copy(q.ring[tail:], group[:n])
+	copy(q.ring[:], group[k:n])
+	if q.count == 0 && n > 0 { q.ready <- struct{}{} }
+	q.count += n
+	q.mu.Unlock()
+	if n < len(group) {
+		r1Datagrams.SessionDrops.Add(uint64(len(group)-n))
+		releaseMessages(group[n:])
+	}
+}
+
+func (q *r1Inbox) discard() {
+	q.mu.Lock()
+	releaseMessages(q.ring[:])
+	clear(q.ring[:])
+	q.head, q.count = 0, 0
+	q.mu.Unlock()
+}
+
+func (c *udpPacketConn) take(out []*udpMessage) (int, error) {
+	q := &c.rx
+	select {
+	case <-c.ctx.Done(): return 0, io.ErrClosedPipe
+	case <-c.readDeadline.Wait(): return 0, os.ErrDeadlineExceeded
+	case <-q.ready:
+	}
+	q.mu.Lock()
+	n := min(len(out), q.count)
+	k := copy(out[:n], q.ring[q.head:])
+	copy(out[k:n], q.ring[:n-k])
+	clear(q.ring[q.head:q.head+k])
+	clear(q.ring[:n-k])
+	q.head = (q.head+n)%len(q.ring)
+	q.count -= n
+	if q.count > 0 { q.ready <- struct{}{} }
+	q.mu.Unlock()
+	if n == 0 { return 0, io.ErrClosedPipe } // closed during the handoff
+	return n, nil
+}
+
+func (c *udpPacketConn) takeOne() (*udpMessage, error) {
+	var one [1]*udpMessage
+	_, err := c.take(one[:])
+	return one[0], err
+}
+
+func (c *udpPacketConn) ReadPacket(b *buf.Buffer) (M.Socksaddr, error) {
+	m, err := c.takeOne()
+	if err != nil { return M.Socksaddr{}, err }
+	defer m.releaseMessage()
+	_, err = b.ReadOnceFrom(m.data)
+	return m.destination, err
+}
+
+func (c *udpPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	m, err := c.takeOne()
+	if err != nil { return 0, nil, err }
+	defer m.releaseMessage()
+	n := copy(p, m.data.Bytes())
+	dst := m.destination
+	if dst.IsDomain() { return n, dst, nil }
+	return n, dst.UDPAddr(), nil
+}
+
+func (c *udpPacketConn) InitializeReadWaiter(o N.ReadWaitOptions) bool {
+	c.readWaitOptions = o
+	return o.NeedHeadroom()
+}
+
+func (c *udpPacketConn) detach(m *udpMessage) *buf.Buffer {
+	b := m.data
+	m.release()
+	if c.readWaitOptions.NeedHeadroom() { return c.readWaitOptions.Copy(b) }
+	return b
+}
+
+func (c *udpPacketConn) WaitReadPacket() (*buf.Buffer, M.Socksaddr, error) {
+	m, err := c.takeOne()
+	if err != nil { return nil, M.Socksaddr{}, err }
+	dst := m.destination
+	return c.detach(m), dst, nil
+}
+
+func (c *udpPacketConn) WaitReadPackets() ([]*buf.Buffer, []M.Socksaddr, error) {
+	return c.R1ReadBatchInto(nil, nil)
+}
+
+func (c *udpPacketConn) R1ReadBatchInto(buffers []*buf.Buffer, targets []M.Socksaddr) ([]*buf.Buffer, []M.Socksaddr, error) {
+	var group [quic.R1ReceiveCapacity]*udpMessage
+	width := min(len(group), max(1, c.readWaitOptions.BatchSize))
+	n, err := c.take(group[:width])
+	if err != nil { return nil, nil, err }
+	if cap(buffers)<n { buffers = make([]*buf.Buffer, n) }
+	if cap(targets)<n { targets = make([]M.Socksaddr, n) }
+	buffers, targets = buffers[:n], targets[:n]
+	for i, m := range group[:n] {
+		targets[i] = m.destination
+		buffers[i] = c.detach(m)
+	}
+	return buffers, targets, nil
+}

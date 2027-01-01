@@ -5,6 +5,11 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"io"
+	"os"
+	"time"
+
+	"github.com/sagernet/quic-go"
 
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
@@ -19,23 +24,24 @@ func TestR1RepackUncommittedOnly(t *testing.T) {
 	data[31]=bytes.Repeat([]byte{77},1350)
 	call:=0
 	var got []byte
-	err:=c.r1WriteBatch(data,dst,1197,func(_ context.Context,v [][]byte)(int,error){
+	err:=c.r1WriteBatch(data,dst,1197,func(_ context.Context,v quic.R1DatagramBatch)(int,error){
 		call++
 		switch call {
 		case 1:
-			if len(v)!=31 {t.Fatal("split a message across the retry boundary",len(v))}
+			if v.Len()!=31 {t.Fatal("split a message across the retry boundary",v.Len())}
 		case 2:
-			if len(v)!=2 {t.Fatal("unexpected initial fragments",len(v))}
+			if v.Len()!=2 {t.Fatal("unexpected initial fragments",v.Len())}
 			return 600,nil
 		case 3:
-			if len(v)!=3 {t.Fatal("did not refragment",len(v))}
+			if v.Len()!=3 {t.Fatal("did not refragment",v.Len())}
 		default:
 			t.Fatal("duplicate submission")
 		}
-		for i,b:=range v {
+		for i:=0;i<v.Len();i++ {
+			b:=v.Data(i)
 			if call==3 && len(b)>600 {t.Fatal("exceeds MTU")}
 			var m udpMessage
-			if err:=decodeUDPMessage(&m,b[@OFFSET@:]);err!=nil {t.Fatal(err)}
+			if err:=new(r1Decoder).decodeUDPMessage(&m,b[@OFFSET@:]);err!=nil {t.Fatal(err)}
 			if m.sessionID!=37 {t.Fatal("wrong session")}
 			if call==3 && (int(m.fragmentID)!=i || m.fragmentTotal!=3) {t.Fatal("fragment metadata")}
 			got=append(got,m.data.Bytes()...)
@@ -45,7 +51,7 @@ func TestR1RepackUncommittedOnly(t *testing.T) {
 	if err!=nil || call!=3 || !bytes.Equal(got,bytes.Join(data,nil)) {t.Fatal("replayed or lost data",call,err)}
 	stop:=errors.New("partially enqueued")
 	call=0
-	err=c.r1WriteBatch(data[31:],dst,1197,func(_ context.Context,v [][]byte)(int,error){
+	err=c.r1WriteBatch(data[31:],dst,1197,func(_ context.Context,v quic.R1DatagramBatch)(int,error){
 		call++
 		return 0,stop
 	})
@@ -53,35 +59,35 @@ func TestR1RepackUncommittedOnly(t *testing.T) {
 }
 
 func TestR1FullSession(t *testing.T) {
-	c:=udpPacketConn{data:make(chan *udpMessage,1)}
+	c:=r1TestSession(t,1)
 	before:=r1Datagrams.SessionDrops.Load()
-	for i:=0;i<2;i++ {
+	for i:=0;i<=len(c.rx.ring);i++ {
 		m:=allocMessage()
 		m.fragmentTotal=1
 		m.data=buf.As([]byte{byte(i)})
-		c.inputPacket(m)
+		c.enqueue([]*udpMessage{m})
 	}
-	if len(c.data)!=1 || r1Datagrams.SessionDrops.Load()!=before+1 {t.Fatal("missing session drop")}
-	m:=<-c.data
+	if c.rx.count!=len(c.rx.ring) || r1Datagrams.SessionDrops.Load()!=before+1 {t.Fatal("missing session drop")}
+	m,err:=c.takeOne()
+	if err!=nil { t.Fatal(err) }
 	defer m.releaseMessage()
 	if !bytes.Equal(m.data.Bytes(),[]byte{0}) {t.Fatal("replaced a queued message")}
 }
 
 func TestR1DrainSession(t *testing.T) {
-	c:=newUDPPacketConn(context.Background(),nil,@FLAGS@func(){})
-	defer c.cancel(nil)
+	c:=r1TestSession(t,1)
 	dst:=M.ParseSocksaddr("192.0.2.3:443")
-	for i:=0;i<cap(c.data);i++ {
+	for i:=0;i<len(c.rx.ring);i++ {
 		m:=allocMessage()
-		m.destination=@ADDR@
+		m.destination=dst
 		m.fragmentTotal=1
 		m.data=buf.As([]byte{byte(i)})
-		c.inputPacket(m)
+		c.enqueue([]*udpMessage{m})
 	}
-	c.InitializeReadWaiter(N.ReadWaitOptions{BatchSize:cap(c.data)})
+	c.InitializeReadWaiter(N.ReadWaitOptions{BatchSize:len(c.rx.ring)})
 	buffers,addresses,err:=c.WaitReadPackets()
 	defer buf.ReleaseMulti(buffers)
-	if err!=nil || len(buffers)!=cap(c.data) || len(addresses)!=len(buffers) || len(c.data)!=0 {
+	if err!=nil || len(buffers)!=len(c.rx.ring) || len(addresses)!=len(buffers) || c.rx.count!=0 {
 		t.Fatal("partial session drain",len(buffers),err)
 	}
 	for i,b:=range buffers {
@@ -95,8 +101,9 @@ func TestR1LoanLifetime(t *testing.T) {
 	data:=make([][]byte,73)
 	for i:=range data {data[i]=bytes.Repeat([]byte{byte(i+1)},i+1)}
 	var retained [][]byte
-	err:=c.r1WriteBatch(data,dst,1200,func(_ context.Context,v [][]byte)(int,error){
-		retained=append(retained,v...)
+	err:=c.r1WriteBatch(data,dst,1200,func(_ context.Context,v quic.R1DatagramBatch)(int,error){
+		if v.Len()!=len(data) {t.Fatal("split ready run",v.Len())}
+		for i:=0;i<v.Len();i++ {retained=append(retained,v.Data(i))}
 		return 0,nil
 	})
 	if err!=nil || len(retained)!=len(data){t.Fatal(err,len(retained))}
@@ -104,14 +111,13 @@ func TestR1LoanLifetime(t *testing.T) {
 	for i,frame:=range retained {
 		if cap(frame)!=len(frame){t.Fatal("exposed adjacent frame",i)}
 		var m udpMessage
-		if err:=decodeUDPMessage(&m,frame[@OFFSET@:]);err!=nil {t.Fatal(err)}
+		if err:=new(r1Decoder).decodeUDPMessage(&m,frame[@OFFSET@:]);err!=nil {t.Fatal(err)}
 		if !bytes.Equal(m.data.Bytes(),bytes.Repeat([]byte{byte(i+1)},i+1)){t.Fatal("loan or group reused",i)}
 	}
 }
 
 func TestR1ReuseReceiveDescriptors(t *testing.T) {
-	c:=newUDPPacketConn(context.Background(),nil,@FLAGS@func(){})
-	defer c.cancel(nil)
+	c:=r1TestSession(t,1)
 	c.InitializeReadWaiter(N.ReadWaitOptions{BatchSize:4})
 	slots:=make([]*buf.Buffer,4)
 	addrs:=make([]M.Socksaddr,4)
@@ -120,10 +126,10 @@ func TestR1ReuseReceiveDescriptors(t *testing.T) {
 			dst:=M.ParseSocksaddr("192.0.2.3:443")
 			if i==3 {dst.Port=444}
 			m:=allocMessage()
-			m.destination=@ADDR@
+			m.destination=dst
 			m.fragmentTotal=1
 			m.data=buf.As([]byte{byte(round),byte(i)})
-			c.inputPacket(m)
+			c.enqueue([]*udpMessage{m})
 		}
 		b,a,err:=c.R1ReadBatchInto(slots[:0],addrs[:0])
 		if err!=nil||len(b)!=4||len(a)!=4||&b[0]!=&slots[0]||&a[0]!=&addrs[0]{t.Fatal("descriptor reuse",err)}
@@ -135,5 +141,152 @@ func TestR1ReuseReceiveDescriptors(t *testing.T) {
 		buf.ReleaseMulti(b)
 		clear(slots)
 		clear(addrs)
+	}
+}
+
+func r1TestSession(t *testing.T, id @ID@) *udpPacketConn {
+	t.Helper()
+	c := newUDPPacketConn(context.Background(), nil, @FLAGS@func(){})
+	c.sessionID = id
+	c.SetReadDeadline(time.Now().Add(2*time.Second))
+	t.Cleanup(func(){ c.cancel(nil); c.rx.discard() })
+	return c
+}
+
+func r1Wire(t *testing.T, c *udpPacketConn, dst M.Socksaddr, limit int, data ...[]byte) [][]byte {
+	t.Helper()
+	var frames [][]byte
+	err := c.r1WriteBatch(data, dst, limit, func(_ context.Context, b quic.R1DatagramBatch) (int,error) {
+		for i:=0; i<b.Len(); i++ {
+			if len(b.Data(i)) > limit { t.Fatal("DATAGRAM budget exceeded") }
+			frames = append(frames, b.Data(i))
+		}
+		return 0,nil
+	})
+	if err != nil { t.Fatal(err) }
+	return frames
+}
+
+func TestR1WireHeader(t *testing.T) {
+	c := r1TestSession(t, 37)
+	dst := M.ParseSocksaddr("192.0.2.3:443")
+	data := []byte{7,8,9}
+	want := []byte{5,2,0,37,0,1,1,0,0,3,1,192,0,2,3,1,187}
+	if @HY2@ {
+		want = append([]byte{0,0,0,37,0,1,0,1,13}, "192.0.2.3:443"...)
+	}
+	f := r1Wire(t,c,dst,1400,data)
+	if len(f)!=1 || !bytes.Equal(f[0],append(want,data...)) { t.Fatalf("wire header: %x",f) }
+}
+
+func TestR1PathBudgetAndReassembly(t *testing.T) {
+	c := r1TestSession(t,37)
+	payload := bytes.Repeat([]byte{0x5a},1350)
+	for _, addr := range []string{"192.0.2.3:443", "[2001:db8::1]:53", "test.example:456", "192.0.2.3:443"} {
+		dst := M.ParseSocksaddr(addr)
+		h,err := c.r1Header(dst)
+		if err!=nil { t.Fatal(err) }
+		exact := len(h.first)+len(payload)
+		for _,limit := range []int{exact,exact-1,1197,exact} {
+			frames := r1Wire(t,c,dst,limit,payload)
+			want := 1
+			if limit<exact { want=2 }
+			if len(frames)!=want { t.Fatal("fragment count",addr,limit,len(frames)) }
+			if want==2 {
+				if !@HY2@ && frames[1][10]!=0xff { t.Fatal("TUIC continuation has an address") }
+				frames[0],frames[1]=frames[1],frames[0]
+			}
+			if err:=r1Dispatch(frames,func(*udpMessage)*udpPacketConn{return c});err!=nil {t.Fatal(err)}
+			b,got,err := c.WaitReadPacket()
+			if err!=nil {t.Fatal(err)}
+			if got!=dst || !bytes.Equal(payload,b.Bytes()) {t.Fatal("corrupt reassembly",got,addr)}
+			b.Release()
+		}
+	}
+}
+
+func TestR1EmptyAndInvalidSize(t *testing.T) {
+	c := r1TestSession(t,37)
+	dst := M.ParseSocksaddr("192.0.2.3:443")
+	h,err := c.r1Header(dst)
+	if err!=nil {t.Fatal(err)}
+	empty := r1Wire(t,c,dst,len(h.first),nil)
+	if len(empty)!=1 || len(empty[0])!=len(h.first) {t.Fatal("zero-length UDP lost")}
+	reject := func(_ context.Context,b quic.R1DatagramBatch)(int,error){
+		t.Fatal("invalid packet enqueued"); return 0,nil
+	}
+	if err:=c.r1WriteBatch([][]byte{{1}},dst,len(h.first),reject);!errors.Is(err,io.ErrShortBuffer) {t.Fatal("header budget",err)}
+	var tooLarge *quic.DatagramTooLargeError
+	if err:=c.r1WriteBatch([][]byte{make([]byte,r1MaxUDP+1)},dst,1400,reject);!errors.As(err,&tooLarge){t.Fatal(err)}
+}
+
+func TestR1AdjacentSessions(t *testing.T) {
+	a,b := r1TestSession(t,1),r1TestSession(t,2)
+	dst:=M.ParseSocksaddr("192.0.2.3:53")
+	frames:=r1Wire(t,a,dst,1400,[]byte{1},[]byte{2})
+	frames=append(frames,r1Wire(t,b,dst,1400,[]byte{3})...)
+	frames=append(frames,r1Wire(t,a,dst,1400,[]byte{4})...)
+	lookups:=0
+	lookup:=func(m *udpMessage)*udpPacketConn {
+		lookups++
+		switch m.sessionID {case 1:return a;case 2:return b}
+		return nil
+	}
+	if err:=r1Dispatch(frames,lookup);err!=nil || lookups!=3 { t.Fatal("session runs",lookups,err) }
+	var p [1]byte
+	n,_,err:=a.ReadFrom(p[:])
+	if err!=nil || n!=1 || p[0]!=1 {t.Fatal("scalar prefix",err,p)}
+	a.InitializeReadWaiter(N.ReadWaitOptions{BatchSize:4,FrontHeadroom:8,RearHeadroom:4})
+	batch,_,err:=a.WaitReadPackets()
+	defer buf.ReleaseMulti(batch)
+	if err!=nil || len(batch)!=2 || batch[0].Bytes()[0]!=2 || batch[1].Bytes()[0]!=4 ||
+		batch[0].Start()<8 || batch[1].FreeLen()<4 {t.Fatal("batch suffix or headroom",err)}
+	other,_,err:=b.WaitReadPacket()
+	if err!=nil {t.Fatal(err)}
+	defer other.Release()
+	if !bytes.Equal(other.Bytes(),[]byte{3}) {t.Fatal("mixed sessions")}
+}
+
+func TestR1ReceivePrefixAndDeadline(t *testing.T) {
+	c := r1TestSession(t, 1)
+	dst := M.ParseSocksaddr("192.0.2.3:53")
+	frames := r1Wire(t,c,dst,1400,[]byte{10})
+	lookup := func(*udpMessage)*udpPacketConn {return c}
+	if !@HY2@ { frames=append(frames, []byte{5,4}) } // TUIC heartbeat
+	if err:=r1Dispatch(append(frames,[]byte{1}),lookup);err==nil {t.Fatal("accepted short header")}
+	b,_,err:=c.WaitReadPacket()
+	if err!=nil {t.Fatal(err)}
+	defer b.Release()
+	if &b.Bytes()[0]!=&frames[0][len(frames[0])-1] {t.Fatal("copied complete DATAGRAM")}
+	c.SetReadDeadline(time.Now().Add(-time.Second))
+	if _,_,err=c.WaitReadPacket();!errors.Is(err,os.ErrDeadlineExceeded) {t.Fatal("deadline",err)}
+	c.SetReadDeadline(time.Time{})
+	c.cancel(nil)
+	if _,_,err=c.WaitReadPacket();!errors.Is(err,io.ErrClosedPipe) {t.Fatal("cancel",err)}
+}
+
+func TestR1AddressChangesAndRingWrap(t *testing.T) {
+	c:=r1TestSession(t,1)
+	a,b:=M.ParseSocksaddr("192.0.2.3:53"),M.ParseSocksaddr("example.org:443")
+	lookup:=func(*udpMessage)*udpPacketConn{return c}
+	// Leave a single pending message near the end of the ring.
+	n:=len(c.rx.ring)-1
+	data:=make([][]byte,n)
+	for i:=range data {data[i]=[]byte{byte(i)}}
+	if err:=r1Dispatch(r1Wire(t,c,a,1400,data...),lookup);err!=nil {t.Fatal(err)}
+	c.InitializeReadWaiter(N.ReadWaitOptions{BatchSize:n-1})
+	batch,_,err:=c.WaitReadPackets()
+	buf.ReleaseMulti(batch)
+	if err!=nil || len(batch)!=n-1 {t.Fatal("initial drain",err,len(batch))}
+	// Same session, different addresses, followed by a return to the first.
+	frames:=r1Wire(t,c,b,1400,[]byte{7},[]byte{8})
+	frames=append(frames,r1Wire(t,c,a,1400,[]byte{9})...)
+	if err:=r1Dispatch(frames,lookup);err!=nil {t.Fatal(err)}
+	got,targets,err:=c.WaitReadPackets()
+	defer buf.ReleaseMulti(got)
+	if err!=nil || len(got)!=4 {t.Fatal("wrapped drain",err,len(got))}
+	for i,dst:=range []M.Socksaddr{a,b,b,a} {
+		want:=[]byte{byte(n-1),7,8,9}
+		if targets[i]!=dst || !bytes.Equal(got[i].Bytes(),want[i:i+1]) {t.Fatal("stale address or order",i)}
 	}
 }

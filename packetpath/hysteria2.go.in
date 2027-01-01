@@ -1,0 +1,36 @@
+// Hysteria2 includes the destination on every fragment.
+func (c *udpPacketConn) encodeHeader(h *r1Header) error {
+	dst := h.dst.String()
+	header := make([]byte, 8, 8+int(quicvarint.Len(uint64(len(dst))))+len(dst))
+	binary.BigEndian.PutUint32(header[:4], c.sessionID)
+	header = quicvarint.Append(header, uint64(len(dst)))
+	h.first = append(header, dst...)
+	h.rest = h.first
+	return nil
+}
+
+func r1Payload(data []byte) ([]byte, error) {
+	if len(data) == 0 { return nil, io.ErrUnexpectedEOF }
+	return data, nil
+}
+
+func (d *r1Decoder) decodeUDPMessage(m *udpMessage, data []byte) error {
+	if len(data) < 9 { return io.ErrUnexpectedEOF }
+	m.sessionID = binary.BigEndian.Uint32(data[:4])
+	m.packetID = binary.BigEndian.Uint16(data[4:6])
+	m.fragmentID, m.fragmentTotal = data[6], data[7]
+	length, n, err := quicvarint.Parse(data[8:])
+	if err != nil { return err }
+	if length > protocol.MaxAddressLength { return E.New("invalid address length") }
+	data = data[8+n:]
+	if length > uint64(len(data)) { return io.ErrUnexpectedEOF }
+	addr := data[:length]
+	if d.wire == nil || !bytes.Equal(d.wire, addr) {
+		dst := M.ParseSocksaddr(string(addr)).Unwrap()
+		if len(dst.Fqdn) > 255 { return E.New("fqdn too long") }
+		d.wire, d.dst = addr, dst
+	}
+	m.destination = d.dst
+	m.data = buf.As(data[length:])
+	return nil
+}

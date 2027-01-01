@@ -348,7 +348,9 @@ def bench(tag,case=None):
                         failed.append((label,side,'no DATAGRAM frames'))
                     print(label,side,'frames',frames,'reads',reads,'mean',round(frames/reads,3) if reads else '-',
                           'peak',totals[family+'_peak'],'batches_gt16',totals[family+'_over16'],
-                          'queue_drops',totals['queue_drops'],'session_drops',totals[family+'_session_drops'],file=f)
+                          'queue_drops',totals['queue_drops'],'session_drops',totals[family+'_session_drops'],
+                          'submitted',totals.get(family+'_submitted','-'),'fragmented',totals.get(family+'_fragmented','-'),
+                          'queued_frames',totals.get(family+'_queued_frames','-'),file=f)
     m=re.search(r'BRIDGE tcp=(\d+) udp=(\d+) errors=(\d+) pending=(\d+)',output)
     counts=re.search(r'ROUTER direct=(\d+) routed_tcp=(\d+) routed_udp=(\d+)',output)
     if rc or not m or int(m[3]) or int(m[4]) or not counts:

@@ -2,8 +2,9 @@ package @PACKAGE@
 
 import (
 	"context"
+	"encoding/binary"
 	"io"
-	"math"
+	"net"
 	"os"
 
 	"github.com/sagernet/quic-go"
@@ -13,112 +14,112 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 )
 
-var r1Datagrams=&r1stats.@STATS@
+var r1Datagrams = &r1stats.@STATS@
 
-// Reuse the protocol's own packer, IDs, address codec and fragment rules.
-// QUIC gets durable Go memory. The native payload is only borrowed here.
+const r1MaxUDP = @MAX@
+
+// The address belongs to the message, not to the session. Only reuse a
+// fully serialized header for an equal destination. Writers copy it into
+// their own frame before filling in the packet and fragment fields.
+type r1Header struct {
+	dst M.Socksaddr
+	first, rest []byte
+}
+
+func (c *udpPacketConn) r1Header(dst M.Socksaddr) (*r1Header, error) {
+	if cached := c.lastHeader.Load(); cached != nil && cached.dst == dst {
+		return cached, nil
+	}
+	if !dst.IsValid() || (!dst.IsIP() && len(dst.Fqdn) > 255) {
+		return nil, os.ErrInvalid
+	}
+	h := &r1Header{dst:dst}
+	if err := c.encodeHeader(h); err != nil { return nil, err }
+	c.lastHeader.Store(h)
+	return h, nil
+}
+
+func (h *r1Header) parts(size, limit int) int {
+	first := limit - len(h.first)
+	if first < 0 { return 0 }
+	if size <= first { return 1 }
+	rest := limit - len(h.rest)
+	if first == 0 || rest <= 0 { return 0 }
+	return 2 + (size-first-1)/rest
+}
+
+func r1Pack(frame, header, payload []byte, id uint16, part, count int) {
+	copy(frame, header)
+	binary.BigEndian.PutUint16(frame[4:6], id)
+	@FIELDS@
+	copy(frame[len(header):], payload)
+}
+
+func (c *udpPacketConn) WritePacket(b *buf.Buffer, dst M.Socksaddr) error {
+	defer b.Release()
+	return c.R1WriteBatch([][]byte{b.Bytes()}, dst)
+}
+
+func (c *udpPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if addr == nil { return 0, os.ErrInvalid }
+	if err := c.R1WriteBatch([][]byte{p}, M.SocksaddrFromNet(addr)); err != nil { return 0, err }
+	return len(p), nil
+}
+
 func (c *udpPacketConn) R1WriteBatch(data [][]byte, dst M.Socksaddr) error {
 	if len(data) == 0 { return nil }
-	if !dst.IsValid() || (!dst.IsIP() && len(dst.Fqdn) > 255) { return os.ErrInvalid }
+	if c.ctx.Err() != nil { return net.ErrClosed }
 	@STREAM@
-	return c.r1WriteBatch(data,dst,min(c.udpMTU,c.quicConn.R1DatagramLimit()),c.quicConn.R1QueueDatagrams)
+	return c.r1WriteBatch(data, dst, c.quicConn.R1DatagramLimit(), c.quicConn.R1QueueDatagrams)
 }
 
-// Group complete input messages. If the path shrinks before admission,
-// only the as-yet uncommitted group is rebuilt using the smaller MTU.
+// QUIC supplies the negotiated, path-dependent DATAGRAM payload budget.
+// Use the whole ready run with the same fragment count. This keeps complete
+// messages together and requires only one allocation for the owned bytes.
 func (c *udpPacketConn) r1WriteBatch(data [][]byte, dst M.Socksaddr, limit int,
-	submit func(context.Context,[][]byte)(int,error)) error {
-	target := @TARGET@
-	header:=(&udpMessage{destination:target}).headerSize()
-	// Keep complete messages together across MTU retries. This is a work
-	// quantum, not a limit on the input vector or the size of one message.
-	const quantum = 32
-	frames := make([][]byte,0,min(quantum,len(data)))
-	for len(data)>0 {
-		if err:=c.ctx.Err();err!=nil{return err}
-		if limit<=header{return io.ErrShortBuffer}
-		room:=limit-header
-		used,total,slots:=0,0,0
-		for _,payload:=range data {
-			if len(payload)>@MAX@ {return &quic.DatagramTooLargeError{MaxDatagramPayloadSize:@MAX@}}
-			count:=1
-			if len(payload)>0 {count+=(len(payload)-1)/room}
-			if count>255 {return io.ErrShortBuffer}
-			if used>0 && slots+count>quantum {break}
-			slots+=count
-			total+=len(payload)+count*header
+	submit func(context.Context, quic.R1DatagramBatch) (int,error)) error {
+	h, err := c.r1Header(dst)
+	if err != nil { return err }
+	for len(data) != 0 {
+		if err := c.ctx.Err(); err != nil { return err }
+		if len(data[0]) > r1MaxUDP { return &quic.DatagramTooLargeError{MaxDatagramPayloadSize:r1MaxUDP} }
+		parts := h.parts(len(data[0]), limit)
+		if parts == 0 || parts > 255 { return io.ErrShortBuffer }
+		used, total := 1, len(data[0])
+		for used < len(data) {
+			n := len(data[used])
+			if n > r1MaxUDP || h.parts(n, limit) != parts { break }
+			total += n
 			used++
-			if slots>=quantum {break}
 		}
 
-		// Native views expire when R1WriteBatch returns. Allocate one durable
-		// backing array per group. Later TUIC fragments have shorter headers.
-		wire:=make([]byte,total)
-		if cap(frames)<slots {frames=make([][]byte,0,slots)}
-		add:=func(m *udpMessage, h int) {
-			n:=h+m.data.Len()
-			b:=buf.With(wire[:n:n])
-			m.r1PackInto(b)
-			frames=append(frames,b.Bytes())
-			wire=wire[n:]
-		}
-		for _,payload:=range data[:used] {
-			m:=udpMessage{sessionID:c.sessionID,destination:target,fragmentTotal:1,
-				packetID:uint16(c.packetId.Add(1)%math.MaxUint16),data:buf.As(payload),referenced:true}
-			if len(payload)<=room {
-				add(&m,header)
-			} else {
-				parts:=fragUDPMessage(&m,limit)
-				for _,part:=range parts {add(part,part.headerSize())}
-				releaseMessages(parts)
+		frames := quic.NewR1DatagramBatch(used*parts)
+		wire := make([]byte, total + used*(len(h.first)+(parts-1)*len(h.rest)))
+		base := c.packetId.Add(uint32(used)) - uint32(used)
+		for i, payload := range data[:used] {
+			id := uint16(base + uint32(i) + 1)
+			header := h.first
+			for part:=0; part<parts; part++ {
+				size := min(len(payload), limit-len(header))
+				n := len(header)+size
+				frame := wire[:n:n]
+				r1Pack(frame, header, payload[:size], id, part, parts)
+				frames.Append(frame)
+				header, payload, wire = h.rest, payload[size:], wire[n:]
 			}
 		}
-		smaller,err:=submit(c.ctx,frames)
-		if err!=nil {return err}
-		clear(frames)
-		frames=frames[:0]
-		if smaller>0 {
-			if smaller>=limit {return io.ErrShortBuffer}
-			limit=smaller
+
+		// A smaller limit is reported only before ANY frame was admitted.
+		// A partially committed write always returns an error, never a retry.
+		smaller, err := submit(c.ctx, frames)
+		if err != nil { return err }
+		if smaller != 0 {
+			if smaller < 0 || smaller >= limit { return io.ErrShortBuffer }
+			limit = smaller
 			continue
 		}
-		data=data[used:]
+		r1Datagrams.Sent(used, frames.Len())
+		data = data[used:]
 	}
 	return nil
-}
-
-// Block only for the first packet. Never wait for a batch to fill.
-func (c *udpPacketConn) WaitReadPackets() ([]*buf.Buffer, []M.Socksaddr, error) {
-	return c.R1ReadBatchInto(nil,nil)
-}
-
-// Only the caller owns the descriptor slices. Each returned payload remains
-// independently owned until the consumer releases it.
-func (c *udpPacketConn) R1ReadBatchInto(buffers []*buf.Buffer, targets []M.Socksaddr) ([]*buf.Buffer, []M.Socksaddr, error) {
-	b, dst, err := c.WaitReadPacket()
-	if err != nil { return nil,nil,err }
-	// Follow database64128/shadowsocks-go (service/udp_session_mmsg.go):
-	// wait for the first item, then take ready items without blocking.
-	// Use the caller's available space and the ready count on this session.
-	width := min(max(1,c.readWaitOptions.BatchSize),1+len(c.data))
-	if cap(buffers)<width {buffers=make([]*buf.Buffer,width)}
-	if cap(targets)<width {targets=make([]M.Socksaddr,width)}
-	buffers,targets=buffers[:1],targets[:1]
-	buffers[0],targets[0] = b,dst
-	needCopy:=c.readWaitOptions.NeedHeadroom()
-	@CACHE@
-	for len(buffers) < width {
-		select {
-		case pkt := <-c.data:
-			@FROM@
-			payload := pkt.data
-			pkt.release()
-			if needCopy {payload=c.readWaitOptions.Copy(payload)}
-			buffers = append(buffers,payload)
-			targets = append(targets,from)
-		default:
-			return buffers,targets,nil
-		}
-	}
-	return buffers,targets,nil
 }

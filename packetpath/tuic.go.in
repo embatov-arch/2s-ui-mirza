@@ -1,0 +1,75 @@
+// TUIC v5 uses an empty address on continuation fragments only.
+func (c *udpPacketConn) encodeHeader(h *r1Header) error {
+	h.first = make([]byte, 10+AddressSerializer.AddrPortLen(h.dst))
+	h.first[0], h.first[1] = Version, CommandPacket
+	binary.BigEndian.PutUint16(h.first[2:4], c.sessionID)
+	if err := AddressSerializer.WriteAddrPort(buf.With(h.first[10:]), h.dst); err != nil { return err }
+	h.rest = make([]byte, 11)
+	copy(h.rest, h.first[:4])
+	h.rest[10] = 0xff
+	return nil
+}
+
+// The optional reliable relay still opens one unidirectional stream per
+// packet. Its payload is independent of the DATAGRAM transport parameter.
+func (c *udpPacketConn) writeStreamBatch(data [][]byte, dst M.Socksaddr) error {
+	h, err := c.r1Header(dst)
+	if err != nil { return err }
+	for _, payload := range data {
+		if c.ctx.Err() != nil { return net.ErrClosed }
+		if len(payload) > r1MaxUDP { return &quic.DatagramTooLargeError{MaxDatagramPayloadSize:r1MaxUDP} }
+		stream, err := c.quicConn.OpenUniStream()
+		if err != nil { return err }
+		stop := context.AfterFunc(c.ctx, func() { _ = stream.SetWriteDeadline(time.Now()) })
+		n := len(h.first)+len(payload)
+		b := buf.NewSize(n)
+		r1Pack(b.Extend(n), h.first, payload, uint16(c.packetId.Add(1)), 0, 1)
+		written, err := stream.Write(b.Bytes())
+		b.Release()
+		closeErr := stream.Close()
+		stop()
+		if err != nil { return err }
+		if written != n { return io.ErrShortWrite }
+		if closeErr != nil { return closeErr }
+	}
+	return nil
+}
+
+func r1Payload(data []byte) ([]byte, error) {
+	if len(data)<2 || data[0]!=Version { return nil, E.New("invalid TUIC header") }
+	switch data[1] {
+	case CommandHeartbeat:
+		return nil, nil
+	case CommandPacket:
+		return data[2:], nil
+	default:
+		return nil, E.New("unknown TUIC command ", data[1])
+	}
+}
+
+// The stream reader above handles partial reads. A DATAGRAM already has a
+// complete, bounded body, so access its fixed-width fields directly.
+func (d *r1Decoder) decodeUDPMessage(m *udpMessage, data []byte) error {
+	if len(data) < 9 { return io.ErrUnexpectedEOF }
+	m.sessionID = binary.BigEndian.Uint16(data[:2])
+	m.packetID = binary.BigEndian.Uint16(data[2:4])
+	m.fragmentTotal, m.fragmentID = data[4], data[5]
+	start := len(data) - int(binary.BigEndian.Uint16(data[6:8]))
+	if start < 9 { return io.ErrUnexpectedEOF }
+	addr := data[8:start]
+	if !bytes.Equal(d.wire, addr) {
+		reader := bytes.NewReader(addr)
+		dst, err := AddressSerializer.ReadAddrPort(reader)
+		if err != nil { return err }
+		if reader.Len() != 0 { return io.ErrUnexpectedEOF }
+		d.wire, d.dst = addr, dst
+	}
+	m.destination = d.dst
+	m.data = buf.As(data[start:])
+	return nil
+}
+
+func (c *udpPacketConn) inputStream(m *udpMessage) {
+	if c == nil { m.releaseMessage(); return }
+	if m = c.defragger.feed(m); m != nil { c.enqueue([]*udpMessage{m}) }
+}
