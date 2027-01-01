@@ -50,6 +50,7 @@ def path_import(file):
 # NQ preserves the upstream module identity for sing-box and sing-quic.
 q = module('quic-go',['65dfae751cb1'])
 save(q/'nq.go',(src/'nq.go').read_text())
+save(q/'nq_aggregate.go',(src/'nq_aggregate.go').read_text())
 sq = module('sing-quic',['8f876198ea59','2c66a5f5ee95'])
 udp = q/'internal/udp'
 save(q/'r1_queue.go',(src/'queue.go').read_text())
@@ -211,7 +212,14 @@ group = group[:a]+'''same := series.record(size)
         if same && !dontSendMore && nextECN == ecn &&
             (size == maxSize || c.config.EnableDatagrams) &&
             buf.Len()+maxSize+protocol.ByteCount(series.count+1)*extra <= buf.Cap() {
-            continue
+            // NQ aggregate begin
+            nextECN,dontSendMore,err=c.nqFill(buf,&series,maxSize,extra,ecn,now)
+            if err!=nil {buf.Release();return err}
+            if !dontSendMore && nextECN==ecn && series.count<r1MaxSegments &&
+                buf.Len()+maxSize+protocol.ByteCount(series.count+1)*extra<=buf.Cap() {
+                continue
+            }
+            // NQ aggregate end
         }
         c.sendQueue.sendR1Entry(queueEntry{buf:buf, gsoSize:series.step, ecn:ecn, r1Tail:series.tail,
             nqDirect:c.handshakeConfirmed && c.datagramQueue.r1TX.next!=nqGroupStart})

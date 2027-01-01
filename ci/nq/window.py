@@ -1,7 +1,6 @@
-"""Use identical crypto, packet packing, probes and socket code in both runs."""
+"""Compare packet assembly with identical queue, crypto and sockets."""
 from pathlib import Path
 import re
-import subprocess
 import sys
 
 
@@ -13,32 +12,39 @@ def compare(root,q,build):
     probe.write_text(text.replace(report,report+r'''
     if tx {
         waits,ns,groups:=q.LabWindow()
-        fmt.Fprintf(os.Stderr,"WINDOW %s waits=%d wait_ns=%d handoffs=%d submitted=%d\n",os.Args[4],waits,ns,groups,count/size)
+        fmt.Fprintf(os.Stderr,"WINDOW %s waits=%d wait_ns=%d packed=%d submitted=%d\n",os.Args[4],waits,ns,groups,count/size)
     }'''))
-    p=q/'r1_queue.go'
-    original=p.read_text()
+    conn=q/'connection.go'
+    original=conn.read_text()
+    start=original.index('// NQ aggregate begin')
+    end=original.index('// NQ aggregate end')+len('// NQ aggregate end')
+    counter=q/'r1_queue.go'
+    saved=counter.read_text()
     try:
-        for label,revision in [('baseline','HEAD^'),('handoff','HEAD')]:
-            code=subprocess.check_output(['git','show',revision+':packetpath/queue.go'],cwd=root,text=True)
-            assert code.count('// Commit signals under sendMx.')==1
-            assert code.count('case <-h.sent: waited=true')==1
-            code=code.replace('import (','import (\n "time"',1)
-            code=code.replace('// Commit signals under sendMx.', 'waitStart:=time.Now()\n // Commit signals under sendMx.')
-            code=code.replace('case <-h.sent: waited=true','''case <-h.sent:
-                labNS.Add(uint64(time.Since(waitStart)))
-                labWaits.Add(1)
-                waited=true''')
-            if label=='handoff':
-                assert code.count('q.active,q.ready=q.ready,nil')==1
-                code=code.replace('q.active,q.ready=q.ready,nil','q.active,q.ready=q.ready,nil\n labGroups.Add(1)')
-            code+='''
-var labNS,labWaits,labGroups atomic.Uint64
-func LabWindow()(uint64,uint64,uint64){return labWaits.Load(),labNS.Load(),labGroups.Load()}
-'''
-            p.write_text(code)
-            build(label)
+        # Keep the same queue and crypto for both runs. Count once per
+        # aggregate, outside the per-packet loop.
+        code=saved.replace('import (','import (\n "time"',1)
+        code=code.replace('// Commit signals under sendMx.', 'waitStart:=time.Now()\n // Commit signals under sendMx.')
+        code=code.replace('case <-h.sent: waited = true','case <-h.sent:\n waited = true')
+        assert code.count('waited = true')==1
+        code=code.replace('waited = true','labNS.Add(uint64(time.Since(waitStart))); labWaits.Add(1); waited=true')
+        code+="""
+var labNS,labWaits,labPacked atomic.Uint64
+func LabWindow()(uint64,uint64,uint64){return labWaits.Load(),labNS.Load(),labPacked.Load()}
+"""
+        counter.write_text(code)
+        conn.write_text(original[:start]+'continue'+original[end:])
+        build('baseline')
+        chunk=original[start:end]
+        call='nextECN, dontSendMore, err = c.nqFill(buf, &series, maxSize, extra, ecn, now)'
+        assert chunk.count(call)==1
+        chunk=chunk.replace(call,'countBefore:=series.count\n'+call+
+            '\n if series.count>countBefore {labPacked.Add(uint64(series.count-countBefore))}')
+        conn.write_text(original[:start]+chunk+original[end:])
+        build('aggregate')
     finally:
-        p.write_text(original)
+        conn.write_text(original)
+        counter.write_text(saved)
 
 
 def summarize(path):
@@ -49,18 +55,18 @@ def summarize(path):
         if f[0]=='ENGINE': label=f[1]
         elif f[0]=='WINDOW':
             w,t,g,n=map(int,re.findall(r'=(\d+)',line))
-            if label=='handoff' and not g: raise RuntimeError('handoff path not exercised')
+            if label=='aggregate' and not g: raise RuntimeError('aggregate path not exercised')
             wait[label,f[1]]=1000*w/n
-            print(f'{label} {f[1]} waits/1000={1000*w/n:.2f} mean_wait_us={t/max(w,1)/1000:.2f} handoffs={g}')
+            print(f'{label} {f[1]} waits/1000={1000*w/n:.2f} mean_wait_us={t/max(w,1)/1000:.2f} fast_packets={g} share={100*g/n:.1f}%')
         elif len(f)>7 and f[:2]==['quic','udp'] and f[3]=='TX':
             speed[label,f[2]]=float(f[6])
         elif len(f)>3 and f[3].startswith('process_cpu_ns_per_datagram='):
             cpu[label,f[1],f[2]]=float(f[3].split('=')[1])
     for d in ['UP','DN']:
-        a,b=speed['baseline',d],speed['handoff',d]
+        a,b=speed['baseline',d],speed['aggregate',d]
         print(f'{d} delivered Gbps {a:.3f} -> {b:.3f} ({100*(b/a-1):+.1f}%)')
         for side in ['tx','rx']:
-            x,y=cpu['baseline',d,side],cpu['handoff',d,side]
+            x,y=cpu['baseline',d,side],cpu['aggregate',d,side]
             print(f'{d} {side} CPU ns/datagram {x:.1f} -> {y:.1f} ({100*(y/x-1):+.1f}%)')
 
 

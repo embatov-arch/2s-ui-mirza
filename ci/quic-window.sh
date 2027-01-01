@@ -19,7 +19,7 @@ NQ_WINDOW=1 python3 ci/nq/vaes.py
 {
   lscpu | grep -E '^Model name|^CPU\(s\):'
   echo 'NQ VAES, CGO_ENABLED=0, 1100 bytes, 32 per submission, no cap. Queue wait includes time asleep.'
-  for label in baseline handoff; do
+  for label in baseline aggregate; do
     echo "ENGINE $label"
     cp "out/$label" out/probe
     sudo timeout -k 5s 45s env NQ_METER=1 NQ_ENGINE=vaes python3 -u out/run.py --datagrams-only quic
