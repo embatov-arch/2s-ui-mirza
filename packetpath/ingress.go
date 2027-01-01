@@ -8,18 +8,18 @@ import (
 	"github.com/sagernet/quic-go/internal/wire"
 )
 
-type r1GROReader interface {
-	R1DrainGRO([]udp.Packet) int
+type r1ReadyReader interface {
+	R1DrainReady([]udp.Packet) int
 }
 
 // Only the in-place one-to-one decoder opts in. Interceptors and codecs
 // with reassembly retain their original ordering relative to dispatch.
-func (c *codecConn) R1DrainGRO(dst []udp.Packet) int {
+func (c *codecConn) R1DrainReady(dst []udp.Packet) int {
 	if c.interceptor!=nil { return 0 }
 	if _,ok:=c.codec.(interface{ R1InPlaceDecode() }); !ok || !c.codec.OneToOne() { return 0 }
-	reader,ok:=c.Conn.(r1GROReader)
+	reader,ok:=c.Conn.(r1ReadyReader)
 	if !ok {return 0}
-	n:=reader.R1DrainGRO(dst)
+	n:=reader.R1DrainReady(dst)
 	kept:=0
 	for _,p:=range dst[:n] {
 		if decoded,ok:=c.r1Decode(p); ok {
@@ -36,7 +36,7 @@ func r1Incoming(p udp.Packet) receivedPacket {
 		data:p.Data,ecn:p.ECN,info:p.Info}
 }
 
-// A GRO key identifies a UDP flow, not a QUIC connection. Validate every
+// A socket batch may contain multiple flows and connections. Validate every
 // short header before sharing a lookup. Keep handshake, unknown ID, non-QUIC
 // and stateless reset handling in the regular transport dispatcher.
 func r1ShortRun(group []udp.Packet, cidLen int) int {
@@ -53,7 +53,7 @@ func r1ShortRun(group []udp.Packet, cidLen int) int {
 
 type r1GroupHandler interface { r1QueueGroup([]udp.Packet) }
 
-func (t *Transport) r1DispatchGRO(group []udp.Packet) {
+func (t *Transport) r1DispatchReady(group []udp.Packet) {
 	for len(group)>0 {
 		n:=r1ShortRun(group,t.connIDLen)
 		if n>1 {

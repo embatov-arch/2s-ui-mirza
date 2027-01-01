@@ -56,10 +56,58 @@ func TestR1DrainReadyOnly(t *testing.T) {
 	g.pending=Packet{Data:[]byte{1,2,3,4,5}}
 	g.step=2
 	var dst [2]Packet
-	if c.R1DrainGRO(dst[:])!=2 || !bytes.Equal(dst[0].Data,[]byte{1,2}) || !bytes.Equal(dst[1].Data,[]byte{3,4}) {t.Fatal("wrong first group")}
+	if c.R1DrainReady(dst[:])!=2 || !bytes.Equal(dst[0].Data,[]byte{1,2}) || !bytes.Equal(dst[1].Data,[]byte{3,4}) {t.Fatal("wrong first group")}
 	dst[0].Buffer.Release()
 	dst[1].Buffer.Release()
-	if c.R1DrainGRO(dst[:])!=1 || !bytes.Equal(dst[0].Data,[]byte{5}) {t.Fatal("wrong last segment")}
+	if c.R1DrainReady(dst[:])!=1 || !bytes.Equal(dst[0].Data,[]byte{5}) {t.Fatal("wrong last segment")}
 	dst[0].Buffer.Release()
-	if c.R1DrainGRO(dst[:])!=0 {t.Fatal("replayed packet")}
+	if c.R1DrainReady(dst[:])!=0 {t.Fatal("replayed packet")}
+}
+
+// No backing socket. A refill instead of a bounded drain would fail here.
+func r1BufferedInput(values ...string) *oobConn {
+	c := &oobConn{batchConn: new(ipv4.PacketConn), maxReceivePacketSize: 1500,
+		bufferPool: getPacketBufferPool(1500)}
+	for i, value := range values {
+		b := c.bufferPool.Get()
+		b.Data = append(b.Data, value...)
+		c.buffers[i] = b
+		c.messages = append(c.messages, ipv4.Message{Buffers: [][]byte{b.Data}, N: len(value)})
+	}
+	return c
+}
+
+func TestR1DrainAcrossMessages(t *testing.T) {
+	c := r1BufferedInput("bad", "one", "two")
+	c.r1 = &groInput{pending: Packet{Data: []byte("abc")}, step: 2}
+	c.messages[0].Flags = unix.MSG_TRUNC
+	var dst [3]Packet
+	if n := c.R1DrainReady(dst[:]); n != 3 || c.readPos != 2 {
+		t.Fatal("wrong drain boundary", n, c.readPos)
+	}
+	for i, want := range []string{"ab", "c", "one"} {
+		if string(dst[i].Data) != want { t.Fatal("wrong order", i) }
+		dst[i].Buffer.Release()
+	}
+	if n := c.R1DrainReady(dst[:]); n != 1 || string(dst[0].Data) != "two" {
+		t.Fatal("lost suffix", n)
+	}
+	dst[0].Buffer.Release()
+}
+
+func TestR1DrainNoGROErrorOrder(t *testing.T) {
+	c := r1BufferedInput("one", "bad", "two")
+	c.messages[1].OOB = []byte{1}
+	c.messages[1].NN = 1
+	var dst [3]Packet
+	if n := c.R1DrainReady(dst[:]); n != 1 || string(dst[0].Data) != "one" {
+		t.Fatal("lost valid prefix", n)
+	}
+	dst[0].Buffer.Release()
+	if c.R1DrainReady(dst[:]) != 0 { t.Fatal("overtook pending error") }
+	if _, err := c.ReadPacket(); err == nil { t.Fatal("lost control error") }
+	p, err := c.ReadPacket()
+	if err != nil || string(p.Data) != "two" { t.Fatal("wrong suffix", err) }
+	p.Buffer.Release()
+	if c.R1DrainReady(dst[:]) != 0 { t.Fatal("replayed suffix") }
 }

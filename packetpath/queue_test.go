@@ -206,3 +206,58 @@ func TestR1ShrinkAfterPrefix(t *testing.T) {
 	}
 	if q.Peek()!=nil {t.Fatal("admitted oversize suffix")}
 }
+
+type r1SplitWire struct {
+	udp.Conn
+	accept int
+	err error
+	messages []string
+	batches, singles int
+}
+
+func (w *r1SplitWire) R1CanWriteBatch() bool { return true }
+
+func (w *r1SplitWire) R1WriteBatch(parts [][]byte, addr net.Addr, oob []byte, mark protocol.ECN) (int,error) {
+	w.batches++
+	if addr.String() != "127.0.0.1:42" || string(oob) != "info" || mark != protocol.ECT0 {
+		return -1, errors.New("batch metadata changed")
+	}
+	n := min(w.accept, len(parts))
+	for _, p := range parts[:n] {
+		if cap(p) != len(p) { return -1, errors.New("unbounded segment") }
+		w.messages = append(w.messages, string(p))
+	}
+	return n, w.err
+}
+
+func (w *r1SplitWire) WritePacket(b []byte, addr net.Addr, oob []byte, step uint16, mark protocol.ECN) (int,error) {
+	if step != 0 { return 0, syscall.EMSGSIZE }
+	if addr.String() != "127.0.0.1:42" || string(oob) != "info" || mark != protocol.ECT0 {
+		return 0, errors.New("scalar metadata changed")
+	}
+	w.singles++
+	w.messages = append(w.messages, string(b))
+	return len(b), nil
+}
+
+func TestR1GSOSplitBatch(t *testing.T) {
+	for _, tc := range []struct {
+		accept int
+		err error
+		batches, singles int
+	}{
+		{3, nil, 1, 0},
+		{1, nil, 2, 1},
+		{1, syscall.EAGAIN, 1, 2},
+		{0, syscall.EOPNOTSUPP, 1, 3},
+	} {
+		w := &r1SplitWire{accept: tc.accept, err: tc.err}
+		c := &sconn{Conn: w}
+		c.remoteAddrInfo.Store(&remoteAddrInfo{addr: &net.UDPAddr{IP: net.IPv4(127,0,0,1), Port: 42}, oob: []byte("info")})
+		if err := c.Write([]byte("abcdx"), 2, protocol.ECT0); err != nil { t.Fatal(err) }
+		if w.batches != tc.batches || w.singles != tc.singles || len(w.messages) != 3 ||
+			w.messages[0] != "ab" || w.messages[1] != "cd" || w.messages[2] != "x" {
+			t.Fatal("wrong fallback or duplicate delivery", tc, w.batches, w.singles, w.messages)
+		}
+	}
+}

@@ -74,7 +74,7 @@ replace(transport,'conn = &codecConn{Conn: rawConn, codec: t.PacketCodec, interc
         }
         conn = &codecConn{Conn: rawConn, codec: t.PacketCodec, interceptor: t.PacketInterceptor}''')
 oob = udp/'conn_oob.go'
-replace(oob,'type oobConn struct {','type oobConn struct {\n\tr1 *groInput\n\tr1BatchDisabled atomic.Bool')
+replace(oob,'type oobConn struct {','type oobConn struct {\n\tr1 *groInput\n\tr1ReadErr error\n\tr1BatchDisabled atomic.Bool')
 text = oob.read_text()
 a,b,c = text.split('return oobConn, nil')
 save(oob, a+'''if _, custom := pc.(batchConn); !custom {
@@ -89,7 +89,13 @@ save(oob, a+'''if _, custom := pc.(batchConn); !custom {
     }
     return oobConn, nil'''+c)
 replace(oob,'func (c *oobConn) ReadPacket() (Packet, error) {',
-        'func (c *oobConn) r1ReadOne() (Packet, error) {\n\tstride:=0')
+        'func (c *oobConn) r1ReadOne() (Packet, error) {')
+# The dispatcher may consume buffered messages, but must never refill the socket.
+replace(oob,'msg := c.messages[c.readPos]', '''return c.r1ReadBuffered()
+}
+func (c *oobConn) r1ReadBuffered() (Packet, error) {
+    stride:=0
+    msg := c.messages[c.readPos]''')
 replace(oob,'msg.Buffers[0][:msg.N]', 'msg.Buffers[0][:min(msg.N,len(msg.Buffers[0]))]')
 replace(oob,'if hdr.Level == unix.IPPROTO_IP {','''if hdr.Level==unix.IPPROTO_UDP && hdr.Type==unix.UDP_GRO {
             if len(body)!=4 || stride!=0 {p.Buffer.Release(); return Packet{},errSkipR1}
@@ -172,8 +178,8 @@ replace(q/'packet_codec.go','err := c.codec.Encode(b, func(datagram []byte) erro
         err := c.codec.Encode(b, func(datagram []byte) error {''')
 
 save(sq/'r1stats/stats.go',(src/'receive_stats.go').read_text())
-# One transport lookup and queue handoff per contiguous run of short
-# headers. Keep the existing codec and packet processing for each element.
+# One lookup per contiguous short-header run across ready UDP messages.
+# Keep the existing codec and packet processing for each element.
 save(q/'r1_ingress.go',(src/'ingress.go').read_text())
 codec=q/'packet_codec.go'
 s=codec.read_text()
@@ -187,15 +193,15 @@ func (c *codecConn) r1Decode(p udp.Packet) (udp.Packet,bool) {
     '''+decode.rstrip()[:-1]+s[b:])
 
 replace(transport,'func (t *Transport) listen(conn udp.Conn) {','''func (t *Transport) listen(conn udp.Conn) {
-    reader,_:=conn.(r1GROReader)
+    reader,_:=conn.(r1ReadyReader)
     var group [64]udp.Packet''')
 s=transport.read_text()
 a=s.index('t.handlePacket(receivedPacket{')
 b=s.index('\n\t\t})',a)+len('\n\t\t})')
 save(transport,s[:a]+'''if reader!=nil {
-        if n:=reader.R1DrainGRO(group[1:]); n>0 {
+        if n:=reader.R1DrainReady(group[1:]); n>0 {
             group[0]=p
-            t.r1DispatchGRO(group[:n+1])
+            t.r1DispatchReady(group[:n+1])
             clear(group[:n+1])
             continue
         }

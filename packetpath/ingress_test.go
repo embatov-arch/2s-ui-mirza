@@ -31,7 +31,7 @@ func TestR1MixedConnectionGroup(t *testing.T) {
 	}}
 	group:=[]udp.Packet{r1TestInput(1,1),r1TestInput(1,2),r1TestInput(2,3),r1TestInput(2,4),r1TestInput(1,5)}
 	if r1ShortRun(group,1)!=2 || r1ShortRun(group,0)!=len(group) { t.Fatal("wrong connection boundary") }
-	tr.r1DispatchGRO(group)
+	tr.r1DispatchReady(group)
 	clear(group)
 	for r,want:=range map[*pathReceiver][]byte{a:{1,2,5},b:{3,4}} {
 		if len(r.notifyReceivedPacket)!=1 {t.Fatal("missing wakeup")}

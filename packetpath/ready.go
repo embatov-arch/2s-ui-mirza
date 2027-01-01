@@ -15,6 +15,8 @@ type r1Series struct {
 	count int
 }
 
+const r1MaxSegments = 64
+
 func (s *r1Series) record(size protocol.ByteCount) bool {
 	if size == 0 { return false } // errNothingToPack
 	if s.count == 0 { s.step = uint16(size) }
@@ -23,7 +25,7 @@ func (s *r1Series) record(size protocol.ByteCount) bool {
 		return false
 	}
 	s.count++
-	return size == protocol.ByteCount(s.step) && s.count < 64
+	return size == protocol.ByteCount(s.step) && s.count < r1MaxSegments
 }
 
 func (h *sendQueue) writeR1Ready(e queueEntry) error {
@@ -57,6 +59,26 @@ func (h *sendQueue) writeR1One(e queueEntry) error {
 // socket eligible for the next group. Other GSO failures disable it, even
 // for packets already queued before the capability flag changed.
 func (c *sconn) writeR1Segments(p []byte, ai *remoteAddrInfo, step int, ecn protocol.ECN) error {
+	// Reuse the sealed GSO buffer and the original path snapshot. A codec
+	// wrapper must keep its own per-packet encoding path.
+	if w, ok := c.Conn.(r1SocketBatchWriter); ok && c.wroteFirstPacket && w.R1CanWriteBatch() {
+		var parts [r1MaxSegments][]byte
+		count := 0
+		for i := 0; i < len(p) && count < len(parts); i += step {
+			end := min(i+step, len(p))
+			parts[count] = p[i:end:end]
+			count++
+		}
+		batch := parts[:count]
+		for len(batch) > 1 {
+			n, err := w.R1WriteBatch(batch, ai.addr, ai.oob, ecn)
+			if n < 0 || n > len(batch) { return errors.New("invalid UDP batch write count") }
+			p = p[min(n*step, len(p)):]
+			if n == 0 || err != nil { break }
+			batch = batch[n:]
+		}
+	}
+	// Scalar error handling applies only to the uncommitted suffix.
 	var sizeErr error
 	for len(p)>0 {
 		n:=min(len(p),step)

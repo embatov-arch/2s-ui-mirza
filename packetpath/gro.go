@@ -93,6 +93,10 @@ func (g *groInput) take(c *oobConn) Packet {
 }
 
 func (c *oobConn) ReadPacket()(Packet,error) {
+	if err := c.r1ReadErr; err != nil {
+		c.r1ReadErr = nil
+		return Packet{}, err
+	}
 	if g:=c.r1; g!=nil && g.step>0 { return g.take(c),nil }
 	for {
 		p,err:=c.r1ReadOne()
@@ -128,13 +132,35 @@ func (c *oobConn) r1Split(p Packet,msg ipv4.Message,step int)(Packet,error) {
 	return p,nil
 }
 
-// Pull only the tail of the current aggregate. Never read or wait for
-// another message, including when a group exceeds the caller's scratch.
-func (c *oobConn) R1DrainGRO(dst []Packet) int {
-	g:=c.r1
-	n:=0
-	for g!=nil && g.step!=0 && n<len(dst) {
-		dst[n]=g.take(c)
+// Consume one ReadBatch in wire order, finishing each GRO tail before
+// advancing to the next message. Never refill here, even after a drop.
+func (c *oobConn) R1DrainReady(dst []Packet) int {
+	if c.r1ReadErr != nil { return 0 }
+	if c.r1 == nil {
+		// Native recvmmsg still works on kernels without UDP_GRO.
+		// Leave custom batch readers on their original dispatch path.
+		if _, ok := c.batchConn.(*ipv4.PacketConn); !ok { return 0 }
+	}
+	n := 0
+	for n < len(dst) {
+		if g := c.r1; g != nil && g.step != 0 {
+			dst[n] = g.take(c)
+			n++
+			continue
+		}
+		pos := int(c.readPos)
+		// Keep zero-length datagrams and the platform EOF check in ReadPacket.
+		if pos >= len(c.messages) || c.messages[pos].N == 0 { break }
+		p, err := c.r1ReadBuffered()
+		if err == errSkipR1 { continue }
+		if err != nil {
+			// A control-message error follows the valid prefix. Report it
+			// exactly once through the listener's ordinary error handling.
+			c.buffers[pos].Release()
+			c.r1ReadErr = err
+			break
+		}
+		dst[n] = p
 		n++
 	}
 	return n
