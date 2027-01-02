@@ -50,6 +50,7 @@ def path_import(file):
 # NQ preserves the upstream module identity for sing-box and sing-quic.
 q = module('quic-go',['65dfae751cb1'])
 save(q/'nq.go',(src/'nq.go').read_text())
+save(q/'nq_socket.go',(src/'nq_socket.go').read_text())
 save(q/'nq_aggregate.go',(src/'nq_aggregate.go').read_text())
 sq = module('sing-quic',['8f876198ea59','2c66a5f5ee95'])
 udp = q/'internal/udp'
@@ -98,7 +99,17 @@ save(oob, a+'''if _, custom := pc.(batchConn); !custom {
     }
     return oobConn, nil'''+c)
 replace(oob,'func (c *oobConn) ReadPacket() (Packet, error) {',
-        'func (c *oobConn) r1ReadOne() (Packet, error) {')
+        'func (c *oobConn) r1ReadOne(nowait bool) (Packet, error) {')
+replace(oob,'n, err := c.batchConn.ReadBatch(c.messages, 0)','n, err := c.nqReadBatch(nowait)')
+save(oob,oob.read_text()+'''
+// x/net forwards MSG_DONTWAIT to recvmmsg and returns immediately on
+// EAGAIN. The ordinary blocking reader still waits through Go netpoll.
+func (c *oobConn) nqReadBatch(nowait bool) (int,error) {
+    if nowait {return c.batchConn.ReadBatch(c.messages,unix.MSG_DONTWAIT)}
+    n,err:=c.batchConn.ReadBatch(c.messages,0)
+    return n,err
+}
+''')
 # The dispatcher may consume buffered messages, but must never refill the socket.
 replace(oob,'msg := c.messages[c.readPos]', '''return c.r1ReadBuffered()
 }
@@ -259,14 +270,23 @@ save(codec,s[:a]+'''if d,ok:=c.r1Decode(p); ok {return d,nil}
 func (c *codecConn) r1Decode(p udp.Packet) (udp.Packet,bool) {
     '''+decode.rstrip()[:-1]+s[b:])
 
-replace(transport,'func (t *Transport) listen(conn udp.Conn) {','''func (t *Transport) listen(conn udp.Conn) {
+# Only Dial's private transport is single-peer by construction. A listener
+# can be single-use and still serve many clients. Keep those sockets shared.
+replace(transport,'type Transport struct {','''type Transport struct {
+    // NQDedicated enables connection-owned reads on a socket reserved for
+    // one peer. Set before first use. Never set on a shared server socket.
+    NQDedicated bool''')
+replace(transport,'t.listen(conn)','t.listen(conn,allowZeroLengthConnIDs || t.NQDedicated)')
+replace(transport,'func (t *Transport) listen(conn udp.Conn) {','''func (t *Transport) listen(conn udp.Conn,dedicated bool) {
+    turn:=t.nqNewSocketTurn(conn,dedicated)
     reader,_:=conn.(r1ReadyReader)
     groReader,_:=conn.(nqGROReader)
     var group [64]udp.Packet''')
 s=transport.read_text()
 a=s.index('t.handlePacket(receivedPacket{')
 b=s.index('\n\t\t})',a)+len('\n\t\t})')
-save(transport,s[:a]+'''if groReader!=nil && t.nqDispatchGRO(groReader,p) {continue}
+save(transport,s[:a]+'''if turn!=nil && turn.offer(p) {continue}
+    if groReader!=nil && t.nqDispatchGRO(groReader,p) {continue}
     if reader!=nil {
         if n:=reader.R1DrainReady(group[1:]); n>0 {
             group[0]=p
@@ -279,18 +299,20 @@ save(transport,s[:a]+'''if groReader!=nil && t.nqDispatchGRO(groReader,p) {conti
 
 incoming=q/'received_packet_queue.go'
 replace(incoming,'import (','import (\n "github.com/sagernet/quic-go/internal/udp"')
-replace(incoming,'type receivedPacketQueue struct {','type receivedPacketQueue struct {\n nqGRO udp.NQGRO')
+replace(incoming,'type receivedPacketQueue struct {','type receivedPacketQueue struct {\n nqGRO udp.NQGRO\n nqEnabled bool\n nqSocket *nqSocketTurn')
 replace(incoming,'q.main.Len() >= protocol.MaxConnUnprocessedPackets',
         'q.main.Len()+q.nqGRO.Len() >= protocol.MaxConnUnprocessedPackets')
 replace(incoming,'return q.main.Empty() && q.side.Empty()', 'return q.nqEmptyLocked()')
 replace(incoming,'''for !q.main.Empty() {
-		q.side.PushBack''','''for q.nqGRO.Len()>0 {
+		q.side.PushBack''','''q.nqSwitchLocked(prev)
+    for q.nqGRO.Len()>0 {
         q.side.PushBack(sidePacket{receivedPacket:r1Incoming(q.nqGRO.Pop()),source:prev})
     }
     for !q.main.Empty() {
 		q.side.PushBack''')
 replace(incoming,'''for !q.main.Empty() {
-		p := q.main.PopFront()''','''for q.nqGRO.Len()>0 {
+		p := q.main.PopFront()''','''q.nqStopLocked()
+    for q.nqGRO.Len()>0 {
         q.nqGRO.Pop().Buffer.Release()
     }
     for !q.main.Empty() {
@@ -314,6 +336,12 @@ func (c *Conn) r1DropIncoming(p receivedPacket) {
 }
 ''')
 
+replace(conn,'c.handshakeConfirmed = true','''c.handshakeConfirmed = true
+    if c.config.EnableDatagrams {c.receivedPackets.nqEnable()}''')
+replace(conn,'closeErr := c.closeErr.Load()','''c.receivedPackets.mx.Lock()
+    c.receivedPackets.nqStopLocked()
+    c.receivedPackets.mx.Unlock()
+    closeErr := c.closeErr.Load()''')
 # Keep the handshake and backpressured socket on their original wait path.
 # Only collapse notifications when both packet processing and the timer
 # checks below will still run before the next sleep.
@@ -333,7 +361,8 @@ replace(conn,'if !shouldProceedImmediately {','''if nqTurn {
             }
             if !shouldProceedImmediately {c.maybeResetTimer()}
         }
-        if !shouldProceedImmediately {''')
+        if !shouldProceedImmediately {
+            if c.handshakeConfirmed && c.config.EnableDatagrams {c.receivedPackets.nqPark()}''')
 
 # A single owner runs the packet loop. Preserve the existing ACK budget,
 # keep handshakes interruptible, and return a detached suffix on error.
@@ -763,6 +792,6 @@ if Path('protocol/zeptun/mobile.go').exists():
             ", process SS GSO/GRO groups: ",r1packet.CipherGSO.Load(),"/",r1packet.CipherGRO.Load())
     }''')
 if Path('protocol/zeptun/r1udp_test.go').exists():
-    for source,dest in [('codec_test.go',q),('cipher_test.go',pkg),('queue_test.go',q),('sent_test.go',ack),('nq_send_test.go',ack),('nq_pacing_test.go',cc),('packer_test.go',q),('ingress_test.go',q),('delivery_test.go',q),('borrow_test.go',q),('gro_test.go',udp),('txbatch_linux_test.go',udp),('direct_linux_test.go',udp)]:
+    for source,dest in [('codec_test.go',q),('cipher_test.go',pkg),('queue_test.go',q),('sent_test.go',ack),('nq_send_test.go',ack),('nq_pacing_test.go',cc),('packer_test.go',q),('ingress_test.go',q),('nq_socket_test.go',q),('delivery_test.go',q),('borrow_test.go',q),('gro_test.go',udp),('txbatch_linux_test.go',udp),('direct_linux_test.go',udp)]:
         save(dest/('r1_'+source),(src/source).read_text())
 sp.run(['gofmt','-w',*sorted(edits),'protocol/zeptun/r1udp.go','protocol/zeptun/batch.go'],check=True)

@@ -6,6 +6,7 @@ import subprocess
 
 out = Path('out')
 speed, loss, usage, delivered, cpu, suites = {}, {}, {}, {}, {}, set()
+socket_counts={}
 for line in (out/'results.txt').read_text().splitlines():
     f = line.split()
     if not f:
@@ -19,6 +20,8 @@ for line in (out/'results.txt').read_text().splitlines():
         delivered[label,f[1]]=int(f[3].split('=')[1])
     elif len(f)>3 and f[3].startswith('process_cpu_ns_per_datagram='):
         cpu[label,f[1],f[2]]=float(f[3].split('=')[1])
+    elif len(f)>4 and f[3]=='SOCKET':
+        socket_counts[f[1],f[2]]=dict((k,int(v)) for k,v in (item.split('=') for item in f[4:]))
     elif len(f)>4 and f[3]=='USAGE':
         usage[label,f[1],f[2]]=dict((k,int(v)) for k,v in (item.split('=') for item in f[4:]))
     elif len(f)>4 and f[3]=='CIPHER':
@@ -31,6 +34,12 @@ print('CPU comparisons use unique delivered payloads for both endpoints. TX raw 
 for d in ('UP','DN'):
     a,b=(speed[k,d] for k in engines)
     print(f'{d} delivered Gbps NQ={a:.3f} ngtcp2={b:.3f} gap={b-a:+.3f} loss NQ={loss["NQ",d]} ngtcp2={loss["ngtcp2",d]}')
+    for role in ('rx','tx'):
+        counts=socket_counts[d,role]
+        turns,packets=counts['turns'],counts['loop_packets']
+        print(f'{d} {role} connection-loop packets={packets} packets/turn={packets/max(1,turns):.1f} redirects={counts["redirects"]}')
+        if role=='rx' and packets==0:
+            raise RuntimeError(f'{d}: no packets processed in the dedicated socket loop')
     totals=Counter()
     for side in ('tx','rx'):
         costs={}

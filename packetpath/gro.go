@@ -99,7 +99,7 @@ func (c *oobConn) ReadPacket()(Packet,error) {
 	}
 	if g:=c.r1; g!=nil && g.step>0 { return g.take(c),nil }
 	for {
-		p,err:=c.r1ReadOne()
+		p,err:=c.r1ReadOne(false)
 		if err!=errSkipR1 { return p,err }
 	}
 }

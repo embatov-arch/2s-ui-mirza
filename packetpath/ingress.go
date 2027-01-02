@@ -104,7 +104,13 @@ type r1Input struct {
 }
 
 func (q *receivedPacketQueue) r1Take(dst []r1Input) int {
+    if len(dst)==0 {return 0}
 	q.mx.Lock()
+    if d:=q.nqSocket;d!=nil && q.nqEmptyLocked() {
+        active:=q.active
+        q.mx.Unlock()
+        return d.take(q,active,dst)
+    }
 	n:=0
 	// Preserve side-path priority, then the direct prefix, then any
 	// packets that arrived after it. Only this loop switches paths.

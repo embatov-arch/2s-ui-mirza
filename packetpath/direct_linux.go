@@ -4,6 +4,9 @@ package udp
 
 import (
 	"net"
+    "errors"
+    "golang.org/x/net/ipv4"
+    "golang.org/x/sys/unix"
 
 	"github.com/sagernet/quic-go/internal/protocol"
 )
@@ -17,4 +20,24 @@ func (c *oobConn) R1TryWritePacket(b []byte,addr net.Addr,oob []byte,step uint16
 		len(b)<=int(step) { return false }
 	n,_:=c.r1WritePacket(b,addr,oob,step,ecn,true)
 	return n>0
+}
+
+func (c *oobConn) NQCanPoll() bool {
+    _,native:=c.batchConn.(*ipv4.PacketConn)
+    return native && c.r1!=nil && !c.r1.expand
+}
+
+func (c *oobConn) NQReadReady() (Packet,bool) {
+    if !c.NQCanPoll() || c.r1ReadErr!=nil {return Packet{},false}
+    if c.r1.step>0 {return c.r1.take(c),true}
+    p,err:=c.r1ReadOne(true)
+    if err!=nil {
+        // The listener must see permanent socket and ancillary-data
+        // errors in order. Never turn EAGAIN into a transport error.
+        if err!=errSkipR1 && !errors.Is(err,unix.EAGAIN) && !errors.Is(err,unix.EINTR) {
+            c.r1ReadErr=err
+        }
+        return Packet{},false
+    }
+    return p,p.Buffer!=nil
 }

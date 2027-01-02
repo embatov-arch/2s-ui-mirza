@@ -28,7 +28,7 @@ names = dict(Pack='pack_single', Aggregate='pack_aggregate', Sent='sent_record',
              Ack='ack_process', Track='ack_track', Dispatch='datagram_dispatch',
              Large='handle_large', Small='handle_small', Unpack='unpack_inclusive',
              Submit='enqueue', Wait='queue_full_wait', Write='udp_write',
-             Read='readbatch_wait', Push='rx_push', Take='rx_dequeue', Verify='verify_delivery',
+             Read='readbatch_wait', Push='rx_push', Take='rx_take_including_poll', Verify='verify_delivery', Poll='recvmmsg_ready',
              SealVector='seal_vector', OpenVector='open_vector', PrepareRX='prepare_rx_inclusive')
 # Reuse the same sampling and atomic counters, without cgo-specific fields.
 code = template[:template.index('var Native=')].replace('"os"', '')
@@ -86,6 +86,16 @@ edit(queue,'waited = true','waited = true\n labstage.End(labstage.Wait,waitTick,
 sock = q/'internal/udp/conn_oob.go'
 stage_import(sock)
 around(sock,'n, err := c.batchConn.ReadBatch(c.messages, 0)','Read','n',15)
+edit(sock,'type oobConn struct {','''var LabPoll,LabPollHits atomic.Uint64
+type oobConn struct {''')
+with (q/'r1_codec.go').open('a') as f:
+    f.write('\nfunc LabPollCounts()(uint64,uint64){return udp.LabPoll.Load(),udp.LabPollHits.Load()}\n')
+edit(sock,'return c.batchConn.ReadBatch(c.messages, unix.MSG_DONTWAIT)','''tick:=labstage.Start(15)
+    n,err:=c.batchConn.ReadBatch(c.messages,unix.MSG_DONTWAIT)
+    LabPoll.Add(1)
+    if n>0 {LabPollHits.Add(1)}
+    labstage.End(labstage.Poll,tick,n)
+    return n,err''')
 edit(sock,'var sendErr error\n\t\tif direct {','''var sendErr error
     tickWrite:=labstage.Start(15)
     if !tickWrite.IsZero() {
@@ -96,9 +106,18 @@ edit(sock,'var sendErr error\n\t\tif direct {','''var sendErr error
     if direct {''')
 
 main = out/'meter-main.go'
+# One client and one server per namespace pair in this lab. Normal
+# multi-peer listeners retain the transport dispatcher.
+edit(main,'l,e := q.Listen(pc,t,config)','''tr:=&q.Transport{Conn:pc,NQDedicated:true}
+        l,e := tr.Listen(t,config)''')
 edit(main, 'g0,r0,o0,i0 := q.LabCounts()', '''g0,r0,o0,i0 := q.LabCounts()
+    poll0,hit0:=q.LabPollCounts()
+    turn0,loop0,miss0,redirect0:=q.NQSocketCounts()
     direct0,single0:=q.NQGROPackets(),q.NQDirectSingles()''')
 edit(main, 'gs,gr,out,in:=q.LabCounts()', r'''gs,gr,out,in:=q.LabCounts()
+    polls,hits:=q.LabPollCounts()
+    turns,packets,misses,redirects:=q.NQSocketCounts()
+    fmt.Printf("SOCKET turns=%d loop_packets=%d empty_or_error=%d redirects=%d polls=%d hits=%d\n",turns-turn0,packets-loop0,misses-miss0,redirects-redirect0,polls-poll0,hits-hit0)
     direct,singles:=q.NQGROPackets()-direct0,q.NQDirectSingles()-single0
     if !tx {
         fmt.Printf("NQPATH gro_packets=%d direct_singles=%d received_unique=%d\n",direct,singles,count/size)
@@ -142,6 +161,6 @@ edit(peer,'uint64_t id,tail;', 'unsigned long long verify_start=nq_tick(); uint6
 edit(peer,'deliveries++;', 'deliveries++; nq_tock(12,verify_start,1);')
 edit(peer,'double cpu=cpu_time(); lab_enabled=1;', 'nq_begin(); double cpu=cpu_time(); lab_enabled=1;')
 edit(peer,'cpu=cpu_time()-cpu; lab_finish(p->ssl);','cpu=cpu_time()-cpu; nq_end(argv[4],argv[2]); lab_finish(p->ssl);')
-edit(out/'run.py','if line.startswith(("CIPHER ","METER ")):','''if line.startswith(("STAGE ","USAGE ","NQPATH ")):
+edit(out/'run.py','if line.startswith(("CIPHER ","METER ")):','''if line.startswith(("STAGE ","USAGE ","NQPATH ","SOCKET ")):
                         print(prefix,line,flush=True)
                     if line.startswith(("CIPHER ","METER ")):''')

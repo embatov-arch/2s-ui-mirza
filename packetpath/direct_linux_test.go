@@ -83,3 +83,33 @@ func TestR1NQNativeDirectGSO(t *testing.T) {
 		}
 	})
 }
+
+func TestR1NQReadReadyNoWait(t *testing.T) {
+    for _,network:=range []string{"udp4","udp6"} {
+        t.Run(network,func(t *testing.T) {
+            ip:=net.IPv4(127,0,0,1)
+            if network=="udp6" {ip=net.IPv6loopback}
+            pc,err:=net.ListenUDP(network,&net.UDPAddr{IP:ip})
+            if err!=nil {t.Fatal(err)}
+            defer pc.Close()
+            raw,err:=Wrap(pc,false,1500)
+            if err!=nil {t.Fatal(err)}
+            c,ok:=raw.(*oobConn)
+            if !ok || !c.NQCanPoll() {t.Skip("no native GRO")}
+            if err=pc.SetReadDeadline(time.Now().Add(2*time.Second));err!=nil {t.Fatal(err)}
+            if _,ready:=c.NQReadReady();ready || c.r1ReadErr!=nil {t.Fatal("empty read blocked or failed",c.r1ReadErr)}
+            peer,err:=net.DialUDP(network,nil,pc.LocalAddr().(*net.UDPAddr))
+            if err!=nil {t.Fatal(err)}
+            defer peer.Close()
+            if _,err=peer.Write([]byte("ready"));err!=nil {t.Fatal(err)}
+            p,ready:=c.NQReadReady()
+            if !ready || string(p.Data)!="ready" {t.Fatal("missed ready UDP message")}
+            p.Buffer.Release()
+            if _,ready=c.NQReadReady();ready || c.r1ReadErr!=nil {t.Fatal("duplicate message or deferred error")}
+            if _,err=peer.Write([]byte("ordinary"));err!=nil {t.Fatal(err)}
+            p,err=c.ReadPacket()
+            if err!=nil || string(p.Data)!="ordinary" {t.Fatal("ordinary reader could not resume",err)}
+            p.Buffer.Release()
+        })
+    }
+}
