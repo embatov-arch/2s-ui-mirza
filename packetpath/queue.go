@@ -86,11 +86,14 @@ func (c *Conn) R1QueueDatagrams(ctx context.Context, batch R1DatagramBatch) (int
 	return c.datagramQueue.addR1(ctx,batch,c.R1DatagramLimit)
 }
 
-// A full owned batch can move to the sole packer in one operation.
-// Only that batch and one bounded send queue can be outstanding. Smaller
-// writes and partial batches use the ring without waiting for more data.
+// As in the native engine, detach the pending DATAGRAM list in one turn.
+// Never wait to form a list. Only complete owned vectors can link directly,
+// so a scalar or partial write cannot overtake the list or alias a slot.
+// Bound both the published and detached lists to four vectors each.
+const nqReadyBatches = 4
+
 type r1SendWindow struct {
-    ready *r1PayloadBlock // published under sendMx, occupies the entire ring budget
+    ready, tail *r1PayloadBlock // published under sendMx
     active *r1PayloadBlock // detached, owned only by the connection loop
 	slots [maxDatagramSendQueueLen]*wire.DatagramFrame
 	last [maxDatagramSendQueueLen]*r1PayloadBlock
@@ -101,7 +104,8 @@ type r1SendWindow struct {
 }
 
 func (h *datagramQueue) r1Space() int {
-	return maxDatagramSendQueueLen-int(h.r1TX.written-h.r1TX.released)
+	if h.r1TX.ready!=nil {return 0}
+    return maxDatagramSendQueueLen-int(h.r1TX.written-h.r1TX.released)
 }
 
 func (h *datagramQueue) r1Store(f *wire.DatagramFrame) {
@@ -125,10 +129,12 @@ func (h *datagramQueue) Peek() *wire.DatagramFrame {
 		h.sendMx.Lock()
 		q.end=q.written
         if q.ready!=nil {
-            // No ring slots belong to this range. Return all credits before
-            // serialization so producers can fill the next batch in parallel.
-            q.active,q.ready=q.ready,nil
-            q.released=q.end
+            // Return the whole list's credits but expose only one vector
+            // at a time to the packer and its control-frame checks.
+            q.active=q.ready
+            q.ready,q.tail=nil,nil
+            q.released=q.written
+            q.end=q.next+uint64(len(q.active.frames))
             h.r1SignalWriter()
         }
         h.sendMx.Unlock()
@@ -146,8 +152,11 @@ func (h *datagramQueue) Pop() {
 	if q.active!=nil {
         q.next++
         if q.next==q.end {
-            q.active.next=q.retired
-            q.retired,q.active=q.active,nil
+            done:=q.active
+            q.active=done.next
+            done.next=q.retired
+            q.retired=done
+            if q.active!=nil {q.end+=uint64(len(q.active.frames))}
         }
         return
     }
@@ -215,7 +224,12 @@ func (h *datagramQueue) addR1(ctx context.Context, batch R1DatagramBatch, curren
 			return 0,h.closeErr
 		default:
 		}
-		n:=min(len(frames),h.r1Space())
+		q:=&h.r1TX
+        full:=batch.block!=nil && len(batch.frames)==maxDatagramSendQueueLen && len(frames)==len(batch.frames)
+        n:=min(len(frames),h.r1Space())
+        if full && q.ready!=nil && q.written-q.released<nqReadyBatches*maxDatagramSendQueueLen {
+            n=len(frames)
+        }
 		if n>0 {
 			// A full queue may delay admission. A new path can have a smaller MTU.
 			// Repack only before the first enqueue. Once a prefix has escaped,
@@ -239,29 +253,33 @@ func (h *datagramQueue) addR1(ctx context.Context, batch R1DatagramBatch, curren
 					}
 				}
 			}
-			if batch.block!=nil && n==maxDatagramSendQueueLen && len(batch.frames)==n {
-                // Capacity and the original frame count guarantee an empty
-                // ring and an unsplit batch. The last-slot path handles all
-                // other submissions, including cancellation after a prefix.
+			notify:=true
+            if full && n==len(frames) {
                 batch.block.frames=batch.frames
-                h.r1TX.ready=batch.block
-                h.r1TX.written+=uint64(n)
+                if q.tail==nil {
+                    q.ready=batch.block
+                } else {
+                    q.tail.next=batch.block
+                    notify=false // the head already schedules the whole list
+                }
+                q.tail=batch.block
+                q.written+=uint64(n)
             } else {
-            for i:=0;i<n;i++ {h.r1Store(&frames[i])}
-			if batch.block!=nil && n==len(frames) {
-				// Only the final committed slot transfers ownership. On a
-				// cancelled prefix the GC owns the storage; never pool it.
-				batch.block.frames=batch.frames
-				h.r1TX.last[(h.r1TX.written-1)%maxDatagramSendQueueLen]=batch.block
-			}
-			}
+                for i:=0;i<n;i++ {h.r1Store(&frames[i])}
+                if batch.block!=nil && n==len(frames) {
+                    // Only the final committed slot transfers ownership. On a
+                    // cancelled prefix the GC owns the storage; never pool it.
+                    batch.block.frames=batch.frames
+                    q.last[(q.written-1)%maxDatagramSendQueueLen]=batch.block
+                }
+            }
             frames=frames[n:]
 			// A coalesced Pop notification can wake just one of several
 			// sessions. Pass on spare capacity after a short submission.
 			if waited && h.r1Space()>0 {h.r1SignalWriter()}
 			waited=false
 			h.sendMx.Unlock()
-			h.hasData()
+			if notify {h.hasData()}
 			continue
 		}
 		// Commit signals under sendMx. Clear stale signals only while full.

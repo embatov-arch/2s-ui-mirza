@@ -40,6 +40,11 @@ for d in ('UP','DN'):
         print(f'{d} {role} connection-loop packets={packets} packets/turn={packets/max(1,turns):.1f} redirects={counts["redirects"]}')
         if role=='rx' and packets==0:
             raise RuntimeError(f'{d}: no packets processed in the dedicated socket loop')
+    tx=socket_counts[d,'tx']
+    batches,lists=tx['batches'],tx['lists']
+    if not 0<lists<=batches<=4*lists:
+        raise RuntimeError(f'{d}: invalid TX handoffs {lists=} {batches=}')
+    print(f'{d} TX batches/handoff={batches/lists:.2f} queue_waits={tx["waits"]} waits/100_batches={100*tx["waits"]/batches:.2f} inline_gso={tx["inline_gso"]} socket_turns={tx["turns"]}')
     totals=Counter()
     for side in ('tx','rx'):
         costs={}

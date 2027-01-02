@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+    "time"
 	"net"
 	"syscall"
 
@@ -379,4 +380,55 @@ func TestR1NQDirectSingle(t *testing.T) {
 	if len(w.writes)!=3 || w.writes[1]!="blocked" || w.writes[2]!="later" || h.r1Pending.Load()!=0 {
 		t.Fatal("lost, reordered or duplicate write",w.writes)
 	}
+}
+
+func TestR1NQReadyList(t *testing.T) {
+    wakes:=0
+    q:=newDatagramQueue(func(){wakes++},nil,nil)
+    const n=maxDatagramSendQueueLen
+    makeBatch:=func(id int)R1DatagramBatch{
+        b:=NewR1DatagramBatch(n)
+        buf:=b.R1Storage(n*64)
+        for i:=range n {
+            d:=buf[i*64:(i+1)*64:(i+1)*64]
+            d[0],d[1]=byte(id),byte(i)
+            b.Append(d)
+        }
+        return b
+    }
+    push:=func(b R1DatagramBatch) {
+        t.Helper()
+        if _,err:=q.addR1(context.Background(),b,nil);err!=nil {t.Fatal(err)}
+    }
+    for i:=range nqReadyBatches {push(makeBatch(i))}
+    if wakes!=1 || q.r1Space()!=0 {t.Fatal("redundant wake or scalar bypass",wakes)}
+    if q.r1TX.written-q.r1TX.released!=nqReadyBatches*n {t.Fatal("wrong credits")}
+    ctx,cancel:=context.WithTimeout(context.Background(),20*time.Millisecond)
+    defer cancel()
+    if _,err:=q.addR1(ctx,makeBatch(77),nil);!errors.Is(err,context.DeadlineExceeded) {
+        t.Fatal("accepted a fifth vector before handoff",err)
+    }
+    q.r1TX.packing=true
+    if q.Peek()==nil || q.r1Space()!=n || q.r1TX.tail!=nil {t.Fatal("did not detach full list")}
+    // Fill the next list while the first one is still being serialized.
+    for i:=range nqReadyBatches {push(makeBatch(nqReadyBatches+i))}
+    if wakes!=2 {t.Fatal("expected one wake per list",wakes)}
+    for id:=range 2*nqReadyBatches {
+        for i:=range n {
+            f:=q.Peek()
+            if f==nil || len(f.Data)!=64 || f.Data[0]!=byte(id) || f.Data[1]!=byte(i) {
+                t.Fatal("bad vector order",id,i)
+            }
+            if id==nqReadyBatches && i==0 {push(r1TestBatch([][]byte{{99}}))}
+            q.Pop()
+            if i==n/2 || i==n-1 {
+                q.r1EndSend()
+                q.r1TX.packing=true
+            }
+        }
+    }
+    if f:=q.Peek();f==nil || len(f.Data)!=1 || f.Data[0]!=99 {t.Fatal("lost scalar suffix")}
+    q.Pop()
+    q.r1EndSend()
+    if q.Peek()!=nil || q.r1Space()!=n || q.r1TX.active!=nil {t.Fatal("leaked vector credits")}
 }

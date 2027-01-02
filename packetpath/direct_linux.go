@@ -24,11 +24,11 @@ func (c *oobConn) R1TryWritePacket(b []byte,addr net.Addr,oob []byte,step uint16
 
 func (c *oobConn) NQCanPoll() bool {
     _,native:=c.batchConn.(*ipv4.PacketConn)
-    return native && c.r1!=nil && !c.r1.expand
+    return native && c.r1!=nil && !c.r1.expand && c.r1ReadErr==nil
 }
 
 func (c *oobConn) NQReadReady() (Packet,bool) {
-    if !c.NQCanPoll() || c.r1ReadErr!=nil {return Packet{},false}
+    if !c.NQCanPoll() {return Packet{},false}
     if c.r1.step>0 {return c.r1.take(c),true}
     p,err:=c.r1ReadOne(true)
     if err!=nil {

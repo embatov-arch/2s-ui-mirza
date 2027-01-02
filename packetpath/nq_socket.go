@@ -141,7 +141,11 @@ func (d *nqSocketTurn) take(q *receivedPacketQueue,active *pathReceiver,dst []r1
         p,ok:=d.reader.NQReadReady()
         if !ok {
             nqLoopMisses.Add(1)
-            q.nqPark()
+            // EAGAIN ends this RX pass, not the socket turn. If TX
+            // can still progress, the next pass reads ACKs directly.
+            // Conn.run hands back the socket before its blocking select.
+            // A deferred read error must reach the listener immediately.
+            if !d.reader.NQCanPoll() {q.nqPark()}
             return 0
         }
         d.group[0]=p

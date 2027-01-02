@@ -75,6 +75,15 @@ stage_import(ingress)
 around(ingress,'h.r1QueueGroup(group[:n])','Push','n',15)
 queue = q/'r1_queue.go'
 stage_import(queue)
+# Count ownership handoffs only in the instrumented build.
+edit(queue,'type r1SendWindow struct {','''var labLists,labBatches,labWaits atomic.Uint64
+func LabTXCounts()(uint64,uint64,uint64) {
+    return labLists.Load(),labBatches.Load(),labWaits.Load()
+}
+type r1SendWindow struct {''')
+edit(queue,'q.active = q.ready','''labLists.Add(1)
+    labBatches.Add((q.written-q.released)/maxDatagramSendQueueLen)
+    q.active = q.ready''')
 ret = 'return c.datagramQueue.addR1(ctx, batch, c.R1DatagramLimit)'
 edit(queue,ret,'''tick:=labstage.Start(15)
     smaller,err:=c.datagramQueue.addR1(ctx,batch,c.R1DatagramLimit)
@@ -82,7 +91,7 @@ edit(queue,ret,'''tick:=labstage.Start(15)
     return smaller,err''')
 wait = '// Commit signals under sendMx.'
 edit(queue,wait,'waitTick:=labstage.Start(15)\n'+wait)
-edit(queue,'waited = true','waited = true\n labstage.End(labstage.Wait,waitTick,1)')
+edit(queue,'waited = true','waited = true\n labWaits.Add(1)\n labstage.End(labstage.Wait,waitTick,1)')
 sock = q/'internal/udp/conn_oob.go'
 stage_import(sock)
 around(sock,'n, err := c.batchConn.ReadBatch(c.messages, 0)','Read','n',15)
@@ -111,13 +120,16 @@ main = out/'meter-main.go'
 edit(main,'l,e := q.Listen(pc,t,config)','''tr:=&q.Transport{Conn:pc,NQDedicated:true}
         l,e := tr.Listen(t,config)''')
 edit(main, 'g0,r0,o0,i0 := q.LabCounts()', '''g0,r0,o0,i0 := q.LabCounts()
+    lists0,batches0,waits0:=q.LabTXCounts()
+    writes0:=q.LabDirectCounts()
     poll0,hit0:=q.LabPollCounts()
     turn0,loop0,miss0,redirect0:=q.NQSocketCounts()
     direct0,single0:=q.NQGROPackets(),q.NQDirectSingles()''')
 edit(main, 'gs,gr,out,in:=q.LabCounts()', r'''gs,gr,out,in:=q.LabCounts()
+    lists,batches,waits:=q.LabTXCounts()
     polls,hits:=q.LabPollCounts()
     turns,packets,misses,redirects:=q.NQSocketCounts()
-    fmt.Printf("SOCKET turns=%d loop_packets=%d empty_or_error=%d redirects=%d polls=%d hits=%d\n",turns-turn0,packets-loop0,misses-miss0,redirects-redirect0,polls-poll0,hits-hit0)
+    fmt.Printf("SOCKET turns=%d loop_packets=%d empty_or_error=%d redirects=%d polls=%d hits=%d lists=%d batches=%d waits=%d inline_gso=%d\n",turns-turn0,packets-loop0,misses-miss0,redirects-redirect0,polls-poll0,hits-hit0,lists-lists0,batches-batches0,waits-waits0,q.LabDirectCounts()-writes0)
     direct,singles:=q.NQGROPackets()-direct0,q.NQDirectSingles()-single0
     if !tx {
         fmt.Printf("NQPATH gro_packets=%d direct_singles=%d received_unique=%d\n",direct,singles,count/size)

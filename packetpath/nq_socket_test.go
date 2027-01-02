@@ -12,9 +12,10 @@ type nqTestSocket struct {
     ready []udp.Packet
     chunk int
     polls int
+    failed bool
 }
 
-func (s *nqTestSocket) NQCanPoll() bool {return true}
+func (s *nqTestSocket) NQCanPoll() bool {return !s.failed}
 func (s *nqTestSocket) NQReadReady() (udp.Packet,bool) {
     s.polls++
     if len(s.ready)==0 {return udp.Packet{},false}
@@ -82,8 +83,26 @@ func TestR1NQSocketReceiveTurn(t *testing.T) {
         r1DiscardInputs(items[:])
     }
     if q.r1Take(items[:])!=0 || s.polls!=2 {t.Fatal("unexpected receive polling",s.polls)}
+    if q.nqSocket!=d {t.Fatal("empty read woke the listener during TX")}
+    s.ready=[]udp.Packet{r1TestInput(1,99)}
+    if q.r1Take(items[:])!=1 || items[0].packet.data[2]!=99 {t.Fatal("missed ACK on next pass")}
+    r1DiscardInputs(items[:1])
+    q.nqPark()
     finish()
     if q.nqSocket!=nil || !q.Empty() {t.Fatal("reader not released")}
+}
+
+func TestR1NQSocketReadFailure(t *testing.T) {
+    d,r,s:=nqSocketFixture(t)
+    finish:=nqTestOffer(t,d,r)
+    q:=&r.receivedPackets
+    var items [maxPacketsToProcess]r1Input
+    if q.r1Take(items[:])!=1 {t.Fatal("missing initial packet")}
+    r1DiscardInputs(items[:1])
+    s.failed=true
+    if q.r1Take(items[:])!=0 {t.Fatal("read after failure")}
+    finish()
+    if q.nqSocket!=nil {t.Fatal("listener did not get deferred error")}
 }
 
 func TestR1NQSocketMixedPeers(t *testing.T) {
