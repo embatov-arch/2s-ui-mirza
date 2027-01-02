@@ -29,7 +29,7 @@ names = dict(Pack='pack_single', Aggregate='pack_aggregate', Sent='sent_record',
              Large='handle_large', Small='handle_small', Unpack='unpack_inclusive',
              Submit='enqueue', Wait='queue_full_wait', Write='udp_write',
              Read='readbatch_wait', Push='rx_push', Take='rx_take_including_poll', Verify='verify_delivery', Poll='recvmmsg_ready',
-             SealVector='seal_vector', OpenVector='open_vector', PrepareRX='prepare_rx_inclusive')
+             SealVector='seal_vector', OpenVector='open_vector', PrepareRX='prepare_rx_inclusive', Produce='produce_batch')
 # Reuse the same sampling and atomic counters, without cgo-specific fields.
 code = template[:template.index('var Native=')].replace('"os"', '')
 code += 'var Enabled atomic.Bool\nconst (\n'+ '\n'.join(names).replace('Pack','Pack=iota') + '\nStageCount\n)\n'
@@ -78,6 +78,8 @@ stage_import(queue)
 # Count ownership handoffs only in the instrumented build.
 edit(queue,'type r1SendWindow struct {','''var labLists,labBatches,labWaits atomic.Uint64
 var labSeparate,labHeld,labRearmed atomic.Uint64
+var labPull,labYield atomic.Uint64
+func LabProducerCounts()(uint64,uint64){return labPull.Load(),labYield.Load()}
 func LabTXCounts()(uint64,uint64,uint64) {
     return labLists.Load(),labBatches.Load(),labWaits.Load()
 }
@@ -87,6 +89,11 @@ func LabSourceCounts()(uint64,uint64,uint64) {
 type r1SendWindow struct {
     labSources uint64
 ''')
+producer=q/'nq_producer.go'
+stage_import(producer)
+around(producer,'b, err := p.batch()', 'Produce','b.Len()',15)
+edit(producer,'q.resume = true','if !q.resume {labYield.Add(1)}\nq.resume = true')
+edit(producer,'if b.block != nil {','labPull.Add(uint64(b.Len()))\nif b.block != nil {')
 edit(q/'nq_aggregate.go','return b.data[off:end:end]','''q.labSources++
     return b.data[off:end:end]''')
 edit(queue,'q.packing = false','''q.packing = false
@@ -130,18 +137,30 @@ edit(sock,'var sendErr error\n\t\tif direct {','''var sendErr error
 main = out/'meter-main.go'
 # Supply a complete initialized payload like the native probe. Both engines
 # take one owned copy of each submitted datagram.
-edit(main,'for time.Now().Before(end) {','''var payload [size]byte
-        for time.Now().Before(end) {''')
-edit(main,'b:=q.NewR1DatagramBatch(batch)','b:=q.NewR1PackedBatch(batch,size*batch)')
-edit(main,'data:=b.R1Storage(size*batch)','data:=payload[:]')
-edit(main,'for len(data)>0 {','for range batch {')
-edit(main,'b.Append(data[:size:size])','b.AppendParts(nil,data)')
-edit(main,'data=data[size:]','')
+driver=main.read_text()
+a=driver.index('for time.Now().Before(end) {')
+b=driver.index('\n\t} else {',a)
+edit(main,driver[a:b],'''var payload [size]byte
+        check(c.R1ProduceDatagrams(ctx,func(limit int)(q.R1DatagramBatch,error){
+            if !time.Now().Before(end) {return q.R1DatagramBatch{},nil}
+            if size>limit {return q.R1DatagramBatch{},fmt.Errorf("path too small: %d",limit)}
+            b:=q.NewR1PackedBatch(batch,size*batch)
+            id:=uint64(count/size)
+            for range batch {
+                binary.LittleEndian.PutUint64(payload[:],id)
+                binary.LittleEndian.PutUint64(payload[size-8:],^id)
+                b.AppendParts(nil,payload[:])
+                id++
+            }
+            count+=size*batch
+            return b,nil
+        }))''')
 # One client and one server per namespace pair in this lab. Normal
 # multi-peer listeners retain the transport dispatcher.
 edit(main,'l,e := q.Listen(pc,t,config)','''tr:=&q.Transport{Conn:pc,NQDedicated:true}
         l,e := tr.Listen(t,config)''')
 edit(main, 'g0,r0,o0,i0 := q.LabCounts()', '''g0,r0,o0,i0 := q.LabCounts()
+    pull0,yield0:=q.LabProducerCounts()
     src0,held0,rearmed0:=q.LabSourceCounts()
     lists0,batches0,waits0:=q.LabTXCounts()
     writes0:=q.LabDirectCounts()
@@ -150,12 +169,13 @@ edit(main, 'g0,r0,o0,i0 := q.LabCounts()', '''g0,r0,o0,i0 := q.LabCounts()
     cid0,backlog0,extra0:=q.NQReceiveCounts()
     direct0,single0:=q.NQGROPackets(),q.NQDirectSingles()''')
 edit(main, 'gs,gr,out,in:=q.LabCounts()', r'''gs,gr,out,in:=q.LabCounts()
+    pulled,yields:=q.LabProducerCounts()
     sources,held,rearmed:=q.LabSourceCounts()
     lists,batches,waits:=q.LabTXCounts()
     polls,hits:=q.LabPollCounts()
     turns,packets,misses,redirects:=q.NQSocketCounts()
     cidBatches,behind,extraRX:=q.NQReceiveCounts()
-    fmt.Printf("SOCKET turns=%d loop_packets=%d empty_or_error=%d redirects=%d polls=%d hits=%d lists=%d batches=%d waits=%d inline_gso=%d cid_batches=%d backlog_handoffs=%d extra_rx=%d ingress_drops=%d separate_src=%d held_wakes=%d rearmed=%d\n",turns-turn0,packets-loop0,misses-miss0,redirects-redirect0,polls-poll0,hits-hit0,lists-lists0,batches-batches0,waits-waits0,q.LabDirectCounts()-writes0,cidBatches-cid0,behind-backlog0,extraRX-extra0,q.R1IngressDrops()-iDrops,sources-src0,held-held0,rearmed-rearmed0)
+    fmt.Printf("SOCKET turns=%d loop_packets=%d empty_or_error=%d redirects=%d polls=%d hits=%d lists=%d batches=%d waits=%d inline_gso=%d cid_batches=%d backlog_handoffs=%d extra_rx=%d ingress_drops=%d separate_src=%d held_wakes=%d rearmed=%d loop_tx=%d tx_yields=%d\n",turns-turn0,packets-loop0,misses-miss0,redirects-redirect0,polls-poll0,hits-hit0,lists-lists0,batches-batches0,waits-waits0,q.LabDirectCounts()-writes0,cidBatches-cid0,behind-backlog0,extraRX-extra0,q.R1IngressDrops()-iDrops,sources-src0,held-held0,rearmed-rearmed0,pulled-pull0,yields-yield0)
     direct,singles:=q.NQGROPackets()-direct0,q.NQDirectSingles()-single0
     if !tx {
         fmt.Printf("NQPATH gro_packets=%d direct_singles=%d received_unique=%d\n",direct,singles,count/size)

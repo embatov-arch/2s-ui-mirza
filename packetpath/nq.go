@@ -8,7 +8,14 @@ const NQEngineName = "NQ"
 // Enter only after the handshake, path selection and MTU probe checks.
 // A send turn can end at any point, including a full socket queue or error.
 func (c *Conn) nqSend(now monotime.Time) error {
-	if c.config.EnableDatagrams && c.sentPacketHandler.NQBeginBurst(now) {
+    // Only the ordinary post-handshake SendAny turn may request data.
+    // Yield to socket reads, ACK processing and timers after four batches.
+    if c.config.EnableDatagrams && c.handshakeConfirmed {
+        q:=&c.datagramQueue.r1TX
+        q.pullEnabled=true
+        q.pullLeft=nqReadyBatches
+    }
+    if c.config.EnableDatagrams && c.sentPacketHandler.NQBeginBurst(now) {
 		defer c.sentPacketHandler.NQEndBurst()
 	}
 	if caps:=c.conn.capabilities(); caps.GSO {

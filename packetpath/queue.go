@@ -136,6 +136,12 @@ func (c *Conn) R1QueueDatagrams(ctx context.Context, batch R1DatagramBatch) (int
 const nqReadyBatches = 4
 
 type r1SendWindow struct {
+    source atomic.Pointer[nqProducer]
+    filling bool // protected by sendMx
+    pullEnabled bool
+    pullLeft int // connection loop only
+    resume bool
+    finished *nqProducer
     ready, tail *r1PayloadBlock // published under sendMx
     active *r1PayloadBlock // detached, owned only by the connection loop
     pulling bool // set by the packer under sendMx, read by producers under sendMx
@@ -149,7 +155,7 @@ type r1SendWindow struct {
 }
 
 func (h *datagramQueue) r1Space() int {
-	if h.r1TX.ready!=nil {return 0}
+	if h.r1TX.filling || h.r1TX.ready!=nil {return 0}
     return maxDatagramSendQueueLen-int(h.r1TX.written-h.r1TX.released)
 }
 
@@ -173,7 +179,12 @@ func (h *datagramQueue) Peek() *wire.DatagramFrame {
 	q:=&h.r1TX
 	if q.next==q.end {
 		h.sendMx.Lock()
-		q.end=q.written
+        if q.packing && q.finished==nil && q.written==q.released && q.next==q.written {
+            if source:=q.source.Load();source!=nil && q.pullEnabled {
+                h.nqPullLocked(source)
+            }
+        }
+        q.end=q.written
         if q.ready!=nil {
             // Return the whole list's credits but expose only one vector
             // at a time to the packer and its control-frame checks.
@@ -256,8 +267,17 @@ func (h *datagramQueue) r1EndSend() {
 			block.frames=nil
 		}
 		block.next=nil
-		block.pool.Put(block)
-	}
+        block.pool.Put(block)
+    }
+    q.pullEnabled=false
+    if q.resume {
+        q.resume=false
+        if q.source.Load()!=nil {h.hasData()}
+    }
+    if p:=q.finished;p!=nil {
+        q.finished=nil
+        p.done<-p.result
+    }
 }
 
 func (h *datagramQueue) addR1(ctx context.Context, batch R1DatagramBatch, currentLimit func()int) (int,error) {

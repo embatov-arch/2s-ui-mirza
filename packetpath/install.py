@@ -50,6 +50,7 @@ def path_import(file):
 # NQ preserves the upstream module identity for sing-box and sing-quic.
 q = module('quic-go',['65dfae751cb1'])
 save(q/'nq.go',(src/'nq.go').read_text())
+save(q/'nq_producer.go',(src/'nq_producer.go').read_text())
 save(q/'nq_socket.go',(src/'nq_socket.go').read_text())
 save(q/'nq_aggregate.go',(src/'nq_aggregate.go').read_text())
 sq = module('sing-quic',['8f876198ea59','2c66a5f5ee95'])
@@ -405,6 +406,10 @@ replace(conn,'if err := c.triggerSending(now); err != nil {','''c.datagramQueue.
         sendErr:=c.triggerSending(now)
         c.datagramQueue.r1EndSend()
         if err:=sendErr; err!=nil {''')
+
+# Querying application-limited state must never invoke the producer.
+replace(conn,'c.framer.HasUnblockedStreamData() || c.datagramQueue.Peek() != nil',
+        'c.framer.HasUnblockedStreamData() || c.datagramQueue.r1TX.source.Load()!=nil || c.datagramQueue.Peek() != nil')
 
 # Borrow only in-place 1-RTT plaintext after authentication and duplicate checks.
 unpacked='isNonProbing, pathChallenge, err := c.handleUnpackedShortHeaderPacket(destConnID, pn, data, p.ecn, p.rcvTime, log)'
@@ -807,6 +812,6 @@ if Path('protocol/zeptun/mobile.go').exists():
             ", process SS GSO/GRO groups: ",r1packet.CipherGSO.Load(),"/",r1packet.CipherGRO.Load())
     }''')
 if Path('protocol/zeptun/r1udp_test.go').exists():
-    for source,dest in [('codec_test.go',q),('cipher_test.go',pkg),('queue_test.go',q),('sent_test.go',ack),('nq_send_test.go',ack),('nq_pacing_test.go',cc),('packer_test.go',q),('ingress_test.go',q),('nq_socket_test.go',q),('delivery_test.go',q),('borrow_test.go',q),('gro_test.go',udp),('txbatch_linux_test.go',udp),('direct_linux_test.go',udp)]:
+    for source,dest in [('codec_test.go',q),('cipher_test.go',pkg),('queue_test.go',q),('nq_producer_test.go',q),('sent_test.go',ack),('nq_send_test.go',ack),('nq_pacing_test.go',cc),('packer_test.go',q),('ingress_test.go',q),('nq_socket_test.go',q),('delivery_test.go',q),('borrow_test.go',q),('gro_test.go',udp),('txbatch_linux_test.go',udp),('direct_linux_test.go',udp)]:
         save(dest/('r1_'+source),(src/source).read_text())
 sp.run(['gofmt','-w',*sorted(edits),'protocol/zeptun/r1udp.go','protocol/zeptun/batch.go'],check=True)

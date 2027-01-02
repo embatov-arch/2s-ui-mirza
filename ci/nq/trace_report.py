@@ -7,6 +7,7 @@ import subprocess
 out = Path('out')
 speed, loss, usage, delivered, cpu, suites = {}, {}, {}, {}, {}, set()
 socket_counts={}
+submitted={}
 for line in (out/'results.txt').read_text().splitlines():
     f = line.split()
     if not f:
@@ -17,6 +18,7 @@ for line in (out/'results.txt').read_text().splitlines():
         speed[label,f[2]]=float(f[6])
         loss[label,f[2]]=f[9]
     elif len(f)>3 and f[2].startswith('submitted=') and f[3].startswith('received='):
+        submitted[label,f[1]]=int(f[2].split('=')[1])
         delivered[label,f[1]]=int(f[3].split('=')[1])
     elif len(f)>3 and f[3].startswith('process_cpu_ns_per_datagram='):
         cpu[label,f[1],f[2]]=float(f[3].split('=')[1])
@@ -44,6 +46,9 @@ for d in ('UP','DN'):
     print(f'{d} RX same_path_cid_batches={rx["cid_batches"]} backlog_handoffs={rx["backlog_handoffs"]} extra_buffered_passes={rx["extra_rx"]} ingress_drops={rx["ingress_drops"]} socket_turns/1000_delivered={1000*rx["turns"]/delivered["NQ",d]:.3f}')
     tx=socket_counts[d,'tx']
     batches,lists=tx['batches'],tx['lists']
+    if tx['loop_tx']!=submitted['NQ',d] or tx['loop_tx']!=batches*32 or tx['waits']!=0:
+        raise RuntimeError(f'{d}: incomplete TX loop or blocked producer {tx}')
+    print(f'{d} TX connection-loop submitted={tx["loop_tx"]} budget_yields={tx["tx_yields"]} queue_waits={tx["waits"]}')
     if not 0<lists<=batches<=4*lists:
         raise RuntimeError(f'{d}: invalid TX handoffs {lists=} {batches=}')
     print(f'{d} TX batches/handoff={batches/lists:.2f} queue_waits={tx["waits"]} waits/100_batches={100*tx["waits"]/batches:.2f} inline_gso={tx["inline_gso"]} socket_turns={tx["turns"]}')

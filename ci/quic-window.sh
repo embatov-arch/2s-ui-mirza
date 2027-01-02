@@ -22,6 +22,7 @@ cc -O3 -g -no-pie -Inative/modules/mirzaquic/transport $cflags out/meter-peer.c 
   lscpu | grep -E '^Model name|^CPU\(s\):'
   echo 'Linux IPv4, unique DATAGRAM payload 1100 B, 32 per submission, 3s/direction, GSO/GRO, no cap.'
   echo 'NQ VAES batch CGO_ENABLED=0 Reno, ngtcp2 BoringSSL CUBIC with padding.'
+  echo 'NQ: connection-loop DATAGRAM producer, up to 4 ready batches per send turn, no producer goroutine.'
   echo 'NQ dedicated Linux socket: connection-owned nonblocking recvmmsg, inline sendmsg and netpoll when idle.'
   echo 'STAGE is sampled elapsed time. Nested stages overlap. Socket reads and queue waits may sleep.'
   echo 'VECTOR counts group calls. NQ scalar seal/open meters cover exceptions only. Compare total CPU per delivered packet.'
