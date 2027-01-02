@@ -1,4 +1,5 @@
 """Instrument only the two disposable DATAGRAM probes on the runner."""
+import os
 from pathlib import Path
 
 q = Path('after/box/.r1-deps/quic-go')
@@ -222,3 +223,26 @@ edit(peer,'cpu=cpu_time()-cpu; lab_finish(p->ssl);','cpu=cpu_time()-cpu; nq_end(
 edit(out/'run.py','if line.startswith(("CIPHER ","METER ")):','''if line.startswith(("STAGE ","USAGE ","NQPATH ","SOCKET ")):
                         print(prefix,line,flush=True)
                     if line.startswith(("CIPHER ","METER ")):''')
+
+# The rate-limited lab disables the sampling profilers. Take two rusage
+# snapshots like the Go endpoint and count registrations independently of
+# how many callbacks or DATAGRAMs were handled in a single send turn.
+if os.getenv('NQ_LOW')=='1':
+    edit(peer,'#include <inttypes.h>', '#include <inttypes.h>\n#include <sys/resource.h>')
+    anchor='const char *rate=getenv("R1_LAB_GBPS");'
+    edit(peer,anchor,'''struct rusage low0,low1;
+ REQUIRE(getrusage(RUSAGE_SELF,&low0)==0);
+ '''+anchor)
+    edit(peer,'if(seen) {',r'''REQUIRE(getrusage(RUSAGE_SELF,&low1)==0);
+ printf("USAGE user_us=%lld system_us=%lld voluntary=%lld involuntary=%lld\n",
+    (long long)(low1.ru_utime.tv_sec-low0.ru_utime.tv_sec)*1000000+low1.ru_utime.tv_usec-low0.ru_utime.tv_usec,
+    (long long)(low1.ru_stime.tv_sec-low0.ru_stime.tv_sec)*1000000+low1.ru_stime.tv_usec-low0.ru_stime.tv_usec,
+    (long long)(low1.ru_nvcsw-low0.ru_nvcsw),(long long)(low1.ru_nivcsw-low0.ru_nivcsw));
+ if(seen) {''')
+    edit(queue,'type r1SendWindow struct {','''var labRegistrations atomic.Uint64
+func LabRegistrations() uint64 {return labRegistrations.Load()}
+type r1SendWindow struct {''')
+    edit(producer,'q.source.Store(p)','labRegistrations.Add(1)\nq.source.Store(p)')
+    edit(main,'g0,r0,o0,i0 := q.LabCounts()', 'reg0:=q.LabRegistrations()\n    g0,r0,o0,i0 := q.LabCounts()')
+    edit(main,'gs,gr,out,in:=q.LabCounts()',r'''fmt.Printf("REGISTRATIONS %d\n",q.LabRegistrations()-reg0)
+    gs,gr,out,in:=q.LabCounts()''')

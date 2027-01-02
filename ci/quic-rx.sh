@@ -2,6 +2,9 @@
 # The lab builder archives pristine box HEAD and applies both packet paths.
 set -euo pipefail
 mkdir -p out
+if [[ $(git log -1 --format=%s) == *'[nq-low]'* ]]; then
+  exec bash ci/quic-low.sh
+fi
 if [[ $(git log -1 --format=%s) == *'[nq-window]'* ]]; then
   exec bash ci/quic-window.sh
 fi

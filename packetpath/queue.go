@@ -73,7 +73,7 @@ func (b *R1DatagramBatch) r1Storage(n int, zero bool) []byte {
 	} else if zero {
 		clear(block.data[:n])
 	}
-	block.packed=!zero && b.hint==maxDatagramSendQueueLen
+	block.packed=!zero && b.hint>0 && b.hint<=maxDatagramSendQueueLen
     block.size=n
     b.block=block
 	if cap(block.frames)>=b.hint {
@@ -92,7 +92,7 @@ func (b *R1DatagramBatch) AppendParts(header, payload []byte) []byte {
     part[0]=byte(wire.FrameTypeDatagramNoLength)
     copy(part[1:],header)
     copy(part[1+len(header):],payload)
-    if b.block!=nil && b.hint==maxDatagramSendQueueLen {
+    if b.block!=nil && b.block.packed {
         b.block.offsets[len(b.frames)]=uint16(b.block.size-len(b.space))
     }
     b.space=b.space[n:]
@@ -138,6 +138,7 @@ const nqReadyBatches = 4
 
 type r1SendWindow struct {
     source atomic.Pointer[nqProducer]
+    spare atomic.Pointer[nqProducer] // one completed registration, no application references
     filling bool // protected by sendMx
     pullEnabled bool
     pullLeft int // connection loop only

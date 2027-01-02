@@ -149,3 +149,44 @@ func TestR1NQFiniteProducer(t *testing.T) {
     if h.Peek()!=nil || calls!=1 || h.r1TX.source.Load()!=nil {t.Fatal("producer not retired")}
     h.r1EndSend()
 }
+
+func TestR1NQProducerReuse(t *testing.T) {
+    ctx,cancel:=context.WithCancel(context.Background())
+    defer cancel()
+    wake:=make(chan struct{},1)
+    h:=newDatagramQueue(func(){wake<-struct{}{}},nil,nil)
+    var first *nqProducer
+    for i:=range 5 {
+        var want error
+        if i%2==0 {want=errors.New("source error")}
+        done:=make(chan error,1)
+        go func(){done<-h.nqProduce(ctx,func(int)(R1DatagramBatch,error){
+            if want!=nil {return R1DatagramBatch{},want}
+            b:=NewR1PackedBatch(3,3300)
+            for range 3 {b.AppendParts([]byte{byte(i)},make([]byte,1099))}
+            b.FinishProducer()
+            return b,nil
+        },func()int{return 1200})}()
+        select {case <-wake:case <-time.After(time.Second):t.Fatal("no producer wake")}
+        nqTestSendTurn(h)
+        p:=r1TestPacker(h)
+        if want==nil {
+            for range 3 {
+                frame:=h.Peek()
+                if frame==nil {t.Fatal("missing short batch")}
+                plain:=p.nqPlaintext(frame)
+                if len(plain)!=1101 || plain[0]!=0x30 || plain[1]!=byte(i) || &plain[1]!=&frame.Data[0] {
+                    t.Fatal("short vector no longer uses owned source")
+                }
+                h.Pop()
+            }
+        }
+        if h.Peek()!=nil {t.Fatal("unexpected data")}
+        h.r1EndSend()
+        nqTestCompletion(t,done,want)
+        spare:=h.r1TX.spare.Load()
+        if spare==nil || spare.ctx!=nil || spare.next!=nil || spare.limit!=nil ||
+            spare.result!=nil || len(spare.done)!=0 {t.Fatal("retained application state")}
+        if i==0 {first=spare} else if first!=spare {t.Fatal("unnecessary allocation")}
+    }
+}

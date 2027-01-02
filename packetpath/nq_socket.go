@@ -14,6 +14,7 @@ type nqSocketReader interface {
     r1ReadyReader
     NQCanPoll() bool
     NQBuffered() bool
+    NQBurst(int) bool
     NQReadReady() (udp.Packet, bool)
 }
 

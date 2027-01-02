@@ -51,7 +51,6 @@ type nqProducer struct {
 func (h *datagramQueue) nqProduce(ctx context.Context, next func(int)(R1DatagramBatch,error),limit func()int) error {
     if err:=context.Cause(ctx);err!=nil {return err}
     if next==nil {return errors.New("nil datagram producer")}
-    p:=&nqProducer{ctx:ctx,next:next,limit:limit,done:make(chan error,1)}
     q:=&h.r1TX
     h.sendMx.Lock()
     select {
@@ -60,16 +59,25 @@ func (h *datagramQueue) nqProduce(ctx context.Context, next func(int)(R1Datagram
         return h.closeErr
     default:
     }
-    if !q.source.CompareAndSwap(nil,p) {
+    if q.source.Load()!=nil {
         h.sendMx.Unlock()
         return errNQProducerBusy
     }
+    // Registration and pulling are serialized by sendMx. A paced source
+    // can go idle many times per second. Reuse its drained completion
+    // channel only after r1EndSend has relinquished the callback.
+    p:=q.spare.Swap(nil)
+    if p==nil {p=&nqProducer{done:make(chan error,1)}}
+    p.ctx,p.next,p.limit=ctx,next,limit
+    q.source.Store(p)
     h.sendMx.Unlock()
     h.hasData()
     cancel:=ctx.Done()
     for {
         select {
         case err:=<-p.done:
+            p.ctx,p.next,p.limit,p.result=nil,nil,nil,nil
+            q.spare.CompareAndSwap(nil,p)
             return err
         case <-h.closed:
             // QUIC closes the queue after its last send turn.

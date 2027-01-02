@@ -32,6 +32,16 @@ func (c *oobConn) NQBuffered() bool {
         (int(c.readPos)<len(c.messages) && c.messages[c.readPos].N>0))
 }
 
+// A single socket message, even a small GRO group, can be passed
+// directly through the ordinary dispatcher. Lend the socket only if
+// a second message or a full receive vector is already in memory.
+func (c *oobConn) NQBurst(width int) bool {
+    if !c.NQCanPoll() {return false}
+    if int(c.readPos)<len(c.messages) && c.messages[c.readPos].N>0 {return true}
+    g:=c.r1
+    return g.step>0 && width>1 && len(g.pending.Data)>(width-2)*g.step
+}
+
 func (c *oobConn) NQReadReady() (Packet,bool) {
     if !c.NQCanPoll() {return Packet{},false}
     if c.r1.step>0 {return c.r1.take(c),true}

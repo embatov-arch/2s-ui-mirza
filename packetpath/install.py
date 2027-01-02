@@ -286,7 +286,7 @@ replace(transport,'func (t *Transport) listen(conn udp.Conn) {','''func (t *Tran
 s=transport.read_text()
 a=s.index('t.handlePacket(receivedPacket{')
 b=s.index('\n\t\t})',a)+len('\n\t\t})')
-save(transport,s[:a]+'''if turn!=nil && turn.offer(p) {continue}
+save(transport,s[:a]+'''if turn!=nil && turn.reader.NQBurst(maxPacketsToProcess) && turn.offer(p) {continue}
     if groReader!=nil && t.nqDispatchGRO(groReader,p) {continue}
     if reader!=nil {
         if n:=reader.R1DrainReady(group[1:]); n>0 {

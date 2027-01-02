@@ -104,6 +104,16 @@ func TestR1NQReadReadyNoWait(t *testing.T) {
             if _,err=peer.Write([]byte("ready"));err!=nil {t.Fatal(err)}
             p,ready:=c.NQReadReady()
             if !ready || string(p.Data)!="ready" {t.Fatal("missed ready UDP message")}
+            if c.NQBurst(32) {t.Fatal("lent socket for a single packet")}
+            // The first segment is already in p. A short last segment
+            // still counts toward the receive vector.
+            c.r1.step=100
+            c.r1.pending.Data=make([]byte,3000)
+            if c.NQBurst(32) {t.Fatal("lent socket for a short isolated group")}
+            c.r1.pending.Data=make([]byte,3001)
+            if !c.NQBurst(32) {t.Fatal("full vector did not get the socket")}
+            c.r1.pending=Packet{}
+            c.r1.step=0
             p.Buffer.Release()
             if _,ready=c.NQReadReady();ready || c.r1ReadErr!=nil {t.Fatal("duplicate message or deferred error")}
             if _,err=peer.Write([]byte("ordinary"));err!=nil {t.Fatal(err)}

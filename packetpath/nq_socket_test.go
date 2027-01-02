@@ -15,6 +15,7 @@ type nqTestSocket struct {
     failed bool
 }
 
+func (s *nqTestSocket) NQBurst(int) bool {return s.NQBuffered()}
 func (s *nqTestSocket) NQBuffered() bool {return !s.failed && len(s.ready)>0}
 func (s *nqTestSocket) NQCanPoll() bool {return !s.failed}
 func (s *nqTestSocket) NQReadReady() (udp.Packet,bool) {
