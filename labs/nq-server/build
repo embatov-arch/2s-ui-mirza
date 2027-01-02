@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p out package
+source ci/nq-reference.sh
+NQ_TRACE=0 nq_prepare_reference
+sed '/^      CGO_ENABLED=0 go build .*meter-main.go/d' transport-lab/direct/build.sh > out/nq-build.sh
+NQ_METER=1 bash out/nq-build.sh
+rev=8b31faa8777e126f92fa730c81916e1ac19830fd
+git init -q out/exciting
+git -C out/exciting fetch --no-tags --depth=1 https://github.com/JackDoan/exciting-crypto.git "$rev"
+git -C out/exciting checkout --detach FETCH_HEAD
+test "$(git -C out/exciting rev-parse HEAD)" = "$rev"
+python3 ci/nq/reference.py
+python3 ci/nq/trace.py
+python3 labs/nq-server/prepare.py
+NQ_VECTORS=1 python3 ci/nq/vaes.py
+cflags=$(sed -n 's/^CGO_CFLAGS=//p' out/native.env)
+ldflags=$(sed -n 's/^CGO_LDFLAGS=//p' out/native.env)
+cc -O3 -g -no-pie -Inative/modules/mirzaquic/transport $cflags out/meter-peer.c -o package/native-probe $ldflags -lm
+install -m 755 out/pure-probe package/nq-probe
+install -m 755 labs/nq-server/run.py package/run.py
+printf 'NQ source %s; ngtcp2 reference SFA-Mieru 55ddb98e0c32fbd11f3b8cb4fb03c9872940c7a8; VAES lab %s\n' "$(git rev-parse HEAD)" "$rev" > package/VERSION
+(cd package && sha256sum nq-probe native-probe run.py VERSION > SHA256SUMS)

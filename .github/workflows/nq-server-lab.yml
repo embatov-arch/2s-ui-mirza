@@ -1,0 +1,49 @@
+name: NQ server lab
+on:
+  push:
+    branches: [experiment/zeptun-r1-direct-quick]
+    paths: ['labs/nq-server/**', '.github/workflows/nq-server-lab.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: pins
+        run: cat ci/versions.env >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: SagerNet/sing-box
+          ref: ${{ steps.pins.outputs.singbox }}
+          path: box
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: ${{ steps.pins.outputs.go }}
+          cache-dependency-path: box/go.sum
+      - name: Build current NQ and pinned ngtcp2 standalone probes
+        run: bash labs/nq-server/build
+      - name: Smoke test both IP families and low/high-rate pacing
+        run: |
+          sudo python3 -u package/run.py --family both --direction UP --rates 5,1000 --seconds 2
+          python3 - <<'PY'
+          import csv
+          rows=list(csv.DictReader(open('package/results.csv')))
+          assert len(rows)==8 and all(int(r['duplicates'])==0 for r in rows), rows
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: nq-server-lab
+          path: |
+            package/nq-probe
+            package/native-probe
+            package/run.py
+            package/VERSION
+            package/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
