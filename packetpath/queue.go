@@ -22,6 +22,7 @@ type R1DatagramBatch struct {
 	hint int
 	largest int
 	block *r1PayloadBlock
+    space []byte // private unwritten suffix of a packed batch
 }
 
 func NewR1DatagramBatch(n int) R1DatagramBatch {
@@ -41,27 +42,69 @@ type r1PayloadBlock struct {
 	frames []wire.DatagramFrame
 	next *r1PayloadBlock
 	pool *sync.Pool
+    packed bool
+    size int
+    offsets [maxDatagramSendQueueLen]uint16
 }
 
 func (b *R1DatagramBatch) R1Storage(n int) []byte {
-	if len(b.frames)!=0 || b.block!=nil {panic("batch storage already in use")}
+    return b.r1Storage(n,true)
+}
+
+// A packed producer can only obtain a view after fully initializing it.
+// Keep R1Storage's zero-filled contract for all callers writing arbitrary
+// subranges. Reserve one byte per frame for the lengthless wire encoding.
+func NewR1PackedBatch(count, size int) R1DatagramBatch {
+    b:=NewR1DatagramBatch(count)
+    if size<0 || size+count<size {panic("invalid DATAGRAM batch size")}
+    b.space=b.r1Storage(size+count,false)
+    return b
+}
+
+func (b *R1DatagramBatch) r1Storage(n int, zero bool) []byte {
+	if len(b.frames)!=0 || b.block!=nil || b.space!=nil {panic("batch storage already in use")}
 	if n<1024 || n>65536 {return make([]byte,n)}
 	power:=bits.Len(uint(n-1))
 	pool:=&r1BlockPools[power-10]
 	block,_:=pool.Get().(*r1PayloadBlock)
 	if block==nil {
 		block=&r1PayloadBlock{data:make([]byte,1<<power),pool:pool}
-	} else {
+	} else if zero {
 		clear(block.data[:n])
 	}
-	b.block=block
+	block.packed=!zero && b.hint==maxDatagramSendQueueLen
+    block.size=n
+    b.block=block
 	if cap(block.frames)>=b.hint {
 		b.frames=block.frames[:0]
 	}
 	return block.data[:n:n]
 }
 
+// AppendParts copies the producer's input once. Only the initialized
+// application bytes are exposed, with no capacity to access another frame.
+func (b *R1DatagramBatch) AppendParts(header, payload []byte) []byte {
+    if len(b.frames)>=b.hint || len(header)>=len(b.space) ||
+        len(payload)>len(b.space)-1-len(header) {panic("invalid packed DATAGRAM")}
+    n:=1+len(header)+len(payload)
+    part:=b.space[:n:n]
+    part[0]=byte(wire.FrameTypeDatagramNoLength)
+    copy(part[1:],header)
+    copy(part[1+len(header):],payload)
+    if b.block!=nil && b.hint==maxDatagramSendQueueLen {
+        b.block.offsets[len(b.frames)]=uint16(b.block.size-len(b.space))
+    }
+    b.space=b.space[n:]
+    b.r1Append(part[1:])
+    return part[1:]
+}
+
 func (b *R1DatagramBatch) Append(data []byte) {
+    if b.space!=nil {panic("use AppendParts for a packed batch")}
+    b.r1Append(data)
+}
+
+func (b *R1DatagramBatch) r1Append(data []byte) {
 	if b.frames==nil && b.hint>0 {b.frames=make([]wire.DatagramFrame,0,b.hint)}
 	b.largest = max(b.largest, len(data))
 	b.frames = append(b.frames, wire.DatagramFrame{DataLenPresent:true, Data:data})
@@ -95,6 +138,8 @@ const nqReadyBatches = 4
 type r1SendWindow struct {
     ready, tail *r1PayloadBlock // published under sendMx
     active *r1PayloadBlock // detached, owned only by the connection loop
+    pulling bool // set by the packer under sendMx, read by producers under sendMx
+    waiters int // number of producers awaiting space, under sendMx
 	slots [maxDatagramSendQueueLen]*wire.DatagramFrame
 	last [maxDatagramSendQueueLen]*r1PayloadBlock
 	retired *r1PayloadBlock
@@ -115,6 +160,7 @@ func (h *datagramQueue) r1Store(f *wire.DatagramFrame) {
 }
 
 func (h *datagramQueue) r1SignalWriter() {
+    if h.r1TX.waiters==0 {return}
 	select { case h.sent<-struct{}{}: default: }
 }
 
@@ -131,6 +177,7 @@ func (h *datagramQueue) Peek() *wire.DatagramFrame {
         if q.ready!=nil {
             // Return the whole list's credits but expose only one vector
             // at a time to the packer and its control-frame checks.
+            q.pulling=q.packing
             q.active=q.ready
             q.ready,q.tail=nil,nil
             q.released=q.written
@@ -187,8 +234,17 @@ func (h *datagramQueue) r1Commit() {
 
 func (h *datagramQueue) r1EndSend() {
 	q:=&h.r1TX
-	q.packing=false
-	h.r1Commit()
+    q.packing=false
+    h.r1Commit()
+    // The consumer may already have taken the next vector. Re-arm only
+    // an outstanding head when pacing or backpressure ended this turn.
+    if q.pulling {
+        h.sendMx.Lock()
+        q.pulling=false
+        pending:=q.ready!=nil
+        h.sendMx.Unlock()
+        if pending {h.hasData()}
+    }
 	for block:=q.retired;block!=nil;block=q.retired {
 		q.retired=block.next
 		// The packet history no longer references DATAGRAM descriptors.
@@ -207,19 +263,25 @@ func (h *datagramQueue) r1EndSend() {
 func (h *datagramQueue) addR1(ctx context.Context, batch R1DatagramBatch, currentLimit func()int) (int,error) {
 	frames:=batch.frames
 	waited:=false
+    registered:=false
 	// A cancelled writer or a reduced MTU must not eat the only wakeup.
 	defer func(){
-		if waited {
-			h.sendMx.Lock()
+		if waited || registered {
+            h.sendMx.Lock()
+            if registered {h.r1TX.waiters--}
 			if h.r1Space()>0 {h.r1SignalWriter()}
 			h.sendMx.Unlock()
 		}
 	}()
 	for len(frames)>0 {
 		if err:=ctx.Err();err!=nil {return 0,err}
-		h.sendMx.Lock()
-		select {
-		case <-h.closed:
+        h.sendMx.Lock()
+        if registered {
+            h.r1TX.waiters--
+            registered=false
+        }
+        select {
+        case <-h.closed:
 			h.sendMx.Unlock()
 			return 0,h.closeErr
 		default:
@@ -258,6 +320,7 @@ func (h *datagramQueue) addR1(ctx context.Context, batch R1DatagramBatch, curren
                 batch.block.frames=batch.frames
                 if q.tail==nil {
                     q.ready=batch.block
+                    notify=!q.pulling
                 } else {
                     q.tail.next=batch.block
                     notify=false // the head already schedules the whole list
@@ -283,8 +346,10 @@ func (h *datagramQueue) addR1(ctx context.Context, batch R1DatagramBatch, curren
 			continue
 		}
 		// Commit signals under sendMx. Clear stale signals only while full.
-		select { case <-h.sent: default: }
-		h.sendMx.Unlock()
+		if q.waiters==0 {select { case <-h.sent: default: }}
+        q.waiters++
+        registered=true
+        h.sendMx.Unlock()
 		select {
 		case <-ctx.Done(): return 0,ctx.Err()
 		case <-h.closed: return 0,h.closeErr

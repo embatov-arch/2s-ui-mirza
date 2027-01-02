@@ -76,9 +76,11 @@ type nqRecordingSealer struct {
     aad,body []byte
     pn protocol.PacketNumber
     masks int
+    separate bool
 }
 func (s *nqRecordingSealer) Overhead() int {return 16}
 func (s *nqRecordingSealer) Seal(dst,src []byte,pn protocol.PacketNumber,ad []byte)[]byte{
+    s.separate=len(src)>0 && cap(dst)>0 && &dst[:1][0]!=&src[0]
     s.aad=bytes.Clone(ad)
     s.body=bytes.Clone(src)
     s.pn=pn
@@ -124,4 +126,50 @@ func TestR1NQAggregateBounds(t *testing.T) {
     fits:=func(limit,peer,want protocol.ByteCount)bool{return nqFits(f,limit,peer,want,protocol.Version1)}
     if !fits(1101,1103,1101) || fits(1100,1500,1101) || fits(1400,1100,1101) ||
         fits(1400,1500,1100) || fits(2300,2500,1101) {t.Fatal("unsafe fast path eligibility")}
+}
+
+func TestR1NQPackedSource(t *testing.T) {
+    const n=maxDatagramSendQueueLen
+    q:=newDatagramQueue(func(){},nil,nil)
+    p:=r1TestPacker(q)
+    b:=NewR1PackedBatch(n,n*1100)
+    // Simulate dirty pooled bytes. The entire exposed region must be new.
+    for i:=range b.space {b.space[i]=0x9b}
+    for i:=range n {
+        header:=[]byte{0,byte(i)}
+        body:=bytes.Repeat([]byte{byte(i+1)},1098)
+        f:=b.AppendParts(header,body)
+        f[0]=42
+        clear(header)
+        clear(body)
+        if cap(f)!=1100 || len(f)!=1100 {t.Fatal("unbounded frame",i)}
+    }
+    if _,err:=q.addR1(context.Background(),b,nil);err!=nil {t.Fatal(err)}
+    q.r1TX.packing=true
+    var id protocol.ConnectionID
+    for i:=range n {
+        f:=q.Peek()
+        want:=append([]byte{0x30,42,byte(i)},bytes.Repeat([]byte{byte(i+1)},1098)...)
+        if f==nil || !bytes.Equal(p.nqPlaintext(f),want) {t.Fatal("incorrect source",i)}
+        if i==0 {
+            // The first packet may be consumed by the ordinary packer.
+            q.Pop()
+            continue
+        }
+        dst:=&udp.PacketBuffer{Data:make([]byte,0,1500)}
+        seal:=new(nqRecordingSealer)
+        size:=wire.ShortHeaderLen(id,2)+protocol.ByteCount(len(want)+seal.Overhead())
+        if err:=p.nqWrite(dst,seal,id,7,2,protocol.KeyPhaseZero,f,size,protocol.Version1);err!=nil {t.Fatal(err)}
+        if !seal.separate || !bytes.Equal(seal.body,want) || !bytes.Equal(f.Data,want[1:]) {
+            t.Fatal("wrong AEAD source",i)
+        }
+        q.Pop()
+        if i==7 {q.r1EndSend();q.r1TX.packing=true}
+    }
+    if q.r1TX.retired==nil || b.Data(n-1)==nil {t.Fatal("source recycled before flush")}
+    q.r1EndSend()
+    if q.Peek()!=nil {t.Fatal("unexpected suffix")}
+    ordinary:=NewR1DatagramBatch(n)
+    data:=ordinary.R1Storage(n*1101)
+    for _,v:=range data {if v!=0 {t.Fatal("legacy storage exposed pooled data")}}
 }

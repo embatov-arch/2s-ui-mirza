@@ -48,11 +48,9 @@ func (h *r1Header) parts(size, limit int) int {
 	return 2 + (size-first-1)/rest
 }
 
-func r1Pack(frame, header, payload []byte, id uint16, part, count int) {
-	copy(frame, header)
+func r1SetFragment(frame, payload []byte, id uint16, part, count int) {
 	binary.BigEndian.PutUint16(frame[4:6], id)
 	@FIELDS@
-	copy(frame[len(header):], payload)
 }
 
 func (c *udpPacketConn) WritePacket(b *buf.Buffer, dst M.Socksaddr) error {
@@ -93,19 +91,16 @@ func (c *udpPacketConn) r1WriteBatch(data [][]byte, dst M.Socksaddr, limit int,
 			used++
 		}
 
-		frames := quic.NewR1DatagramBatch(used*parts)
-		wire := frames.R1Storage(total + used*(len(h.first)+(parts-1)*len(h.rest)))
+		frames := quic.NewR1PackedBatch(used*parts, total + used*(len(h.first)+(parts-1)*len(h.rest)))
 		base := c.packetId.Add(uint32(used)) - uint32(used)
 		for i, payload := range data[:used] {
 			id := uint16(base + uint32(i) + 1)
 			header := h.first
 			for part:=0; part<parts; part++ {
 				size := min(len(payload), limit-len(header))
-				n := len(header)+size
-				frame := wire[:n:n]
-				r1Pack(frame, header, payload[:size], id, part, parts)
-				frames.Append(frame)
-				header, payload, wire = h.rest, payload[size:], wire[n:]
+				frame := frames.AppendParts(header, payload[:size])
+				r1SetFragment(frame, payload[:size], id, part, parts)
+				header, payload = h.rest, payload[size:]
 			}
 		}
 

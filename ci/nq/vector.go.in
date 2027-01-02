@@ -39,7 +39,7 @@ func (v *Vector) Reset() {
     v.n=0
 }
 
-// TX uses one in-place slice including room for the tag. RX reads original
+// TX accepts in-place or disjoint plaintext and wire buffers. RX reads original
 // ciphertext into a private destination so speculative PN decoding can fail.
 func (v *Vector) add(a cipher.AEAD, iv [12]byte, pn uint64, ad, wire, plain []byte, rx bool) {
     key,ok:=a.(*gcmAsm)
@@ -63,19 +63,27 @@ func (v *Vector) add(a cipher.AEAD, iv [12]byte, pn uint64, ad, wire, plain []by
     j.flags=flagAD|flagInit|flagFinal
     j.src=&wire[0]
     j.dst=j.src
-    if rx {j.dst=&plain[0];j.plain=plain}
+    if rx {j.dst=&plain[0];j.plain=plain} else if plain!=nil {j.src=&plain[0]}
     j.blocks=n/16
     total:=j.blocks+2 // header and length
     if rem:=n%16;rem!=0 {
         j.flags|=flagTail
         j.state.tailLen=rem
-        if rx {j.state.tailp=&wire[n-rem]} else {j.state.tailp=&wire[n-16]}
+        if rx {j.state.tailp=&wire[n-rem]} else if plain!=nil {
+            j.state.tailp=&plain[n-16]
+        } else {j.state.tailp=&wire[n-16]}
         total++
     }
     j.table=&key.htable[(htableEntries-total)*16]
 }
 func (v *Vector) AddSeal(a cipher.AEAD, iv [12]byte, pn uint64, ad, wire []byte) {
     v.add(a,iv,pn,ad,wire,nil,false)
+}
+func (v *Vector) AddSealFrom(a cipher.AEAD, iv [12]byte, pn uint64, ad, wire, plain []byte) {
+    if len(plain)!=len(wire)-gcmTagSize || inexactOverlap(wire,plain) {
+        panic("invalid seal buffers")
+    }
+    v.add(a,iv,pn,ad,wire,plain,false)
 }
 func (v *Vector) AddOpen(a cipher.AEAD, iv [12]byte, pn uint64, ad, wire, plain []byte) {
     if len(plain)==0 || inexactOverlap(plain,wire) || &plain[0]==&wire[0] {panic("overlapping open buffers")}

@@ -412,7 +412,8 @@ func TestR1NQReadyList(t *testing.T) {
     if q.Peek()==nil || q.r1Space()!=n || q.r1TX.tail!=nil {t.Fatal("did not detach full list")}
     // Fill the next list while the first one is still being serialized.
     for i:=range nqReadyBatches {push(makeBatch(nqReadyBatches+i))}
-    if wakes!=2 {t.Fatal("expected one wake per list",wakes)}
+    if wakes!=1 {t.Fatal("notified the active packer",wakes)}
+    if q.r1TX.waiters!=0 || len(q.sent)!=0 {t.Fatal("stale writer wake after timeout")}
     for id:=range 2*nqReadyBatches {
         for i:=range n {
             f:=q.Peek()
@@ -423,6 +424,7 @@ func TestR1NQReadyList(t *testing.T) {
             q.Pop()
             if i==n/2 || i==n-1 {
                 q.r1EndSend()
+                if id==0 && wakes!=2 {t.Fatal("pending list not re-armed",wakes)}
                 q.r1TX.packing=true
             }
         }
@@ -431,4 +433,31 @@ func TestR1NQReadyList(t *testing.T) {
     q.Pop()
     q.r1EndSend()
     if q.Peek()!=nil || q.r1Space()!=n || q.r1TX.active!=nil {t.Fatal("leaked vector credits")}
+}
+
+func TestR1NQConsumeWithoutRearm(t *testing.T) {
+    wakes:=0
+    q:=newDatagramQueue(func(){wakes++},nil,nil)
+    const n=maxDatagramSendQueueLen
+    push:=func() {
+        b:=NewR1PackedBatch(n,n*64)
+        var payload [64]byte
+        for i:=range n {payload[0]=byte(i);b.AppendParts(nil,payload[:])}
+        if _,err:=q.addR1(context.Background(),b,nil);err!=nil {t.Fatal(err)}
+    }
+    push()
+    q.r1TX.packing=true
+    if q.Peek()==nil {t.Fatal("missing first vector")}
+    push()
+    for i:=range 2*n {
+        f:=q.Peek()
+        if f==nil || f.Data[0]!=byte(i%n) {t.Fatal("lost frame",i)}
+        q.Pop()
+    }
+    q.r1EndSend()
+    if wakes!=1 || len(q.sent)!=0 {t.Fatal("redundant wake on empty queue",wakes)}
+    push()
+    if wakes!=2 {t.Fatal("new data failed to wake idle packer")}
+    for range n {q.Pop()}
+    q.r1EndSend()
 }

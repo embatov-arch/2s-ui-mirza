@@ -27,6 +27,22 @@ func nqFits(f *wire.DatagramFrame, limit,peer,want protocol.ByteCount, v protoco
     return n==want && n>=4 && n<=limit && n>limit/2 && f.Length(v)<=peer
 }
 
+// Only a detached owned vector can supply a contiguous DATAGRAM frame.
+// Keep the original application slice unchanged for the general packer.
+// Pop retires the block until r1EndSend, after the last group is sealed.
+func (p *packetPacker) nqPlaintext(f *wire.DatagramFrame) []byte {
+    if p.datagramQueue==nil || len(f.Data)==0 {return nil}
+    q:=&p.datagramQueue.r1TX
+    b:=q.active
+    if b==nil || !b.packed || q.next==q.end {return nil}
+    i:=len(b.frames)-int(q.end-q.next)
+    if &b.frames[i]!=f {return nil}
+    off:=int(b.offsets[i])
+    end:=off+1+len(f.Data)
+    if end>b.size || &b.data[off+1]!=&f.Data[0] {return nil}
+    return b.data[off:end:end]
+}
+
 func (p *packetPacker) nqWrite(buf *udp.PacketBuffer, s sealer, id protocol.ConnectionID,
     pn protocol.PacketNumber, width protocol.PacketNumberLen, kp protocol.KeyPhaseBit,
     f *wire.DatagramFrame, size protocol.ByteCount, v protocol.Version) error {
@@ -35,12 +51,17 @@ func (p *packetPacker) nqWrite(buf *udp.PacketBuffer, s sealer, id protocol.Conn
     raw,err:=wire.AppendShortHeader(buf.Data[start:start:start+int(size)],id,pn,width,kp)
     if err!=nil {return err}
     off:=protocol.ByteCount(len(raw))
-    // Use a private descriptor. Peek must remain valid on any early exit.
-    frame:=wire.DatagramFrame{Data:f.Data}
-    raw,err=frame.Append(raw,v)
-    if err!=nil {return err}
-    if protocol.ByteCount(len(raw)+s.Overhead())!=size {return errors.New("NQ: segment size changed")}
-    raw=p.encryptPacket(raw,s,pn,off,protocol.ByteCount(width))
+    if protocol.ByteCount(len(raw)+1+len(f.Data)+s.Overhead())!=size {return errors.New("NQ: segment size changed")}
+    plain:=p.nqPlaintext(f)
+    if plain==nil {
+        frame:=wire.DatagramFrame{Data:f.Data}
+        raw,err=frame.Append(raw,v)
+        if err!=nil {return err}
+        plain=raw[off:]
+    } else {
+        raw=raw[:len(raw)+len(plain)]
+    }
+    raw=p.encryptPacketFrom(raw,plain,s,pn,off,protocol.ByteCount(width))
     buf.Data=buf.Data[:start+len(raw)]
     return nil
 }

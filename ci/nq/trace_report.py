@@ -47,6 +47,10 @@ for d in ('UP','DN'):
     if not 0<lists<=batches<=4*lists:
         raise RuntimeError(f'{d}: invalid TX handoffs {lists=} {batches=}')
     print(f'{d} TX batches/handoff={batches/lists:.2f} queue_waits={tx["waits"]} waits/100_batches={100*tx["waits"]/batches:.2f} inline_gso={tx["inline_gso"]} socket_turns={tx["turns"]}')
+    direct=tx['separate_src']
+    if direct==0:
+        raise RuntimeError(f'{d}: no owned DATAGRAMs sealed directly')
+    print(f'{d} TX sealed_from_source={direct} source_per_100_packed={100*direct/(32*batches):.2f} held_wakes={tx["held_wakes"]} rearmed={tx["rearmed"]}')
     totals=Counter()
     for side in ('tx','rx'):
         costs={}

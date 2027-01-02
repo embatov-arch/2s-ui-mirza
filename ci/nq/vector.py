@@ -71,8 +71,8 @@ def install(q,change):
                 'dec, err := a.labOpen(dst,src,pn,ad)')
     a.write_text(code)
     pack=q/'packet_packer.go'
-    call='_ = sealer.Seal(raw[payloadOffset:payloadOffset], raw[payloadOffset:], pn, raw[:payloadOffset])'
-    pack.write_text(change(pack.read_text(),call,'''if handshake.LabQueue(sealer,raw,pn,int(payloadOffset),int(pnLen)) {
+    call='_ = sealer.Seal(raw[payloadOffset:payloadOffset], plain, pn, raw[:payloadOffset])'
+    pack.write_text(change(pack.read_text(),call,'''if handshake.LabQueue(sealer,raw,plain,pn,int(payloadOffset),int(pnLen)) {
         return raw[:len(raw)+sealer.Overhead()]
     }
     '''+call))

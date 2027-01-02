@@ -77,10 +77,23 @@ queue = q/'r1_queue.go'
 stage_import(queue)
 # Count ownership handoffs only in the instrumented build.
 edit(queue,'type r1SendWindow struct {','''var labLists,labBatches,labWaits atomic.Uint64
+var labSeparate,labHeld,labRearmed atomic.Uint64
 func LabTXCounts()(uint64,uint64,uint64) {
     return labLists.Load(),labBatches.Load(),labWaits.Load()
 }
-type r1SendWindow struct {''')
+func LabSourceCounts()(uint64,uint64,uint64) {
+    return labSeparate.Load(),labHeld.Load(),labRearmed.Load()
+}
+type r1SendWindow struct {
+    labSources uint64
+''')
+edit(q/'nq_aggregate.go','return b.data[off:end:end]','''q.labSources++
+    return b.data[off:end:end]''')
+edit(queue,'q.packing = false','''q.packing = false
+    if q.labSources>0 {labSeparate.Add(q.labSources);q.labSources=0}''')
+edit(queue,'notify = !q.pulling','''notify = !q.pulling
+    if !notify {labHeld.Add(1)}''')
+edit(queue,'if pending {','if pending {\n labRearmed.Add(1)')
 edit(queue,'q.active = q.ready','''labLists.Add(1)
     labBatches.Add((q.written-q.released)/maxDatagramSendQueueLen)
     q.active = q.ready''')
@@ -115,11 +128,21 @@ edit(sock,'var sendErr error\n\t\tif direct {','''var sendErr error
     if direct {''')
 
 main = out/'meter-main.go'
+# Supply a complete initialized payload like the native probe. Both engines
+# take one owned copy of each submitted datagram.
+edit(main,'for time.Now().Before(end) {','''var payload [size]byte
+        for time.Now().Before(end) {''')
+edit(main,'b:=q.NewR1DatagramBatch(batch)','b:=q.NewR1PackedBatch(batch,size*batch)')
+edit(main,'data:=b.R1Storage(size*batch)','data:=payload[:]')
+edit(main,'for len(data)>0 {','for range batch {')
+edit(main,'b.Append(data[:size:size])','b.AppendParts(nil,data)')
+edit(main,'data=data[size:]','')
 # One client and one server per namespace pair in this lab. Normal
 # multi-peer listeners retain the transport dispatcher.
 edit(main,'l,e := q.Listen(pc,t,config)','''tr:=&q.Transport{Conn:pc,NQDedicated:true}
         l,e := tr.Listen(t,config)''')
 edit(main, 'g0,r0,o0,i0 := q.LabCounts()', '''g0,r0,o0,i0 := q.LabCounts()
+    src0,held0,rearmed0:=q.LabSourceCounts()
     lists0,batches0,waits0:=q.LabTXCounts()
     writes0:=q.LabDirectCounts()
     poll0,hit0:=q.LabPollCounts()
@@ -127,11 +150,12 @@ edit(main, 'g0,r0,o0,i0 := q.LabCounts()', '''g0,r0,o0,i0 := q.LabCounts()
     cid0,backlog0,extra0:=q.NQReceiveCounts()
     direct0,single0:=q.NQGROPackets(),q.NQDirectSingles()''')
 edit(main, 'gs,gr,out,in:=q.LabCounts()', r'''gs,gr,out,in:=q.LabCounts()
+    sources,held,rearmed:=q.LabSourceCounts()
     lists,batches,waits:=q.LabTXCounts()
     polls,hits:=q.LabPollCounts()
     turns,packets,misses,redirects:=q.NQSocketCounts()
     cidBatches,behind,extraRX:=q.NQReceiveCounts()
-    fmt.Printf("SOCKET turns=%d loop_packets=%d empty_or_error=%d redirects=%d polls=%d hits=%d lists=%d batches=%d waits=%d inline_gso=%d cid_batches=%d backlog_handoffs=%d extra_rx=%d ingress_drops=%d\n",turns-turn0,packets-loop0,misses-miss0,redirects-redirect0,polls-poll0,hits-hit0,lists-lists0,batches-batches0,waits-waits0,q.LabDirectCounts()-writes0,cidBatches-cid0,behind-backlog0,extraRX-extra0,q.R1IngressDrops()-iDrops)
+    fmt.Printf("SOCKET turns=%d loop_packets=%d empty_or_error=%d redirects=%d polls=%d hits=%d lists=%d batches=%d waits=%d inline_gso=%d cid_batches=%d backlog_handoffs=%d extra_rx=%d ingress_drops=%d separate_src=%d held_wakes=%d rearmed=%d\n",turns-turn0,packets-loop0,misses-miss0,redirects-redirect0,polls-poll0,hits-hit0,lists-lists0,batches-batches0,waits-waits0,q.LabDirectCounts()-writes0,cidBatches-cid0,behind-backlog0,extraRX-extra0,q.R1IngressDrops()-iDrops,sources-src0,held-held0,rearmed-rearmed0)
     direct,singles:=q.NQGROPackets()-direct0,q.NQDirectSingles()-single0
     if !tx {
         fmt.Printf("NQPATH gro_packets=%d direct_singles=%d received_unique=%d\n",direct,singles,count/size)

@@ -34,7 +34,7 @@ func printVectors() {
 }
 
 type sealRecord struct {
-    raw []byte
+    raw,plain []byte
     h,width int
     pn protocol.PacketNumber
 }
@@ -69,12 +69,12 @@ func (w *LabTX) Stop(){
 
 // Called by the 1-RTT packer. Reserve the tag but don't publish any part of
 // the aggregate until Finish has protected every queued record.
-func LabQueue(s any, raw []byte, pn protocol.PacketNumber, h,width int) bool {
+func LabQueue(s any, raw,plain []byte, pn protocol.PacketNumber, h,width int) bool {
     a,ok:=s.(*updatableAEAD)
     if !ok || a.labWriter==nil || a.labWriter.buf==nil {return false}
     w:=a.labWriter
     n:=len(raw)+16
-    if n>cap(raw) || w.covered+n>len(w.buf) || &raw[0]!=&w.buf[w.covered] {
+    if len(plain)!=len(raw)-h || n>cap(raw) || w.covered+n>len(w.buf) || &raw[0]!=&w.buf[w.covered] {
         panic("non-contiguous QUIC aggregate")
     }
     w.covered+=n
@@ -85,7 +85,7 @@ func LabQueue(s any, raw []byte, pn protocol.PacketNumber, h,width int) bool {
     k:=a.sendAEAD.(*xorNonceAEAD)
     if w.key!=k || w.n==len(w.jobs) {w.flush();w.key=k}
     a.labSent(pn)
-    w.jobs[w.n]=sealRecord{raw[:n:n],h,width,pn}
+    w.jobs[w.n]=sealRecord{raw[:n:n],plain,h,width,pn}
     w.n++
     return true
 }
@@ -97,11 +97,11 @@ func (w *LabTX) flush(){
         j:=records[0]
         var nonce [8]byte
         binary.BigEndian.PutUint64(nonce[:],uint64(j.pn))
-        key.Seal(j.raw[j.h:j.h],nonce[:],j.raw[j.h:len(j.raw)-16],j.raw[:j.h])
+        key.Seal(j.raw[j.h:j.h],nonce[:],j.plain,j.raw[:j.h])
     } else {
         tick:=labstage.Start(15)
         for _,j:=range records {
-            w.vector.AddSeal(key.aead,key.nonceMask,uint64(j.pn),j.raw[:j.h],j.raw[j.h:])
+            w.vector.AddSealFrom(key.aead,key.nonceMask,uint64(j.pn),j.raw[:j.h],j.raw[j.h:],j.plain)
         }
         w.vector.Seal()
         w.vector.Reset()

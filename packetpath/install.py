@@ -569,6 +569,13 @@ replace(sent,'''if h.qlogger != nil {
 # Only a pure DATAGRAM vector can use scratch. Control and stream callbacks
 # may outlive the packer. A second DATAGRAM grows the vector normally.
 packer=q/'packet_packer.go'
+# Share the standard per-packet Seal and header protection sequence between
+# in-place packets and separate, immutable DATAGRAM plaintext.
+replace(packer,'_ = sealer.Seal(raw[payloadOffset:payloadOffset], raw[payloadOffset:], pn, raw[:payloadOffset])',
+        '''return p.encryptPacketFrom(raw,raw[payloadOffset:],sealer,pn,payloadOffset,pnLen)
+}
+func (p *packetPacker) encryptPacketFrom(raw, plain []byte, sealer sealer, pn protocol.PacketNumber, payloadOffset, pnLen protocol.ByteCount) []byte {
+    _ = sealer.Seal(raw[payloadOffset:payloadOffset], plain, pn, raw[:payloadOffset])''')
 replace(packer,'type packetPacker struct {','type packetPacker struct {\n\tr1Single [1]ackhandler.Frame')
 replace(packer,'pl.frames = append(pl.frames, ackhandler.Frame{Frame: f})',
         '''if !hasData && len(pl.frames)==0 && p.datagramQueue.r1TX.packing {
