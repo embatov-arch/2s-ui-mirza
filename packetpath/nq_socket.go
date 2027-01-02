@@ -13,6 +13,7 @@ import (
 type nqSocketReader interface {
     r1ReadyReader
     NQCanPoll() bool
+    NQBuffered() bool
     NQReadReady() (udp.Packet, bool)
 }
 
@@ -37,16 +38,55 @@ func (t *Transport) nqNewSocketTurn(conn udp.Conn,dedicated bool) *nqSocketTurn 
     return &nqSocketTurn{tr:t,reader:reader,returned:make(chan struct{},1)}
 }
 
-// Only short headers belonging to one active path can enter the loop.
-// CID retirement, different paths and non-QUIC input go to the listener.
+var nqCIDBatches, nqBehindQueue, nqExtraRX atomic.Uint64
+
+func NQReceiveCounts() (uint64,uint64,uint64) {
+    return nqCIDBatches.Load(),nqBehindQueue.Load(),nqExtraRX.Load()
+}
+
+// A peer can rotate its destination CID in the middle of a GRO or
+// recvmmsg batch. Verify every run against the live transport map.
+// A retired CID, long header or different path goes to normal dispatch.
 func (d *nqSocketTurn) receiver(group []udp.Packet) *pathReceiver {
-    if len(group)==0 || r1ShortRun(group,d.tr.connIDLen)!=len(group) {return nil}
-    id,err:=wire.ParseConnectionID(group[0].Data,d.tr.connIDLen)
-    if err!=nil {return nil}
-    handler,_:=(*packetHandlerMap)(d.tr).Get(id)
-    owner,ok:=handler.(interface{nqReceiver() *pathReceiver})
-    if !ok {return nil}
-    return owner.nqReceiver()
+    var receiver *pathReceiver
+    rotated:=false
+    for len(group)>0 {
+        n:=r1ShortRun(group,d.tr.connIDLen)
+        if n==0 {return nil}
+        id,err:=wire.ParseConnectionID(group[0].Data,d.tr.connIDLen)
+        if err!=nil {return nil}
+        handler,_:=(*packetHandlerMap)(d.tr).Get(id)
+        owner,ok:=handler.(interface{nqReceiver() *pathReceiver})
+        if !ok {return nil}
+        r:=owner.nqReceiver()
+        if r==nil || (receiver!=nil && receiver!=r) {return nil}
+        if receiver!=nil {rotated=true}
+        receiver=r
+        group=group[n:]
+    }
+    if rotated {nqCIDBatches.Add(1)}
+    return receiver
+}
+
+// Continue only when the previous vector was delivered to an active
+// DATAGRAM consumer and the dedicated reader still owns buffered data.
+// Do not poll for more traffic or delay scheduled application writes.
+const nqMaxRXVectors = 4
+
+func (c *Conn) nqContinueRX(budget int) bool {
+    if budget>=nqMaxRXVectors*maxPacketsToProcess || !c.handshakeConfirmed ||
+        !c.config.EnableDatagrams || !c.datagramQueue.r1RX.fullVector ||
+        len(c.sendingScheduled)>0 {return false}
+    q:=&c.receivedPackets
+    q.mx.Lock()
+    d:=q.nqSocket
+    ready:=d!=nil && d.n==0 && q.nqEmptyLocked() && d.reader.NQBuffered()
+    q.mx.Unlock()
+    if ready {
+        c.datagramQueue.r1RX.fullVector=false
+        nqExtraRX.Add(1)
+    }
+    return ready
 }
 
 // Publish the first packet under the same lock as the ordinary receive
@@ -58,11 +98,15 @@ func (d *nqSocketTurn) offer(p udp.Packet) bool {
     if r==nil {d.group[0]=udp.Packet{};return false}
     q:=&r.receivedPackets
     q.mx.Lock()
-    if !q.nqEnabled || q.active!=r || q.nqSocket!=nil || !q.nqEmptyLocked() {
+    if !q.nqEnabled || q.active!=r || q.nqSocket!=nil {
         q.mx.Unlock()
         d.group[0]=udp.Packet{}
         return false
     }
+    // After a redirect the dispatcher may already have queued a prefix.
+    // Park the sole reader here instead of feeding the queue until full.
+    // r1Take drains that prefix before touching this socket cursor.
+    if !q.nqEmptyLocked() {nqBehindQueue.Add(1)}
     d.n=1
     q.nqSocket=d
     q.mx.Unlock()
@@ -119,8 +163,8 @@ func (q *receivedPacketQueue) nqStopLocked() {
     }
 }
 
-// An unconsumed first packet precedes the remaining main queue. Keep its
-// path identity even if a path switch wins the race against the handoff.
+// Called after moving the older GRO and main queue prefix to the side
+// queue. The parked socket packet is last on the previous path.
 func (q *receivedPacketQueue) nqSwitchLocked(prev *pathReceiver) {
     if d:=q.nqSocket;d!=nil {
         if d.n!=0 {
@@ -134,7 +178,7 @@ func (q *receivedPacketQueue) nqSwitchLocked(prev *pathReceiver) {
 
 // Only Conn.run calls take, SwapActive, park and Clear. One nonblocking
 // refill per receive pass, then drain only data already in userspace.
-// QUIC's usual ACK budget, timers and write turn are kept intact.
+// Extra GRO vectors consume only entries already buffered in userspace.
 func (d *nqSocketTurn) take(q *receivedPacketQueue,active *pathReceiver,dst []r1Input) int {
     n:=d.n
     if n==0 && len(dst)==maxPacketsToProcess {

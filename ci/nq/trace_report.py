@@ -40,6 +40,8 @@ for d in ('UP','DN'):
         print(f'{d} {role} connection-loop packets={packets} packets/turn={packets/max(1,turns):.1f} redirects={counts["redirects"]}')
         if role=='rx' and packets==0:
             raise RuntimeError(f'{d}: no packets processed in the dedicated socket loop')
+    rx=socket_counts[d,'rx']
+    print(f'{d} RX same_path_cid_batches={rx["cid_batches"]} backlog_handoffs={rx["backlog_handoffs"]} extra_buffered_passes={rx["extra_rx"]} ingress_drops={rx["ingress_drops"]} socket_turns/1000_delivered={1000*rx["turns"]/delivered["NQ",d]:.3f}')
     tx=socket_counts[d,'tx']
     batches,lists=tx['batches'],tx['lists']
     if not 0<lists<=batches<=4*lists:

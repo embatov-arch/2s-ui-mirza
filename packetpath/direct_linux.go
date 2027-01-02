@@ -27,6 +27,11 @@ func (c *oobConn) NQCanPoll() bool {
     return native && c.r1!=nil && !c.r1.expand && c.r1ReadErr==nil
 }
 
+func (c *oobConn) NQBuffered() bool {
+    return c.NQCanPoll() && (c.r1.step>0 ||
+        (int(c.readPos)<len(c.messages) && c.messages[c.readPos].N>0))
+}
+
 func (c *oobConn) NQReadReady() (Packet,bool) {
     if !c.NQCanPoll() {return Packet{},false}
     if c.r1.step>0 {return c.r1.take(c),true}

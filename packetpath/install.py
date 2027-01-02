@@ -304,8 +304,7 @@ replace(incoming,'q.main.Len() >= protocol.MaxConnUnprocessedPackets',
         'q.main.Len()+q.nqGRO.Len() >= protocol.MaxConnUnprocessedPackets')
 replace(incoming,'return q.main.Empty() && q.side.Empty()', 'return q.nqEmptyLocked()')
 replace(incoming,'''for !q.main.Empty() {
-		q.side.PushBack''','''q.nqSwitchLocked(prev)
-    for q.nqGRO.Len()>0 {
+		q.side.PushBack''','''for q.nqGRO.Len()>0 {
         q.side.PushBack(sidePacket{receivedPacket:r1Incoming(q.nqGRO.Pop()),source:prev})
     }
     for !q.main.Empty() {
@@ -317,6 +316,9 @@ replace(incoming,'''for !q.main.Empty() {
     }
     for !q.main.Empty() {
 		p := q.main.PopFront()''')
+replace(incoming,'q.active = active\n\treturn prev','''q.nqSwitchLocked(prev)
+    q.active = active
+    return prev''')
 replace(incoming,'if source == q.active {','''return q.r1PushLocked(p,source)
 }
 func (q *receivedPacketQueue) r1PushLocked(p receivedPacket,source *pathReceiver) bool {
@@ -364,8 +366,8 @@ replace(conn,'if !shouldProceedImmediately {','''if nqTurn {
         if !shouldProceedImmediately {
             if c.handshakeConfirmed && c.config.EnableDatagrams {c.receivedPackets.nqPark()}''')
 
-# A single owner runs the packet loop. Preserve the existing ACK budget,
-# keep handshakes interruptible, and return a detached suffix on error.
+# Keep each receive vector at 32 entries. Only a dedicated reader with
+# buffered DATAGRAM traffic can drain more vectors before the write turn.
 replace(conn,'''for range maxPacketsToProcess {
 		p, path, ok := c.receivedPackets.Pop()
 		if !ok {
@@ -375,12 +377,18 @@ replace(conn,'''for range maxPacketsToProcess {
     if c.config.EnableDatagrams { c.datagramQueue.r1BeginReceive() }
     if c.handshakeComplete && c.config.EnableDatagrams {
         c.datagramQueue.r1RX.collect=true
+        c.datagramQueue.r1RX.fullVector=false
         defer c.datagramQueue.r1EndReceive()
         defer c.frameParser.R1EndDatagrams()
     }
-    for i:=range maxPacketsToProcess {
+    budget:=maxPacketsToProcess
+    for i:=0; ; i++ {
+        if i==budget {
+            if !c.nqContinueRX(budget) {break}
+            budget+=maxPacketsToProcess
+        }
         if next==count {
-            width:=maxPacketsToProcess-i
+            width:=budget-i
             if !c.handshakeComplete {width=1}
             count=c.receivedPackets.r1Take(items[:width])
             if count==0 {return wasProcessed,nil}

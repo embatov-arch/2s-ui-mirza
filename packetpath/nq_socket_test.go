@@ -15,6 +15,7 @@ type nqTestSocket struct {
     failed bool
 }
 
+func (s *nqTestSocket) NQBuffered() bool {return !s.failed && len(s.ready)>0}
 func (s *nqTestSocket) NQCanPoll() bool {return !s.failed}
 func (s *nqTestSocket) NQReadReady() (udp.Packet,bool) {
     s.polls++
@@ -103,6 +104,91 @@ func TestR1NQSocketReadFailure(t *testing.T) {
     if q.r1Take(items[:])!=0 {t.Fatal("read after failure")}
     finish()
     if q.nqSocket!=nil {t.Fatal("listener did not get deferred error")}
+}
+
+func TestR1NQSocketCIDRotation(t *testing.T) {
+    d,r,s:=nqSocketFixture(t)
+    // Distinct live IDs, same path. A foreign peer is covered separately.
+    d.tr.handlers[protocol.ParseConnectionID([]byte{2})]=r
+    s.ready=[]udp.Packet{r1TestInput(1,2),r1TestInput(2,3),r1TestInput(1,4)}
+    q:=&r.receivedPackets
+    finish:=nqTestOffer(t,d,r)
+    var items [maxPacketsToProcess]r1Input
+    n:=q.r1Take(items[:])
+    if n!=4 || q.nqSocket!=d || !q.Empty() {t.Fatal("CID rotation returned socket",n)}
+    for i,p:=range items[:n] {
+        if p.path!=activePathID || p.packet.data[2]!=byte(i+1) {t.Fatal("CID order",i)}
+    }
+    r1DiscardInputs(items[:n])
+    q.nqPark()
+    finish()
+    a,b:=r1TestInput(1,5),r1TestInput(2,6)
+    delete(d.tr.handlers,protocol.ParseConnectionID([]byte{2}))
+    if d.receiver([]udp.Packet{a,b})!=nil {t.Fatal("retired CID admitted")}
+    a.Buffer.Release()
+    b.Buffer.Release()
+}
+
+func TestR1NQSocketBacklog(t *testing.T) {
+    for _,migrate:=range []bool{false,true} {
+        d,r,_:=nqSocketFixture(t)
+        q:=&r.receivedPackets
+        before:=R1IngressDrops()
+        for i:=range protocol.MaxConnUnprocessedPackets {
+            if !q.Push(r1Incoming(r1TestInput(1,byte(i))),r) {t.Fatal("early overflow")}
+        }
+        finish:=nqTestOffer(t,d,r)
+        want:=pathID(activePathID)
+        if migrate {
+            q.SwapActive(&pathReceiver{Conn:r.Conn,id:9})
+            want=r.id
+        }
+        var items [maxPacketsToProcess]r1Input
+        seen:=0
+        for seen<protocol.MaxConnUnprocessedPackets+1 {
+            n:=q.r1Take(items[:])
+            if n==0 {t.Fatal("stranded prefix",seen)}
+            for _,p:=range items[:n] {
+                seq:=byte(seen)
+                if seen==protocol.MaxConnUnprocessedPackets {seq=1}
+                if p.packet.data[2]!=seq || p.path!=want {t.Fatal("reordered backlog",seen)}
+                seen++
+            }
+            r1DiscardInputs(items[:n])
+        }
+        q.nqPark()
+        finish()
+        if seen!=protocol.MaxConnUnprocessedPackets+1 || !q.Empty() || R1IngressDrops()!=before {
+            t.Fatal("lost or duplicated handoff",seen)
+        }
+    }
+}
+
+func TestR1NQSocketBoundedDrain(t *testing.T) {
+    d,r,s:=nqSocketFixture(t)
+    c:=r.Conn
+    c.config=&Config{EnableDatagrams:true}
+    c.handshakeConfirmed=true
+    c.datagramQueue=newDatagramQueue(func(){},nil,nil)
+    c.sendingScheduled=make(chan struct{},1)
+    finish:=nqTestOffer(t,d,r)
+    var items [maxPacketsToProcess]r1Input
+    if c.receivedPackets.r1Take(items[:])!=1 {t.Fatal("missing initial packet")}
+    r1DiscardInputs(items[:1])
+    c.datagramQueue.r1RX.fullVector=true
+    if c.nqContinueRX(maxPacketsToProcess) || s.polls!=0 {t.Fatal("polled for a future message")}
+    s.ready=[]udp.Packet{r1TestInput(1,2)}
+    c.sendingScheduled<-struct{}{}
+    if c.nqContinueRX(maxPacketsToProcess) {t.Fatal("ignored pending write")}
+    <-c.sendingScheduled
+    if c.nqContinueRX(nqMaxRXVectors*maxPacketsToProcess) {t.Fatal("ignored fairness limit")}
+    if !c.nqContinueRX(maxPacketsToProcess) || c.nqContinueRX(maxPacketsToProcess) {
+        t.Fatal("continuation must consume one delivery credit")
+    }
+    if c.receivedPackets.r1Take(items[:])!=1 {t.Fatal("lost buffered message")}
+    r1DiscardInputs(items[:1])
+    c.receivedPackets.nqPark()
+    finish()
 }
 
 func TestR1NQSocketMixedPeers(t *testing.T) {

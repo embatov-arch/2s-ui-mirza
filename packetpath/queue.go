@@ -306,6 +306,7 @@ type r1ReceiveWindow struct {
 	owners []*udp.PacketBuffer
 	borrowed int
 	collect bool
+    fullVector bool // connection loop only, reset before each receive pass
 	reader atomic.Pointer[r1DatagramReader]
 	scalarReaders int // protected by rcvMx
 }
@@ -332,6 +333,7 @@ func (h *datagramQueue) r1Publish() {
 	if d:=w.reader.Load(); d!=nil && d.active {
 		if d.ctx.Err()==nil {
 			err:=d.consume(w.batch())
+            if err==nil && len(group)==maxPacketsToProcess {w.fullVector=true}
 			w.reset()
 			if err!=nil { h.r1FinishReader(d,err) }
 			return
