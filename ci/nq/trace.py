@@ -28,7 +28,8 @@ names = dict(Pack='pack_single', Aggregate='pack_aggregate', Sent='sent_record',
              Ack='ack_process', Track='ack_track', Dispatch='datagram_dispatch',
              Large='handle_large', Small='handle_small', Unpack='unpack_inclusive',
              Submit='enqueue', Wait='queue_full_wait', Write='udp_write',
-             Read='readbatch_wait', Push='rx_push', Take='rx_dequeue', Verify='verify_delivery')
+             Read='readbatch_wait', Push='rx_push', Take='rx_dequeue', Verify='verify_delivery',
+             SealVector='seal_vector', OpenVector='open_vector', PrepareRX='prepare_rx_inclusive')
 # Reuse the same sampling and atomic counters, without cgo-specific fields.
 code = template[:template.index('var Native=')].replace('"os"', '')
 code += 'var Enabled atomic.Bool\nconst (\n'+ '\n'.join(names).replace('Pack','Pack=iota') + '\nStageCount\n)\n'

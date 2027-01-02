@@ -1,0 +1,100 @@
+//go:build amd64
+
+package aesgcm
+
+import (
+    "crypto/cipher"
+    "encoding/binary"
+)
+
+// Only independent, complete one-chunk 1-RTT records use this entry.
+// Go generates the record offsets in go_asm.h. No uintptr survives a call.
+type batchJob struct {
+    table, dst, src *byte
+    blocks int
+    state gcmState
+    flags int
+    valid bool
+    nonce [12]byte
+    ad [16]byte
+    plain []byte
+}
+
+//go:noescape
+func sealVector(rk *byte, jobs *batchJob, count int)
+
+//go:noescape
+func openVector(rk *byte, jobs *batchJob, count int)
+
+type Vector struct {
+    jobs [64]batchJob
+    key *gcmAsm
+    n int
+    rx bool
+}
+
+func (v *Vector) Reset() {
+    clear(v.jobs[:v.n])
+    v.key=nil
+    v.n=0
+}
+
+// TX uses one in-place slice including room for the tag. RX reads original
+// ciphertext into a private destination so speculative PN decoding can fail.
+func (v *Vector) add(a cipher.AEAD, iv [12]byte, pn uint64, ad, wire, plain []byte, rx bool) {
+    key,ok:=a.(*gcmAsm)
+    n:=len(wire)-gcmTagSize
+    if !ok || (v.key!=nil && (key!=v.key || v.rx!=rx)) || v.n>=len(v.jobs) ||
+       len(ad)<1 || len(ad)>16 || n<16 || n>1536 || (rx && len(plain)!=n) {
+        panic("invalid NQ VAES vector")
+    }
+    v.key=key
+    v.rx=rx
+    j:=&v.jobs[v.n]
+    v.n++
+    j.nonce=iv
+    binary.BigEndian.PutUint64(j.nonce[4:],binary.BigEndian.Uint64(iv[4:])^pn)
+    copy(j.ad[:],ad)
+    j.state.nonce=&j.nonce[0]
+    j.state.adp=&j.ad[0]
+    j.state.adBits=uint64(len(ad))*8
+    j.state.ctBits=uint64(n)*8
+    j.state.tagp=&wire[n]
+    j.flags=flagAD|flagInit|flagFinal
+    j.src=&wire[0]
+    j.dst=j.src
+    if rx {j.dst=&plain[0];j.plain=plain}
+    j.blocks=n/16
+    total:=j.blocks+2 // header and length
+    if rem:=n%16;rem!=0 {
+        j.flags|=flagTail
+        j.state.tailLen=rem
+        if rx {j.state.tailp=&wire[n-rem]} else {j.state.tailp=&wire[n-16]}
+        total++
+    }
+    j.table=&key.htable[(htableEntries-total)*16]
+}
+func (v *Vector) AddSeal(a cipher.AEAD, iv [12]byte, pn uint64, ad, wire []byte) {
+    v.add(a,iv,pn,ad,wire,nil,false)
+}
+func (v *Vector) AddOpen(a cipher.AEAD, iv [12]byte, pn uint64, ad, wire, plain []byte) {
+    if len(plain)==0 || inexactOverlap(plain,wire) || &plain[0]==&wire[0] {panic("overlapping open buffers")}
+    v.add(a,iv,pn,ad,wire,plain,true)
+}
+func (v *Vector) Seal() {
+    if v.rx || v.n==0 {panic("invalid seal vector")}
+    sealVector(&v.key.rk[0],&v.jobs[0],v.n)
+}
+func (v *Vector) Open() uint64 {
+    if !v.rx || v.n==0 {panic("invalid open vector")}
+    openVector(&v.key.rk[0],&v.jobs[0],v.n)
+    var valid uint64
+    for i:=range v.n {
+        j:=&v.jobs[i]
+        out:=j.plain
+        if !j.valid {clear(out);continue}
+        copy(out[j.blocks*16:],j.state.st[:j.state.tailLen])
+        valid|=uint64(1)<<i
+    }
+    return valid
+}

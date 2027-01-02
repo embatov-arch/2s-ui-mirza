@@ -61,6 +61,11 @@ for offset in (320,352,384,416):
     if n!=7:
         raise RuntimeError(f'round schedule drift: {offset}, {n}')
 asm=change(asm,'VAESENCLAST 448(AX)','VAESENCLAST 320(AX)',18)
+vectors=os.getenv('NQ_VECTORS')=='1'
+if vectors:
+    from vector import kernels,install
+    asm=kernels(asm,dst)
+    install(q,change)
 (dst/'gcm_amd64.s').write_text(asm)
 
 env=dict(os.environ,CGO_ENABLED='0',GOWORK='off')
@@ -71,6 +76,8 @@ go('test','-count=1','-v','-mod=mod','github.com/sagernet/quic-go/internal/labva
 suite=q/'internal/handshake/cipher_suite.go'
 meter=q/'internal/handshake/lab_meter.go'
 before,stats=suite.read_text(),meter.read_text()
+if vectors:
+    stats=change(stats,'labEnabled.Store(false)','labEnabled.Store(false)\n printVectors()')
 new=change(before,'import (','''import (
     "os"
     "sync/atomic"

@@ -13,7 +13,7 @@ git -C out/exciting checkout --detach FETCH_HEAD
 test "$(git -C out/exciting rev-parse HEAD)" = "$rev"
 python3 ci/nq/reference.py
 python3 ci/nq/trace.py
-python3 ci/nq/vaes.py
+NQ_VECTORS=1 python3 ci/nq/vaes.py
 mv out/pure-probe out/probe
 cflags=$(sed -n 's/^CGO_CFLAGS=//p' out/native.env)
 ldflags=$(sed -n 's/^CGO_LDFLAGS=//p' out/native.env)
@@ -21,8 +21,9 @@ cc -O3 -g -no-pie -Inative/modules/mirzaquic/transport $cflags out/meter-peer.c 
 {
   lscpu | grep -E '^Model name|^CPU\(s\):'
   echo 'Linux IPv4, unique DATAGRAM payload 1100 B, 32 per submission, 3s/direction, GSO/GRO, no cap.'
-  echo 'NQ VAES CGO_ENABLED=0 Reno, ngtcp2 BoringSSL CUBIC with padding.'
+  echo 'NQ VAES batch CGO_ENABLED=0 Reno, ngtcp2 BoringSSL CUBIC with padding.'
   echo 'STAGE is sampled elapsed time. Nested stages overlap. Socket reads and queue waits may sleep.'
+  echo 'VECTOR counts group calls. NQ scalar seal/open meters cover exceptions only. Compare total CPU per delivered packet.'
   for label in NQ ngtcp2; do
     echo "ENGINE $label"
     mode=quic

@@ -1,0 +1,151 @@
+//go:build amd64
+
+package aesgcm
+
+import (
+    "bytes"
+    "crypto/aes"
+    "crypto/cipher"
+    "crypto/rand"
+    "encoding/binary"
+    "testing"
+    "syscall"
+)
+
+// Vary tail, header, packet number, group width and key. Compare to the
+// standard library, independently of the scalar VAES implementation.
+func TestQUICVectorInterop(t *testing.T) {
+    var v Vector
+    for _,count:=range []int{2,3,7,16,31,32,63,64} {
+        key:=make([]byte,16)
+        rand.Read(key)
+        var iv [12]byte
+        rand.Read(iv[:])
+        block,err:=aes.NewCipher(key)
+        if err!=nil {t.Fatal(err)}
+        ref,err:=cipher.NewGCM(block)
+        if err!=nil {t.Fatal(err)}
+        fast,err:=New(key)
+        if err!=nil {t.Fatal(err)}
+        type record struct {
+            ad,body,wire,want,out []byte
+            pn uint64
+        }
+        records:=make([]record,count)
+        sizes:=[]int{16,17,31,32,33,127,128,255,256,257,1101,1200,1418,1535,1536}
+        for i:=range records {
+            j:=&records[i]
+            n:=sizes[i%len(sizes)]
+            if i>=len(sizes) {n=1088+i%16}
+            j.ad=make([]byte,i%16+1)
+            j.body=make([]byte,n)
+            rand.Read(j.ad);rand.Read(j.body)
+            j.pn=uint64(1)<<35+uint64(i*3+1)
+            nonce:=iv
+            var num [8]byte
+            binary.BigEndian.PutUint64(num[:],j.pn)
+            for k,b:=range num {nonce[4+k]^=b}
+            j.want=ref.Seal(nil,nonce[:],j.body,j.ad)
+            j.wire=make([]byte,n+16)
+            copy(j.wire,j.body)
+            v.AddSeal(fast,iv,j.pn,j.ad,j.wire)
+        }
+        v.Seal()
+        v.Reset()
+        for i,j:=range records {
+            if !bytes.Equal(j.wire,j.want){t.Fatalf("seal mismatch count=%d slot=%d",count,i)}
+        }
+        for _,bad:=range []int{-1,0,count/2,count-1} {
+            for i:=range records {
+                j:=&records[i]
+                copy(j.wire,j.want)
+                if i==bad {j.wire[len(j.wire)-1]^=1}
+                j.out=bytes.Repeat([]byte{0xaa},len(j.body))
+                v.AddOpen(fast,iv,j.pn,j.ad,j.wire,j.out)
+            }
+            valid:=v.Open()
+            v.Reset()
+            for i,j:=range records {
+                ok:=valid&(uint64(1)<<i)!=0
+                if i==bad {
+                    if ok || !bytes.Equal(j.out,make([]byte,len(j.body))) {t.Fatal("invalid slot was not rejected and cleared",i)}
+                } else if !ok || !bytes.Equal(j.out,j.body) || !bytes.Equal(j.wire,j.want) {
+                    t.Fatalf("open mismatch count=%d bad=%d index=%d",count,bad,i)
+                }
+            }
+        }
+        for i:=range records {
+            j:=&records[i]
+            copy(j.wire,j.want)
+            if i==0 {j.ad[0]^=1} else {j.pn++}
+            v.AddOpen(fast,iv,j.pn,j.ad,j.wire,j.out)
+        }
+        if v.Open()!=0 {t.Fatal("modified header or packet number accepted")}
+        v.Reset()
+    }
+}
+
+// Same traffic shape and CPU for both VAES entry points. Includes descriptor
+// preparation and reset. Excludes the QUIC stack, HP and delivery copy, which
+// are charged separately in the end-to-end NQ vs ngtcp2 run.
+func TestQUICVectorCPU(t *testing.T) {
+    const width,rounds,size=32,4096,1101
+    var key [16]byte
+    var iv [12]byte
+    rand.Read(key[:])
+    rand.Read(iv[:])
+    a,err:=New(key[:])
+    if err!=nil {t.Fatal(err)}
+    var ad [width][11]byte
+    var wire [width][size+16]byte
+    var out [width][size]byte
+    var v Vector
+    clock:=func()int64{
+        var u syscall.Rusage
+        if err:=syscall.Getrusage(syscall.RUSAGE_SELF,&u);err!=nil {t.Fatal(err)}
+        return u.Utime.Nano()+u.Stime.Nano()
+    }
+    for i:=range width {rand.Read(ad[i][:]);rand.Read(wire[i][:size])}
+    nonce:=func(pn uint64)[12]byte{
+        b:=iv
+        binary.BigEndian.PutUint64(b[4:],binary.BigEndian.Uint64(iv[4:])^pn)
+        return b
+    }
+    measure:=func(op string, single,group func(int)){
+        var costs [2]int64
+        // Reverse the order halfway to balance warm-up.
+        for pass,which:=range []int{0,1,1,0} {
+            f:=single
+            if which==1 {f=group}
+            start:=clock()
+            for j:=range rounds/2 {f((pass*rounds/2+j+1)*width)}
+            costs[which]+=clock()-start
+        }
+        t.Logf("NQ_VAES_CPU %s width=%d scalar_ns=%.1f vector_ns=%.1f",op,width,
+            float64(costs[0])/(width*rounds),float64(costs[1])/(width*rounds))
+    }
+    measure("seal",func(base int){
+        for i:=range width {
+            n:=nonce(uint64(base+i))
+            a.Seal(wire[i][:0],n[:],wire[i][:size],ad[i][:])
+        }
+    },func(base int){
+        for i:=range width {v.AddSeal(a,iv,uint64(base+i),ad[i][:],wire[i][:])}
+        v.Seal()
+        v.Reset()
+    })
+    for i:=range width {
+        n:=nonce(uint64(i))
+        a.Seal(wire[i][:0],n[:],wire[i][:size],ad[i][:])
+    }
+    measure("open",func(_ int){
+        for i:=range width {
+            n:=nonce(uint64(i))
+            if _,err:=a.Open(out[i][:0],n[:],wire[i][:],ad[i][:]);err!=nil {t.Fatal(err)}
+        }
+    },func(_ int){
+        for i:=range width {v.AddOpen(a,iv,uint64(i),ad[i][:],wire[i][:],out[i][:])}
+        if v.Open()!=uint64(1)<<width-1 {t.Fatal("authentication failure")}
+        v.Reset()
+    })
+}

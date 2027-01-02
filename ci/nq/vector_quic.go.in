@@ -1,0 +1,205 @@
+package handshake
+
+import (
+    "bytes"
+    "encoding/binary"
+    "fmt"
+    "sync/atomic"
+
+    "github.com/sagernet/quic-go/internal/labstage"
+    vaes "github.com/sagernet/quic-go/internal/labvaes"
+    "github.com/sagernet/quic-go/internal/protocol"
+)
+
+// Count assembly entries separately from scalar Seal/Open and header masks.
+// Only a vector with at least two records counts as batched work.
+type vectorStats struct {calls,packets,used atomic.Uint64}
+var vectors [2]vectorStats
+
+func recordVector(side,n int) {
+    if !labEnabled.Load(){return}
+    labVAESSamples.Add(1)
+    vectors[side].calls.Add(1)
+    vectors[side].packets.Add(uint64(n))
+}
+func printVectors() {
+    for i,op:=range []string{"seal","open"} {
+        s:=&vectors[i]
+        n:=s.calls.Load()
+        if n==0 {continue}
+        count:=s.packets.Load()
+        fmt.Printf("VECTOR %s calls=%d packets=%d used=%d packets_per_call=%.2f\n",
+            op,n,count,s.used.Load(),float64(count)/float64(n))
+    }
+}
+
+type sealRecord struct {
+    raw []byte
+    h,width int
+    pn protocol.PacketNumber
+}
+type LabTX struct {
+    key *xorNonceAEAD
+    owner *updatableAEAD
+    vector vaes.Vector
+    jobs [64]sealRecord
+    n int
+    buf []byte
+    covered int
+}
+
+func LabBegin(s ShortHeaderSealer) *LabTX {
+    a,ok:=s.(*updatableAEAD)
+    if !ok || !useVAES {return nil}
+    k,ok:=a.sendAEAD.(*xorNonceAEAD)
+    if !ok {return nil}
+    if _,ok=k.aead.(interface{LabVAES()});!ok{return nil}
+    if a.labWriter==nil {a.labWriter=&LabTX{owner:a}}
+    return a.labWriter
+}
+func (w *LabTX) Start(b []byte) {
+    if w!=nil {w.buf=b[:cap(b)];w.covered=0}
+}
+func (w *LabTX) Stop(){
+    if w==nil{return}
+    clear(w.jobs[:w.n])
+    w.vector.Reset()
+    w.n=0;w.key=nil;w.buf=nil;w.covered=0
+}
+
+// Called by the 1-RTT packer. Reserve the tag but don't publish any part of
+// the aggregate until Finish has protected every queued record.
+func LabQueue(s any, raw []byte, pn protocol.PacketNumber, h,width int) bool {
+    a,ok:=s.(*updatableAEAD)
+    if !ok || a.labWriter==nil || a.labWriter.buf==nil {return false}
+    w:=a.labWriter
+    n:=len(raw)+16
+    if n>cap(raw) || w.covered+n>len(w.buf) || &raw[0]!=&w.buf[w.covered] {
+        panic("non-contiguous QUIC aggregate")
+    }
+    w.covered+=n
+    if h<1 || h>16 || len(raw)-h<16 || len(raw)-h>1536 || width<1 || width>4 || width>=h {
+        w.flush()
+        return false
+    }
+    k:=a.sendAEAD.(*xorNonceAEAD)
+    if w.key!=k || w.n==len(w.jobs) {w.flush();w.key=k}
+    a.labSent(pn)
+    w.jobs[w.n]=sealRecord{raw[:n:n],h,width,pn}
+    w.n++
+    return true
+}
+func (w *LabTX) flush(){
+    if w.n==0{return}
+    key:=w.key
+    records:=w.jobs[:w.n]
+    if w.n==1 {
+        j:=records[0]
+        var nonce [8]byte
+        binary.BigEndian.PutUint64(nonce[:],uint64(j.pn))
+        key.Seal(j.raw[j.h:j.h],nonce[:],j.raw[j.h:len(j.raw)-16],j.raw[:j.h])
+    } else {
+        tick:=labstage.Start(15)
+        for _,j:=range records {
+            w.vector.AddSeal(key.aead,key.nonceMask,uint64(j.pn),j.raw[:j.h],j.raw[j.h:])
+        }
+        w.vector.Seal()
+        w.vector.Reset()
+        labstage.End(labstage.SealVector,tick,w.n)
+        recordVector(0,w.n)
+        if labEnabled.Load(){vectors[0].used.Add(uint64(w.n))}
+    }
+    for _,j:=range records {
+        pos:=j.h-j.width
+        w.owner.headerEncrypter.EncryptHeader(j.raw[pos+4:pos+20],&j.raw[0],j.raw[pos:j.h])
+    }
+    clear(records)
+    w.n=0
+}
+func (w *LabTX) Finish(size int) {
+    if w==nil{return}
+    if w.covered!=size {panic("incomplete QUIC vector")}
+    w.flush()
+    w.Stop()
+}
+
+// Decode only a copy of the short header and its sample. Original
+// ciphertext remains available for a changed PN prediction or key phase.
+type labResult struct {
+    wire,plain []byte
+    pn protocol.PacketNumber
+    h int
+    key *xorNonceAEAD
+}
+type LabRX struct {
+    owner *updatableAEAD
+    key *xorNonceAEAD
+    vector vaes.Vector
+    entries [32]labResult
+    data [32][1536]byte
+    n,used int
+    valid uint64
+}
+func LabReader(o ShortHeaderOpener) *LabRX {
+    a,ok:=o.(*updatableAEAD)
+    if !ok || !useVAES{return nil}
+    k,ok:=a.rcvAEAD.(*xorNonceAEAD)
+    if !ok{return nil}
+    if _,ok=k.aead.(interface{LabVAES()});!ok{return nil}
+    if a.labReader==nil {a.labReader=&LabRX{owner:a}}
+    r:=a.labReader
+    r.key=k
+    return r
+}
+func (r *LabRX) Input(data []byte) []byte {
+    b:=r.data[r.n][:len(data)]
+    copy(b[:48],data[:48])
+    return b
+}
+func (r *LabRX) Push(wire,work []byte,h int,pn protocol.PacketNumber,kp protocol.KeyPhaseBit) bool {
+    if kp!=r.owner.keyPhase.Bit() || h<1 || h>16 || h+32>len(wire) {return false}
+    plain:=work[:len(wire)-16]
+    r.entries[r.n]=labResult{wire,plain,pn,h,r.key}
+    r.n++
+    return true
+}
+func (r *LabRX) Run() {
+    if r.n<2 {return}
+    tick:=labstage.Start(15)
+    for _,x:=range r.entries[:r.n] {
+        r.vector.AddOpen(r.key.aead,r.key.nonceMask,uint64(x.pn),x.plain[:x.h],x.wire[x.h:],x.plain[x.h:])
+    }
+    r.valid=r.vector.Open()
+    r.vector.Reset()
+    labstage.End(labstage.OpenVector,tick,r.n)
+    recordVector(1,r.n)
+}
+func (r *LabRX) Select(i int) {
+    r.owner.labCurrent=nil
+    if i<r.n && r.valid&(uint64(1)<<i)!=0 {r.owner.labCurrent=&r.entries[i]}
+}
+func (r *LabRX) Reset(){
+    if r==nil{return}
+    if labEnabled.Load() && r.used>0 {vectors[1].used.Add(uint64(r.used))}
+    r.owner.labCurrent=nil
+    clear(r.entries[:r.n])
+    r.n=0;r.used=0;r.valid=0;r.key=nil
+}
+func LabRestoreHeader(o ShortHeaderOpener,data []byte) bool {
+    a,ok:=o.(*updatableAEAD)
+    if !ok{return false}
+    x:=a.labCurrent
+    if x==nil || x.key!=a.rcvAEAD || len(data)!=len(x.wire) || &data[0]!=&x.wire[0] {return false}
+    copy(data[:x.h],x.plain[:x.h])
+    return true
+}
+func (a *updatableAEAD) labOpen(dst,src []byte,pn protocol.PacketNumber,ad []byte) ([]byte,error) {
+    x:=a.labCurrent
+    a.labCurrent=nil
+    if x!=nil && a.rcvAEAD==x.key && x.pn==pn && len(ad)==x.h &&
+        len(src)==len(x.wire)-x.h && &src[0]==&x.wire[x.h] && bytes.Equal(ad,x.plain[:x.h]) {
+        a.labReader.used++
+        return append(dst,x.plain[x.h:]...),nil
+    }
+    return a.rcvAEAD.Open(dst,a.nonceBuf[:],src,ad)
+}
