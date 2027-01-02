@@ -71,6 +71,31 @@ func (c *oobConn) enableR1GRO() {
 	}
 }
 
+// Materialize independent views from the reserved GRO block, advancing
+// the shared cursor once per vector. Never read more from the socket here.
+func (g *groInput) drainShared(dst []Packet) int {
+    block,step,p:=g.shared,g.step,g.pending
+    data:=p.Data
+    n:=min(len(dst),(len(data)+step-1)/step)
+    views:=block.views[g.index:g.index+n]
+    for i:=range n {
+        off:=i*step
+        end:=min(len(data),off+step)
+        p.Data=data[off:end:end]
+        p.Buffer=&views[i]
+        *p.Buffer=PacketBuffer{Data:p.Data,refCount:1,r1Owner:block}
+        dst[i]=p
+    }
+    if n*step>=len(data) {
+        g.pending=Packet{}
+        g.step,g.index,g.shared=0,0,nil
+    } else {
+        g.index+=n
+        g.pending.Data=data[n*step:]
+    }
+    return n
+}
+
 func (g *groInput) take(c *oobConn) Packet {
 	p := g.pending
 	n := min(g.step,len(p.Data))
@@ -151,8 +176,12 @@ func (c *oobConn) R1DrainReady(dst []Packet) int {
 	n := 0
 	for n < len(dst) {
 		if g := c.r1; g != nil && g.step != 0 {
-			dst[n] = g.take(c)
-			n++
+            if g.shared!=nil {
+                n+=g.drainShared(dst[n:])
+            } else {
+                dst[n]=g.take(c)
+                n++
+            }
 			continue
 		}
 		pos := int(c.readPos)

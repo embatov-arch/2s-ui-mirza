@@ -78,15 +78,13 @@ func r1DispatchBatch(batch quic.R1ReceivedBatch, lookup r1Lookup) error {
 	return nil
 }
 
-// One bounded inbox per session in place of the per-packet channel. A full
-// QUIC drain fits in an empty inbox. The producer never waits for a reader.
-// Exactly one readiness token represents a nonempty inbox, including when
-// a scalar reader leaves a suffix for another reader.
+// Drain a ready prefix without a channel round trip. A notification
+// grants no ownership: another reader may take the prefix before we resume.
 type r1Inbox struct {
 	mu sync.Mutex
 	ready chan struct{}
 	ring [quic.R1ReceiveCapacity]*udpMessage
-	head, count int
+	head, count, waiting int
 }
 
 func (c *udpPacketConn) enqueue(group []*udpMessage) {
@@ -101,7 +99,7 @@ func (c *udpPacketConn) enqueue(group []*udpMessage) {
 	tail := (q.head+q.count)%len(q.ring)
 	k := copy(q.ring[tail:], group[:n])
 	copy(q.ring[:], group[k:n])
-	if q.count == 0 && n > 0 { q.signal() }
+	if q.count == 0 && n > 0 && q.waiting>0 { q.signal() }
 	q.count += n
 	q.mu.Unlock()
 	if n < len(group) {
@@ -126,12 +124,34 @@ func (q *r1Inbox) discard() {
 
 func (c *udpPacketConn) take(out []*udpMessage) (int, error) {
 	q := &c.rx
-	select {
-	case <-c.ctx.Done(): return 0, io.ErrClosedPipe
-	case <-c.readDeadline.Wait(): return 0, os.ErrDeadlineExceeded
-	case <-q.ready:
-	}
-	q.mu.Lock()
+    if len(out)==0 {return 0,io.ErrShortBuffer}
+    for {
+        deadline:=c.readDeadline.Wait()
+        select {
+        case <-c.ctx.Done(): return 0,io.ErrClosedPipe
+        case <-deadline: return 0,os.ErrDeadlineExceeded
+        default:
+        }
+        q.mu.Lock()
+        if q.count!=0 {break}
+        q.waiting++
+        q.mu.Unlock()
+        var err error
+        select {
+        case <-c.ctx.Done():err=io.ErrClosedPipe
+        case <-deadline:err=os.ErrDeadlineExceeded
+        case <-q.ready:
+        }
+        q.mu.Lock()
+        q.waiting--
+        if err!=nil {
+            if q.waiting>0 && q.count>0 {q.signal()}
+            q.mu.Unlock()
+            return 0,err
+        }
+        if q.count!=0 {break}
+        q.mu.Unlock()
+    }
 	n := min(len(out), q.count)
 	k := copy(out[:n], q.ring[q.head:])
 	copy(out[k:n], q.ring[:n-k])
@@ -139,9 +159,8 @@ func (c *udpPacketConn) take(out []*udpMessage) (int, error) {
 	clear(q.ring[:n-k])
 	q.head = (q.head+n)%len(q.ring)
 	q.count -= n
-	if q.count > 0 { q.signal() }
-	q.mu.Unlock()
-	if n == 0 { return 0, io.ErrClosedPipe } // closed during the handoff
+	if q.waiting>0 && q.count>0 {q.signal()}
+    q.mu.Unlock()
 	return n, nil
 }
 

@@ -68,7 +68,58 @@ func (c *udpPacketConn) R1WriteBatch(data [][]byte, dst M.Socksaddr) error {
 	if len(data) == 0 { return nil }
 	if c.ctx.Err() != nil { return net.ErrClosed }
 	@STREAM@
-	return c.r1WriteBatch(data, dst, c.quicConn.R1DatagramLimit(), c.quicConn.R1QueueDatagrams)
+	return c.r1SendReady(data,dst,c.quicConn.R1DatagramLimit,c.quicConn.R1TryProduceDatagrams,c.quicConn.R1QueueDatagrams)
+}
+
+// Only lend input already present in this call. No socket read or
+// queue submission on the QUIC goroutine.
+func (c *udpPacketConn) r1SendReady(data [][]byte,dst M.Socksaddr,limit func()int,
+	produce func(context.Context,func(int)(quic.R1DatagramBatch,error))(bool,error),
+	submit func(context.Context,quic.R1DatagramBatch)(int,error)) error {
+	if len(data)<2 {return c.r1WriteBatch(data,dst,limit(),submit)}
+	h,err:=c.r1Header(dst)
+	if err!=nil {return err}
+	offset:=0
+	accepted,err:=produce(c.ctx,func(budget int)(quic.R1DatagramBatch,error){
+		n,total:=0,0
+		for n<quic.R1ProducerCapacity && offset+n<len(data) {
+			size:=len(data[offset+n])
+			if size>r1MaxUDP || h.parts(size,budget)!=1 {break}
+			total+=size
+			n++
+		}
+		if n==0 {return quic.R1DatagramBatch{},nil}
+		frames:=c.r1PackRun(h,data[offset:offset+n],1,total,budget)
+		offset+=n
+		if offset==len(data) {frames.FinishProducer()}
+		return frames,nil
+	})
+	if err!=nil {return err}
+	if accepted && offset!=0 {
+		r1Datagrams.Sent(offset,offset)
+		r1Datagrams.LoopSent.Add(uint64(offset))
+		data=data[offset:]
+	}
+	if len(data)==0 {return nil}
+	// An active producer, a pre-handshake write or a fragmented suffix
+	// uses bounded admission without retrying any accepted vector.
+	return c.r1WriteBatch(data,dst,limit(),submit)
+}
+
+func (c *udpPacketConn) r1PackRun(h *r1Header,data [][]byte,parts,total,limit int) quic.R1DatagramBatch {
+	frames := quic.NewR1PackedBatch(len(data)*parts, total + len(data)*(len(h.first)+(parts-1)*len(h.rest)))
+	base := c.packetId.Add(uint32(len(data))) - uint32(len(data))
+	for i, payload := range data {
+		id := uint16(base + uint32(i) + 1)
+		header := h.first
+		for part:=0; part<parts; part++ {
+			size := min(len(payload), limit-len(header))
+			frame := frames.AppendParts(header, payload[:size])
+			r1SetFragment(frame, payload[:size], id, part, parts)
+			header, payload = h.rest, payload[size:]
+		}
+	}
+	return frames
 }
 
 // QUIC supplies the negotiated, path-dependent DATAGRAM payload budget.
@@ -91,18 +142,7 @@ func (c *udpPacketConn) r1WriteBatch(data [][]byte, dst M.Socksaddr, limit int,
 			used++
 		}
 
-		frames := quic.NewR1PackedBatch(used*parts, total + used*(len(h.first)+(parts-1)*len(h.rest)))
-		base := c.packetId.Add(uint32(used)) - uint32(used)
-		for i, payload := range data[:used] {
-			id := uint16(base + uint32(i) + 1)
-			header := h.first
-			for part:=0; part<parts; part++ {
-				size := min(len(payload), limit-len(header))
-				frame := frames.AppendParts(header, payload[:size])
-				r1SetFragment(frame, payload[:size], id, part, parts)
-				header, payload = h.rest, payload[size:]
-			}
-		}
+		frames := c.r1PackRun(h,data[:used],parts,total,limit)
 
 		// A smaller limit is reported only before ANY frame was admitted.
 		// A partially committed write always returns an error, never a retry.

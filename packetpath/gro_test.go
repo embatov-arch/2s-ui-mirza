@@ -168,3 +168,30 @@ func TestR1GROConcurrentRelease(t *testing.T){
  if b.r1Pins.Load()!=1{t.Fatal("lost QUIC pin")}
  b.Release()
 }
+
+func TestR1GROSharedVectors(t *testing.T) {
+	block:=new(r1GROBlock)
+	block.left.Store(64)
+	const stride=101
+	const size=63*stride+17
+	for i:=range size {block.data[i]=byte(i/stride)}
+	g:=&groInput{shared:block,step:stride,pending:Packet{Data:block.data[:size:size],ECN:1}}
+	c:=&oobConn{r1:g}
+	var v [32]Packet
+	var keep *PacketBuffer
+	seen:=0
+	for _,width:=range []int{1,32,12,32} {
+		n:=c.R1DrainReady(v[:width])
+		if n!=min(64-seen,width){t.Fatal(n)}
+		for _,p:=range v[:n] {
+			want:=stride
+			if seen==63{want=17}
+			if p.ECN!=1||len(p.Data)!=want||cap(p.Data)!=want||p.Buffer!=&block.views[seen]||
+				&p.Data[0]!=&block.data[seen*stride]||p.Data[0]!=byte(seen){t.Fatal(seen)}
+			if seen==3{keep=p.Buffer}else{p.Buffer.Release()}
+			seen++
+		}
+	}
+	if c.R1DrainReady(v[:])!=0||g.shared!=nil||g.step!=0||block.left.Load()!=1||keep.Data[0]!=3{t.Fatal("lost GRO hold")}
+	keep.Release()
+}

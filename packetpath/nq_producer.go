@@ -20,6 +20,26 @@ func (c *Conn) R1ProduceDatagrams(ctx context.Context, next func(int) (R1Datagra
     return c.datagramQueue.nqProduce(ctx,next,c.R1DatagramLimit)
 }
 
+// R1ProducerCapacity is the maximum frame count per pull.
+const R1ProducerCapacity = maxDatagramSendQueueLen
+
+// FinishProducer releases the caller after this send turn. The queue
+// retains the last owned batch even when pacing defers some frames.
+func (b *R1DatagramBatch) FinishProducer() {b.final=true}
+
+// R1TryProduceDatagrams accepts finite, already available session input.
+// A false result guarantees next was never called.
+func (c *Conn) R1TryProduceDatagrams(ctx context.Context,next func(int)(R1DatagramBatch,error)) (bool,error) {
+    rx:=&c.receivedPackets
+    rx.mx.Lock()
+    enabled:=rx.nqEnabled
+    rx.mx.Unlock()
+    if !enabled {return false,nil}
+    err:=c.R1ProduceDatagrams(ctx,next)
+    if err==errNQProducerBusy {return false,nil}
+    return true,err
+}
+
 type nqProducer struct {
     ctx context.Context
     next func(int) (R1DatagramBatch,error)
@@ -101,6 +121,10 @@ func (h *datagramQueue) nqPullLocked(p *nqProducer) {
         q.finished=p
         h.r1SignalWriter()
         return
+    }
+    if b.final {
+        q.source.Store(nil)
+        q.finished=p
     }
     if b.block!=nil {
         // The packer is already running. Its normal Peek detaches this

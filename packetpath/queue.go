@@ -23,6 +23,7 @@ type R1DatagramBatch struct {
 	largest int
 	block *r1PayloadBlock
     space []byte // private unwritten suffix of a packed batch
+    final bool // last batch of a finite producer
 }
 
 func NewR1DatagramBatch(n int) R1DatagramBatch {

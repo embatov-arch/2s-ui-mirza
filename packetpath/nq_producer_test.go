@@ -125,3 +125,27 @@ func TestR1NQProducerCancel(t *testing.T) {
         })
     }
 }
+
+func TestR1NQFiniteProducer(t *testing.T) {
+    ctx,cancel:=context.WithCancel(context.Background())
+    defer cancel()
+    calls:=0
+    h,_,done:=nqTestStart(t,ctx,func(int)(R1DatagramBatch,error){
+        calls++
+        b:=NewR1PackedBatch(2,1200)
+        b.AppendParts(nil,make([]byte,600))
+        b.AppendParts([]byte{77},make([]byte,599))
+        b.FinishProducer()
+        return b,nil
+    })
+    nqTestSendTurn(h)
+    if h.Peek()==nil {t.Fatal("empty finite producer")}
+    h.Pop()
+    h.r1EndSend()
+    nqTestCompletion(t,done,nil)
+    nqTestSendTurn(h)
+    if f:=h.Peek();f==nil || f.Data[0]!=77 {t.Fatal("lost paced suffix")}
+    h.Pop()
+    if h.Peek()!=nil || calls!=1 || h.r1TX.source.Load()!=nil {t.Fatal("producer not retired")}
+    h.r1EndSend()
+}
